@@ -567,14 +567,15 @@ def _blank_quotes(line: str) -> str:
 
 
 _WIN_PATH_TOKEN_RE = re.compile(
-    r'(["\'])((?:[A-Za-z]:\\|\\\\)[^"\']*)\1'
+    r'(["\'])((?:[A-Za-z]:\\|\\\\|\.{1,2}\\|[^\\/\s"\']+\\)[^"\']*)\1'
     r"|((?:[A-Za-z]:\\|\\\\)[^\s\"']+)"
+    r"|((?:\.{1,2}\\|[^\\/\s\"']+\\)[^\s\"']+)"
 )
 
 
 def _cmd_basename(tok: str) -> str:
     base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base.removesuffix(".exe").removesuffix(".cmd")
+    return base.removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat")
 
 
 def _normalize_windows_path_seps(text: str) -> str:
@@ -1019,7 +1020,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
     if cmd_base_lower == "npx":
         sub = _unwrap_npx_target(tokens)
         if sub:
-            sub_base = sub[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+            sub_base = _cmd_basename(sub[0])
             if sub_base in ("pytest", "py.test"):
                 invocations.append(sub[1:])
         return invocations
@@ -1681,7 +1682,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
         return wrap_err
     if not rem:
         return None
-    cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+    cmd_base = _cmd_basename(rem[0])
     if cmd_base in _VAR_DECL_CMDS:
         for arg in rem[1:]:
             if cmd_base in ("declare", "typeset") and arg.startswith("-") and "f" in arg[1:]:
@@ -1763,7 +1764,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
     if cmd_base == "npx":
         sub = _unwrap_npx_target(rem)
         if sub:
-            sub_base = sub[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+            sub_base = _cmd_basename(sub[0])
             if sub_base in ("pytest", "py.test", "tsc"):
                 return None
         return "disallowed npx target on verification step"
@@ -1817,7 +1818,7 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
     rem = _unwrap_command_wrappers(tokens, allow_command_query=True)
     if not rem:
         return False
-    cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+    cmd_base = _cmd_basename(rem[0])
     if cmd_base in ("pytest", "py.test") or cmd_base in _VERIFY_SCRIPT_NAMES:
         return True
     if cmd_base == "build_release.py":
@@ -1825,7 +1826,7 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
     if cmd_base == "npx":
         sub = _unwrap_npx_target(rem)
         if sub:
-            sub_base = sub[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+            sub_base = _cmd_basename(sub[0])
             return sub_base in ("pytest", "py.test")
         return False
     if cmd_base == "coverage":
