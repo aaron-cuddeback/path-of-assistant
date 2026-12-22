@@ -48,7 +48,11 @@ def _tracked_files(root: Path) -> list[str]:
                 check=False,
             )
             if extra.returncode == 0:
-                base_files.update(line.strip() for line in extra.stdout.splitlines() if line.strip())
+                base_files.update(
+                    rel
+                    for line in extra.stdout.splitlines()
+                    if (rel := line.strip()).startswith("backend/data/") and "/" not in rel[len("backend/data/") :]
+                )
             return sorted(base_files)
     files: list[str] = []
     for p in root.rglob("*"):
@@ -157,8 +161,10 @@ def _collect_release_exclusions(root: Path) -> tuple[list[str], list[str]]:
         spec = importlib.util.spec_from_file_location("_poa_ref_updater", updater_py)
         if spec is not None and spec.loader is not None:
             saved_path = list(sys.path)
+            saved_bytecode = sys.dont_write_bytecode
             saved_mods = {k: v for k, v in sys.modules.items() if k == "app" or k.startswith("app.")}
             try:
+                sys.dont_write_bytecode = True
                 for k in list(saved_mods):
                     del sys.modules[k]
                 sys.path.insert(0, str(root / "backend"))
@@ -171,6 +177,7 @@ def _collect_release_exclusions(root: Path) -> tuple[list[str], list[str]]:
                             if isinstance(item, str):
                                 protected.append(f"{const_name}:{item}")
             finally:
+                sys.dont_write_bytecode = saved_bytecode
                 sys.path[:] = saved_path
                 for k in list(sys.modules):
                     if k == "app" or k.startswith("app."):

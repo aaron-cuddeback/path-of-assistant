@@ -46,14 +46,15 @@ def _is_protected_path(rel_path: str, root: Path = ROOT) -> bool:
     backend_dir = root / "backend"
     updater_py = backend_dir / "app" / "updater.py"
     if not updater_py.is_file():
-        backend_dir = ROOT / "backend"
-        updater_py = backend_dir / "app" / "updater.py"
+        raise RuntimeError(f"Missing updater policy module: {updater_py}")
     spec = importlib.util.spec_from_file_location("_poa_sync_updater", updater_py)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load updater module from {updater_py}")
     saved_path = list(sys.path)
+    saved_bytecode = sys.dont_write_bytecode
     saved_mods = {k: v for k, v in sys.modules.items() if k == "app" or k.startswith("app.")}
     try:
+        sys.dont_write_bytecode = True
         for k in list(saved_mods):
             del sys.modules[k]
         sys.path.insert(0, str(backend_dir))
@@ -64,6 +65,7 @@ def _is_protected_path(rel_path: str, root: Path = ROOT) -> bool:
             raise RuntimeError(f"{updater_py} does not export is_protected_path")
         return bool(fn(rel_path))
     finally:
+        sys.dont_write_bytecode = saved_bytecode
         sys.path[:] = saved_path
         for k in list(sys.modules):
             if k == "app" or k.startswith("app."):
@@ -89,6 +91,8 @@ def _safe_data_dest(root: Path, rel: str) -> Path:
             raise RuntimeError(f"Refusing symlink path component in backend/data: {rel!r} ({cur})")
     if not dest.resolve().is_relative_to(data_root.resolve()):
         raise RuntimeError(f"Refusing destination outside backend/data: {rel!r}")
+    if dest.exists() and not dest.is_symlink() and dest.stat().st_nlink > 1:
+        raise RuntimeError(f"Refusing hardlinked destination in backend/data: {rel!r} (st_nlink={dest.stat().st_nlink})")
     return dest
 
 

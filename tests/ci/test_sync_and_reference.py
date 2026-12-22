@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,18 @@ def _load_sync_game_data():
     import sync_game_data
 
     return sync_game_data
+
+
+def _install_updater_policy(root: Path) -> None:
+    for rel in (
+        "backend/app/__init__.py",
+        "backend/app/updater.py",
+        "backend/app/security/__init__.py",
+        "backend/app/security/updater_guard.py",
+    ):
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, dst)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -66,8 +79,8 @@ def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(tmp_pat
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "upstream update")
 
+    _install_updater_policy(fork)
     (fork / "backend" / "data").mkdir(parents=True)
-    (fork / "backend" / "app").mkdir(parents=True)
     (fork / "backend" / "data" / "tree.json").write_text('{"nodes": [1]}\n', encoding="utf-8")
     (fork / "backend" / "app" / "main.py").write_text("# safe fork code\n", encoding="utf-8")
     _git(fork, "add", "-A")
@@ -107,6 +120,7 @@ def test_sync_game_data_rejects_invalid_json(tmp_path: Path) -> None:
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "bad json")
 
+    _install_updater_policy(fork)
     (fork / "backend" / "data").mkdir(parents=True)
     (fork / "backend" / "data" / "tree.json").write_text('{"ok": true}\n', encoding="utf-8")
     _git(fork, "add", "-A")
@@ -137,7 +151,7 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "init")
 
-    (fork / "backend").mkdir(parents=True)
+    _install_updater_policy(fork)
     (fork / "backend" / "data").symlink_to(outside)
     with pytest.raises(RuntimeError, match="symlink"):
         sd.sync_data(
@@ -149,6 +163,27 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
             update_reference=False,
         )
     assert list(outside.iterdir()) == []
+
+
+def test_sync_game_data_rejects_hardlinked_dest(tmp_path: Path) -> None:
+    sd = _load_sync_game_data()
+    root = tmp_path / "repo_hl"
+    (root / "backend" / "data").mkdir(parents=True)
+    outside = tmp_path / "outside_hl.json"
+    outside.write_text('{"orig": true}\n', encoding="utf-8")
+    dest = root / "backend" / "data" / "weapon_bases.json"
+    os.link(outside, dest)
+    with pytest.raises(RuntimeError, match="hardlink"):
+        sd._safe_data_dest(root, "backend/data/weapon_bases.json")
+    assert outside.read_text(encoding="utf-8") == '{"orig": true}\n'
+
+
+def test_sync_game_data_fails_closed_when_updater_missing(tmp_path: Path) -> None:
+    sd = _load_sync_game_data()
+    bare_root = tmp_path / "bare"
+    bare_root.mkdir()
+    with pytest.raises(RuntimeError, match="Missing updater policy module"):
+        sd._is_protected_path("backend/data/weapon_bases.json", bare_root)
 
 
 def test_sync_game_data_rejects_dest_resolve_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,14 +209,8 @@ def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> No
     _init_git_repo(upstream)
     _init_git_repo(fork)
 
-    for rel in (
-        "scripts/sync_game_data.py",
-        "scripts/gen_reference.py",
-        "backend/app/__init__.py",
-        "backend/app/updater.py",
-        "backend/app/security/__init__.py",
-        "backend/app/security/updater_guard.py",
-    ):
+    _install_updater_policy(fork)
+    for rel in ("scripts/sync_game_data.py", "scripts/gen_reference.py"):
         dst = fork / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, dst)
@@ -191,7 +220,22 @@ def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> No
     _git(fork, "add", "-A")
     subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--write"], check=True)
     _git(fork, "add", "-A")
+    subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--write"], check=True)
+    _git(fork, "add", "-A")
     _git(fork, "commit", "-m", "fork init")
+
+    # Nested untracked backend/data/sub/nested.json must not inflate tracked counts.
+    (fork / "backend" / "data" / "sub").mkdir(parents=True)
+    (fork / "backend" / "data" / "sub" / "nested.json").write_text('{"nested": true}\n', encoding="utf-8")
+    nested_check = subprocess.run(
+        [sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nested_check.returncode == 0, nested_check.stdout + nested_check.stderr
+    (fork / "backend" / "data" / "sub" / "nested.json").unlink()
+    (fork / "backend" / "data" / "sub").rmdir()
 
     (upstream / "backend" / "data").mkdir(parents=True)
     (upstream / "backend" / "data" / "weapon_bases.json").write_text('{"a": 1}\n', encoding="utf-8")

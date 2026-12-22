@@ -74,7 +74,18 @@ def test_sync_game_data_rejects_symlink_destination(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
     subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "init"], check=True)
 
+    import shutil
+
     dest_repo = tmp_path / "dest"
+    for rel in (
+        "backend/app/__init__.py",
+        "backend/app/updater.py",
+        "backend/app/security/__init__.py",
+        "backend/app/security/updater_guard.py",
+    ):
+        dst = dest_repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, dst)
     (dest_repo / "backend" / "data").mkdir(parents=True)
     subprocess.run(["git", "-C", str(dest_repo), "init", "-q"], check=True)
     outside = tmp_path / "outside.json"
