@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import resource
 import shutil
 import subprocess
 import sys
@@ -13,7 +12,7 @@ from dataclasses import dataclass
 from app.security.env_scrub import minimal_worker_env
 
 PR_SET_NO_NEW_PRIVS = 38
-WORKER_CPU_LIMIT_S = 60
+WORKER_CPU_LIMIT_S = 300
 WORKER_FSIZE_LIMIT_BYTES = 10 * 1024 * 1024
 WORKER_NOFILE_LIMIT = 256
 
@@ -39,13 +38,17 @@ class SandboxSpawnSpec:
 
 
 def _apply_posix_hardening() -> None:
-    """Drop privilege-escalation capability and enforce CPU/file/FD limits in the child."""
-    libc = ctypes.CDLL(None)
-    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        raise OSError("prctl(PR_SET_NO_NEW_PRIVS) failed")
-    resource.setrlimit(resource.RLIMIT_CPU, (WORKER_CPU_LIMIT_S, WORKER_CPU_LIMIT_S))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (WORKER_FSIZE_LIMIT_BYTES, WORKER_FSIZE_LIMIT_BYTES))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (WORKER_NOFILE_LIMIT, WORKER_NOFILE_LIMIT))
+    """Drop privilege-escalation capability (Linux) and enforce CPU/file/FD limits on POSIX."""
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None)
+        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise OSError("prctl(PR_SET_NO_NEW_PRIVS) failed")
+    if sys.platform != "win32":
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CPU, (WORKER_CPU_LIMIT_S, WORKER_CPU_LIMIT_S))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (WORKER_FSIZE_LIMIT_BYTES, WORKER_FSIZE_LIMIT_BYTES))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (WORKER_NOFILE_LIMIT, WORKER_NOFILE_LIMIT))
 
 
 def sandbox_spawn_spec(python_exe: str, worker_args: Sequence[str]) -> SandboxSpawnSpec:

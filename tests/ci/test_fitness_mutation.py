@@ -75,6 +75,7 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F04_tcb_and_updater", "backend/app/tools/registry.py", "create_legacy"),
         ("F05_frontend_sse_and_fonts", "frontend/src/lib/sse.ts", "append_eventsource"),
         ("F06_pob_sandbox_and_jail", "backend/app/pob_engine/capability_jail.lua", "break_dotdot"),
+        ("F06_pob_sandbox_and_jail", "backend/app/pob_engine/capability_jail.lua", "drop_package_path"),
         ("F07_trojan_source_bidi", "backend/app/config.py", "inject_bidi"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_quarantine"),
         ("F09_acyclic_security_ai", "backend/app/security/env_scrub.py", "add_cycle"),
@@ -96,6 +97,8 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         target.write_text(target.read_text(encoding="utf-8") + "\n// new EventSource('/api/overlay/events')\n", encoding="utf-8")
     elif mutate_kind == "break_dotdot":
         target.write_text(target.read_text(encoding="utf-8").replace('find("..", 1, true)', 'find("%.%.", 1, true)'), encoding="utf-8")
+    elif mutate_kind == "drop_package_path":
+        target.write_text(target.read_text(encoding="utf-8").replace('package.path = ""', ""), encoding="utf-8")
     elif mutate_kind == "inject_bidi":
         target.write_text(target.read_text(encoding="utf-8") + "# \u202e hidden\n", encoding="utf-8")
     elif mutate_kind == "drop_quarantine":

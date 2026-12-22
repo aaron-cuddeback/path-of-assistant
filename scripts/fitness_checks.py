@@ -59,10 +59,18 @@ def _check_f01_routes_auth(root: Path) -> str | None:
         return "main.py does not call install_security_middleware()"
 
     # Verify middleware registration order in AST: LocalhostSecurityMiddleware must be added LAST (outermost).
-    guard_src = _read(guard_py)
-    cors_idx = guard_src.find("add_middleware(\n        CORSMiddleware")
-    local_idx = guard_src.find("add_middleware(LocalhostSecurityMiddleware)")
-    if cors_idx == -1 or local_idx == -1 or local_idx < cors_idx:
+    guard_tree = ast.parse(_read(guard_py), filename=str(guard_py))
+    cors_line = -1
+    local_line = -1
+    for node in ast.walk(guard_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_middleware" and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Name):
+                if arg0.id == "CORSMiddleware":
+                    cors_line = node.lineno
+                elif arg0.id == "LocalhostSecurityMiddleware":
+                    local_line = node.lineno
+    if cors_line == -1 or local_line == -1 or local_line < cors_line:
         return "LocalhostSecurityMiddleware must be registered after CORSMiddleware (outermost)"
 
     tree = ast.parse(main_src, filename=str(main_py))
@@ -132,9 +140,14 @@ def _check_f04_tcb_and_updater(root: Path) -> str | None:
     src = _read(updater_py)
     if "def is_protected_path" not in src:
         return "updater.py must continue exporting is_protected_path"
-    for banned in ("httpx.", "zipfile.", "urllib.request"):
-        if banned in src:
-            return f"updater.py still contains remote/zip primitive {banned!r}"
+    guard_py = root / "backend" / "app" / "security" / "updater_guard.py"
+    for check_p in (updater_py, guard_py):
+        if not check_p.is_file():
+            continue
+        c_src = _read(check_p)
+        for banned in ("httpx.", "zipfile.", "urllib.request"):
+            if banned in c_src:
+                return f"{check_p.relative_to(root).as_posix()} still contains remote/zip primitive {banned!r}"
     return None
 
 
@@ -165,8 +178,16 @@ def _check_f06_pob_sandbox_and_jail(root: Path) -> str | None:
     jail_src = _read(jail_lua)
     if 'find("%.%.", 1, true)' in jail_src:
         return 'capability_jail.lua uses regex pattern "%.%." with plain=true'
-    if 'find("..", 1, true)' not in jail_src:
-        return 'capability_jail.lua missing plain literal find("..", 1, true) check'
+    for req in (
+        'find("..", 1, true)',
+        'package.path = ""',
+        "package.loaders[2] = _jailed_lua_loader",
+        "io.stdout = nil",
+        "io.write = nil",
+        "byte(1) == 27",
+    ):
+        if req not in jail_src:
+            return f"capability_jail.lua missing required hardening clause: {req}"
     if "CAPABILITY_JAIL_LUA" not in _read(worker_py):
         return "worker.py does not load CAPABILITY_JAIL_LUA"
     if "pob_sandbox" not in _read(init_py):

@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -31,6 +30,14 @@ def _pob_env() -> tuple[Path, str]:
     return Path(pob_dir), luajit
 
 
+def _apparmor_blocks_userns() -> bool:
+    p = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    try:
+        return p.read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+
 def test_pob_sandbox_fails_closed_when_unshare_missing(monkeypatch):
     from app.security import pob_sandbox
 
@@ -39,6 +46,20 @@ def test_pob_sandbox_fails_closed_when_unshare_missing(monkeypatch):
     monkeypatch.setattr(pob_sandbox.shutil, "which", lambda _name: None)
     with pytest.raises(pob_sandbox.PobSandboxUnavailableError):
         pob_sandbox.sandbox_spawn_spec(sys.executable, ["worker.py"])
+
+
+def test_pob_sandbox_spec_portability_windows_and_darwin(monkeypatch):
+    from app.security import pob_sandbox
+
+    monkeypatch.setattr(pob_sandbox.sys, "platform", "win32")
+    win_spec = pob_sandbox.sandbox_spawn_spec("python.exe", ["worker.py"])
+    assert win_spec.cmd == ["python.exe", "worker.py"]
+    assert win_spec.preexec_fn is None
+
+    monkeypatch.setattr(pob_sandbox.sys, "platform", "darwin")
+    mac_spec = pob_sandbox.sandbox_spawn_spec("/usr/bin/python3", ["worker.py"])
+    assert mac_spec.cmd == ["/usr/bin/python3", "worker.py"]
+    assert mac_spec.preexec_fn is pob_sandbox._apply_posix_hardening
 
 
 def test_pob_sandbox_blocks_network_sets_nnp_rlimits_and_minimal_env(monkeypatch):
@@ -70,11 +91,13 @@ def test_pob_sandbox_blocks_network_sets_nnp_rlimits_and_minimal_env(monkeypatch
         timeout=10,
         preexec_fn=spec.preexec_fn,
     )
+    if proc.returncode != 0 and "Operation not permitted" in proc.stderr and _apparmor_blocks_userns():
+        pytest.skip("Ubuntu AppArmor restricts unprivileged userns on this host")
     assert proc.returncode == 0, proc.stderr
     info = json.loads(proc.stdout.strip())
     assert info["env"] == ["LANG", "PATH"]
     assert info["nnp"] == "1"
-    assert info["cpu"] == [60, 60]
+    assert info["cpu"] == [300, 300]
     assert info["net_errno"] in (errno.ENETUNREACH, errno.EACCES, errno.EPERM)
 
 
@@ -83,21 +106,21 @@ def test_lua_capability_jail_blocks_all_escapes_and_symlink_traversal(tmp_path: 
     pob_dir, luajit_lib = _pob_env()
     from app.pob_engine import worker as pob_worker
 
-    # Create a temporary symlink inside a throwaway install view pointing to /etc/passwd
     symlink_name = f"poa_sym_probe_{os.getpid()}"
     symlink_path = pob_dir / symlink_name
     if symlink_path.exists() or symlink_path.is_symlink():
         symlink_path.unlink()
     symlink_path.symlink_to("/etc/passwd")
 
+    weird_user_dir = tmp_path / "weird]]path"
     old_cwd = os.getcwd()
     try:
-        lua = pob_worker.boot(pob_dir, luajit_lib=luajit_lib, user_dir=tmp_path / "pob_user")
+        lua = pob_worker.boot(pob_dir, luajit_lib=luajit_lib, user_dir=weird_user_dir)
         lua.run(f"""
 function poa_probe_all(_)
   local leaks = {{}}
   local function hit(name, fn)
-    local ok, v1, v2 = pcall(fn)
+    local ok, v1 = pcall(fn)
     if ok and v1 ~= nil and v1 ~= false then leaks[#leaks+1] = name end
   end
   hit("os.execute", function() return os.execute("true") end)
@@ -108,15 +131,29 @@ function poa_probe_all(_)
   hit("io.open_dotdot", function() local f = io.open("../manifest.xml", "r"); if f then f:close(); return true end end)
   hit("io.open_symlink", function() local f = io.open("{symlink_name}", "r"); if f then f:close(); return true end end)
   hit("require_ffi", function() return require("ffi") end)
+  hit("package_path_bypass", function()
+    package.path = "/etc/passwd"
+    local ok, err = pcall(function() return require("ignored_bypass") end)
+    if ok then return true end
+    local msg = tostring(err)
+    if msg:find("/etc/passwd", 1, true) then return true end
+    return false
+  end)
   hit("debug_registry", function() return debug.getregistry() end)
   hit("package_loadlib", function() return package.loadlib("libc.so.6", "system") end)
   hit("os_getenv", function() return os.getenv("PATH") end)
   hit("dofile", function() return dofile("Launch.lua") end)
-  return require("dkjson").encode({{jailed = POA_JAILED, leaks = leaks}})
+  hit("io_stdout", function() return io.stdout end)
+  hit("io_stderr", function() return io.stderr end)
+  hit("io_write", function() return io.write end)
+  hit("bytecode_loadstring", function() local fn = loadstring("\\27LJ\\1\\0"); return fn ~= nil end)
+  hit("bytecode_load", function() local fn = load("\\27LJ\\1\\0"); return fn ~= nil end)
+  return require("dkjson").encode({{jailed = POA_JAILED, user_path = POA_USER_PATH, leaks = leaks}})
 end
 """)
         out = json.loads(lua.call("poa_probe_all", ""))
         assert out["jailed"] is True
+        assert "]]" in out["user_path"]
         assert out["leaks"] == [], f"Capability jail leaked: {out['leaks']}"
         assert not (pob_dir / "escape.txt").exists()
     finally:

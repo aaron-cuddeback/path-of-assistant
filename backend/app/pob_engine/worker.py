@@ -137,6 +137,12 @@ class LuaJit:
         self.lib.lua_pushcclosure(self.state, cb, 0)
         self.lib.lua_setfield(self.state, LUA_GLOBALSINDEX, b"_poa_check_path")
 
+    def set_global_string(self, name: str, value: str) -> None:
+        """Bind a UTF-8 string global directly via the Lua C API (never interpolated into code)."""
+        data = value.encode("utf-8")
+        self.lib.lua_pushlstring(self.state, data, len(data))
+        self.lib.lua_setfield(self.state, LUA_GLOBALSINDEX, name.encode("ascii"))
+
     def run(self, code: str) -> None:
         data = code.encode("utf-8")
         if self.lib.luaL_loadbuffer(self.state, data, len(data), b"poa") != 0:
@@ -191,11 +197,13 @@ def boot(install_dir: Path, *, luajit_lib: str | None = None, user_dir: Path | N
         cpath_prefix = "./?.dll;"
     else:
         cpath_prefix = "./?.so;/usr/local/lib/lua/5.1/?.so;/usr/lib/lua/5.1/?.so;"
+    user_path_val = _user_path(user_dir)
+    if hasattr(lua, "set_global_string"):
+        lua.set_global_string("POA_USER_PATH", user_path_val)
     lua.run(
         'package.path = "lua/?.lua;lua/?/init.lua;runtime/lua/?.lua;runtime/lua/?/init.lua;'
         '../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path\n'
         f'package.cpath = "{cpath_prefix}" .. package.cpath\n'
-        f"POA_USER_PATH = [[{_user_path(user_dir)}]]\n"
     )
     lua.run(HEADLESS_LUA.read_text(encoding="utf-8"))
     lua.run(CAPABILITY_JAIL_LUA.read_text(encoding="utf-8"))
