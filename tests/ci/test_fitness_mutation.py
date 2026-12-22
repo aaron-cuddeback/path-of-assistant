@@ -313,6 +313,15 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("eval_var_set_plus_e", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          X='set +e'\n          eval \"$X\"\n          python -m pytest -q -rs backend/tests\n          echo done\n", False, "eval of unexpanded arguments"),
         ("eval_cmdsubst_set_plus_e", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          eval \"$(printf 'set +e')\"\n          python -m pytest -q -rs backend/tests\n          echo done\n", False, "eval of unexpanded arguments"),
         ("ionice_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: ionice bash -c "set +e; python -m pytest -q -rs backend/tests; echo done"\n', False, "errexit disabled"),
+        ("bash_c_unexpanded_var", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          X='set +e; python -m pytest -q -rs backend/tests; echo done'\n          bash -c \"$X\"\n", False, "unexpanded nested shell argument"),
+        ("bash_lc_unexpanded_var", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          X='set +e; python -m pytest -q -rs backend/tests; echo done'\n          bash -lc \"$X\"\n", False, "unexpanded nested shell argument"),
+        ("python_ic_subprocess_call", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -Ic \"import subprocess; subprocess.call(['python','-m','pytest','-q','-rs'])\"\n", False, "python -c"),
+        ("python_c_unexpanded_code", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          CODE=\"import subprocess; subprocess.call(['python','-m','pytest','-q','-rs'])\"\n          python -c \"$CODE\"\n", False, "python -c"),
+        ("shell_py_launcher", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: py -3 {0}\n        run: |\n          import subprocess\n          subprocess.call(['python','-m','pytest','-q','-rs'])\n", False, "shell: python"),
+        ("eval_from_cat_file", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          CMD=$(cat scripts/cmd.txt)\n          eval \"$CMD\"\n", False, "eval of unexpanded arguments"),
+        ("find_dot_not_source", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: find . -name '*.py'\n", True, ""),
+        ("git_add_dot_not_source", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git add .\n", True, ""),
+        ("bash_n_syntax_check", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -n launch_app.sh stop_app.sh\n", True, ""),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -453,6 +462,30 @@ def _write_f11_workflow(root: Path, body: str, sourced: dict[str, str] | None = 
             {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\necho done\n"},
             False,
             "source/. of unresolved script on verification step",
+        ),
+        (
+            "continue_on_error_sourced_verify",
+            "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: source scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n"},
+            False,
+            "continue-on-error: true on verification step",
+        ),
+        (
+            "bash_script_file_or_masking",
+            "jobs:\n  t:\n    steps:\n      - run: bash scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests || echo failed\n"},
+            False,
+            "verification command runs without errexit",
+        ),
+        (
+            "eval_then_nested_sourced_verify",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          X='set +e'\n          eval \"$X\"\n          source scripts/outer.sh\n          echo done\n",
+            {
+                "scripts/outer.sh": "source scripts/run_tests.sh\n",
+                "scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n",
+            },
+            False,
+            "eval of unexpanded arguments",
         ),
     ],
 )
