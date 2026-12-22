@@ -16,7 +16,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 SECTION_SEP = "--------"
 
 # A displayed value: sign, number, and the optional advanced-copy roll range '52(28-56)'
@@ -342,6 +345,17 @@ _ENGLISH_VALUE_WORDS = {"augmented", "fire", "cold", "lightning", "chaos", "phys
 _RARITIES = {"Normal", "Magic", "Rare", "Unique"}
 
 
+def _read_json_object(path: Path) -> dict[str, Any]:
+    parsed: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    try:
+        validated = _OBJ_DICT_ADAPTER.validate_python(parsed)
+    except ValidationError as exc:
+        raise ValueError("expected JSON object with string keys") from exc
+    return dict(validated)
+
+
 def available_languages() -> list[str]:
     """Languages with a generated game text table (``data/item_text_<language>.json``)."""
     return sorted(path.stem[len("item_text_"):] for path in DATA_DIR.glob("item_text_*.json"))
@@ -351,7 +365,7 @@ def available_languages() -> list[str]:
 def load_table(language: str = "turkish") -> ItemTextTable | None:
     path = DATA_DIR / f"item_text_{language.lower()}.json"
     try:
-        return ItemTextTable(json.loads(path.read_text(encoding="utf-8")))
+        return ItemTextTable(_read_json_object(path))
     except (OSError, ValueError):
         return None
 
@@ -456,7 +470,7 @@ def load_reverse_table(ui_lang: str) -> ReverseItemTextTable | None:
         return None
     path = DATA_DIR / f"item_text_{table_name}.json"
     try:
-        return ReverseItemTextTable(json.loads(path.read_text(encoding="utf-8")))
+        return ReverseItemTextTable(_read_json_object(path))
     except (OSError, ValueError):
         return None
 
@@ -505,7 +519,7 @@ class PassiveLocalizationTable:
 def _load_passive_text_file() -> dict[str, Any]:
     path = DATA_DIR / "passive_text.json"
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _read_json_object(path)
     except (OSError, ValueError):
         return {}
 
@@ -603,7 +617,7 @@ class GemLocalizationTable:
 def _load_gem_text_file() -> dict[str, Any]:
     path = DATA_DIR / "gem_text.json"
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _read_json_object(path)
     except (OSError, ValueError):
         return {}
 

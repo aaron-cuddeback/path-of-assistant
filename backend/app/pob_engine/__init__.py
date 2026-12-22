@@ -25,7 +25,9 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any
+
+from pydantic import TypeAdapter, ValidationError
 
 from app.pob_engine.worker import find_luajit_library
 from app.security.pob_sandbox import (
@@ -36,10 +38,7 @@ from app.security.pob_sandbox import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(val, dict)
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).resolve().parent / "worker.py"
@@ -232,9 +231,12 @@ class PobEngine:
                     decoded: object = json.loads(line)
                 except json.JSONDecodeError as exc:
                     raise PobEngineError(f"PoB2 worker emitted invalid JSON: {exc}") from exc
-                if not _is_obj_dict(decoded) or not all(isinstance(k, str) for k in decoded):
+                if not isinstance(decoded, dict):
                     raise PobEngineError("PoB2 worker emitted non-object JSON")
-                return {str(k): v for k, v in decoded.items()}
+                try:
+                    return _OBJ_DICT_ADAPTER.validate_python(decoded)
+                except ValidationError as exc:
+                    raise PobEngineError("PoB2 worker emitted non-object JSON") from exc
 
     def _ensure_started(self) -> None:
         if self._proc and self._proc.poll() is None:

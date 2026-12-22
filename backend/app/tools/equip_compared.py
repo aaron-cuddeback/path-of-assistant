@@ -15,9 +15,12 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
 DEFAULT_PORT = 8765
 REQUEST_TIMEOUT_S = 120.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 
 def default_api_base() -> str:
@@ -91,7 +94,11 @@ def equip_last_compared(
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = str(json.loads(exc.read().decode("utf-8")).get("detail") or "")
+            decoded_err: object = json.loads(exc.read().decode("utf-8"))
+            if isinstance(decoded_err, dict):
+                parsed_err = _OBJ_DICT_ADAPTER.validate_python(decoded_err)
+                err_detail = parsed_err.get("detail")
+                detail = str(err_detail or "")
         except Exception:  # noqa: BLE001
             pass
         return _refusal(

@@ -7,7 +7,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "sessions.db"
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 
 def default_character_memory() -> dict[str, Any]:
@@ -40,7 +43,14 @@ def _title_from_text(text: str, limit: int = TITLE_MAX_CHARS) -> str:
 
 def _load_build(raw: str) -> dict[str, Any]:
     """A stored build. Older imports could store Infinity (immune builds), which no response can carry."""
-    return json.loads(raw, parse_constant=lambda _: None)
+    decoded: object = json.loads(raw, parse_constant=lambda _: None)
+    if not isinstance(decoded, dict):
+        raise ValueError("stored build is not a JSON object")
+    try:
+        validated = _OBJ_DICT_ADAPTER.validate_python(decoded)
+    except ValidationError as exc:
+        raise ValueError("stored build is not a JSON object") from exc
+    return dict(validated)
 
 
 class SessionStore:
@@ -304,7 +314,16 @@ class SessionStore:
             row = conn.execute(
                 "SELECT guide_json FROM build_guides WHERE owner = ?", (self._guide_owner(session),)
             ).fetchone()
-        return json.loads(row["guide_json"]) if row else None
+        if not row:
+            return None
+        decoded: object = json.loads(row["guide_json"])
+        if not isinstance(decoded, dict):
+            return None
+        try:
+            validated = _OBJ_DICT_ADAPTER.validate_python(decoded)
+        except ValidationError:
+            return None
+        return dict(validated)
 
     def set_guide(self, session: dict[str, Any], guide: dict[str, Any] | None) -> None:
         owner = self._guide_owner(session)

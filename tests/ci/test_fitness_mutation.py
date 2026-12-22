@@ -36,7 +36,7 @@ def _copy_repo_light(dst: Path) -> None:
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=11" in out
+    assert "FITNESS_PASSED rules=12" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -89,6 +89,8 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "reportchars_without_s"),
         ("F11_ci_no_exit_masking", ".github/workflows/release.yml", "drop_release_pytest_rs"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
+        ("F12_unparsed_json_loads", "backend/app/pob_engine/__init__.py", "return_raw_json_loads"),
+        ("F12_unparsed_json_loads", "backend/app/pob_engine/worker.py", "pass_raw_json_loads"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -172,6 +174,32 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             ),
             encoding="utf-8",
         )
+    elif mutate_kind == "return_raw_json_loads":
+        src = target.read_text(encoding="utf-8")
+        old = '''                try:
+                    decoded: object = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise PobEngineError(f"PoB2 worker emitted invalid JSON: {exc}") from exc
+                if not isinstance(decoded, dict):
+                    raise PobEngineError("PoB2 worker emitted non-object JSON")
+                try:
+                    return _OBJ_DICT_ADAPTER.validate_python(decoded)
+                except ValidationError as exc:
+                    raise PobEngineError("PoB2 worker emitted non-object JSON") from exc'''
+        new = '''                try:
+                    return json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise PobEngineError(f"PoB2 worker emitted invalid JSON: {exc}") from exc'''
+        if old not in src:
+            raise AssertionError("pre-fix json.loads return site missing from pob_engine/__init__.py")
+        target.write_text(src.replace(old, new, 1), encoding="utf-8")
+    elif mutate_kind == "pass_raw_json_loads":
+        src = target.read_text(encoding="utf-8")
+        old = '_reply(_parse_json_object(lua.call("poa_load_build", str(req.get("xml") or ""))))'
+        new = '_reply(json.loads(lua.call("poa_load_build", str(req.get("xml") or ""))))'
+        if old not in src:
+            raise AssertionError("typed worker json parse site missing from pob_engine/worker.py")
+        target.write_text(src.replace(old, new, 1), encoding="utf-8")
 
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"

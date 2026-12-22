@@ -17,6 +17,7 @@ This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in 
 | No Trojan Source bidi control chars outside `backend/data/*.json` | `scripts/fitness_checks.py` (`F07_trojan_source_bidi`) | 2 CI |
 | Acyclic `app.security` and `app.ai` imports with no `app.main`/`app.agent` back-edges | `scripts/fitness_checks.py` (`F09_acyclic_security_ai`) | 2 CI |
 | Monotonic diagnostic and escape-hatch debt ratchet | `scripts/check_diagnostic_ratchet.py --check`; `policy/diagnostic-baseline.json`; `scripts/fitness_checks.py` (`F10`) | 2 CI |
+| No returning or passing unparsed `json.loads(...)` in production backend Python | `scripts/fitness_checks.py` (`F12_unparsed_json_loads`); `tests/ci/test_fitness_mutation.py` | 2 CI |
 | Never open pull requests on upstream `ariftahab/path-of-assistant` | Operator review (external forge policy) | 4 Prose |
 | Keep `backend/data/*.json` unchanged outside explicit manual game-data syncs | Operator review and `git diff upstream-base -- backend/data/` | 4 Prose |
 | Land pull requests manually with zero auto-merge or unapproved releases | Operator authority (single-maintainer branch protection on `main`) | 4 Prose |

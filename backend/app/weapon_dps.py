@@ -18,9 +18,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+
 from app.item_text_table import split_trailing_tags
 
 WEAPON_BASES_PATH = Path(__file__).resolve().parent.parent / "data" / "weapon_bases.json"
+_WEAPON_BASES_ADAPTER: TypeAdapter[dict[str, dict[str, object]]] = TypeAdapter(dict[str, dict[str, object]])
 DAMAGE_TYPES = ("physical", "fire", "cold", "lightning", "chaos")
 ELEMENTS = ("fire", "cold", "lightning")
 
@@ -45,7 +48,14 @@ DEFAULT_RANGE = 0.5
 @lru_cache(maxsize=1)
 def load_weapon_bases() -> dict[str, dict[str, Any]]:
     try:
-        return json.loads(WEAPON_BASES_PATH.read_text(encoding="utf-8"))
+        parsed: object = json.loads(WEAPON_BASES_PATH.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return {}
+        try:
+            validated = _WEAPON_BASES_ADAPTER.validate_python(parsed)
+        except ValidationError:
+            return {}
+        return {key: dict(value) for key, value in validated.items()}
     except (OSError, ValueError):
         return {}
 

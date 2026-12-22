@@ -478,6 +478,70 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     return None
 
 
+def _is_json_loads_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "loads":
+        return isinstance(func.value, ast.Name) and func.value.id == "json"
+    return isinstance(func, ast.Name) and func.id == "loads"
+
+
+def _expr_contains_json_loads(node: ast.AST | None) -> ast.Call | None:
+    if node is None:
+        return None
+    for child in ast.walk(node):
+        if _is_json_loads_call(child) and isinstance(child, ast.Call):
+            return child
+    return None
+
+
+def _iter_production_python(root: Path) -> list[Path]:
+    files: list[Path] = []
+    app_dir = root / "backend" / "app"
+    if app_dir.is_dir():
+        files.extend(sorted(app_dir.rglob("*.py")))
+    for rel in ("backend/overlay_app.py", "backend/mcp_server.py"):
+        path = root / rel
+        if path.is_file():
+            files.append(path)
+    return files
+
+
+def _check_f12_unparsed_json_loads(root: Path) -> str | None:
+    """Ban returning or passing raw json.loads(...) without a typed parse/narrowing step."""
+    scanned = _iter_production_python(root)
+    if not scanned:
+        return "missing backend production Python files for json.loads scan"
+    for path in scanned:
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(_read(path), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Return):
+                hit = _expr_contains_json_loads(node.value)
+                if hit is not None:
+                    return (
+                        f"unparsed json.loads returned in {rel}:{hit.lineno} "
+                        "(assign to object, narrow/validate, then return the typed value)"
+                    )
+            elif isinstance(node, (ast.Yield, ast.YieldFrom)):
+                hit = _expr_contains_json_loads(node.value)
+                if hit is not None:
+                    return (
+                        f"unparsed json.loads yielded in {rel}:{hit.lineno} "
+                        "(assign to object, narrow/validate, then yield the typed value)"
+                    )
+            elif isinstance(node, ast.Call) and not _is_json_loads_call(node):
+                for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                    hit = _expr_contains_json_loads(arg)
+                    if hit is not None:
+                        return (
+                            f"unparsed json.loads passed in {rel}:{hit.lineno} "
+                            "(assign to object, narrow/validate, then pass the typed value)"
+                        )
+    return None
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -490,6 +554,7 @@ RULES = (
     ("F09_acyclic_security_ai", _check_f09_acyclic_security_ai),
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
+    ("F12_unparsed_json_loads", _check_f12_unparsed_json_loads),
 )
 
 

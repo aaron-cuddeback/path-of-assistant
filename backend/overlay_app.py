@@ -28,6 +28,8 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+
 if sys.platform == "win32":
     import ctypes.wintypes as wt
 else:
@@ -35,6 +37,7 @@ else:
 
 # Ensure `app.*` imports resolve when executed from repo root or backend/
 BACKEND_DIR = Path(__file__).resolve().parent
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
@@ -405,7 +408,13 @@ def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8"))
+                parsed: object = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    return None
+                try:
+                    return dict(_OBJ_DICT_ADAPTER.validate_python(parsed))
+                except ValidationError:
+                    return None
     except Exception:
         return None
     return None
@@ -425,7 +434,13 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 5.0) -> 
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            parsed: object = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return None
+            try:
+                return dict(_OBJ_DICT_ADAPTER.validate_python(parsed))
+            except ValidationError:
+                return None
     except Exception as exc:
         logger.debug("POST %s failed: %s", url, exc)
         return None

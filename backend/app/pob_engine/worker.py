@@ -15,9 +15,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
+
 HEADLESS_LUA = Path(__file__).resolve().parent / "headless.lua"
 CAPABILITY_JAIL_LUA = Path(__file__).resolve().parent / "capability_jail.lua"
 LUA_GLOBALSINDEX = -10002
+_OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 _POSIX_LUAJIT_PATHS = (
     "/usr/lib/x86_64-linux-gnu/libluajit-5.1.so.2",
@@ -215,6 +218,16 @@ def _reply(payload: dict) -> None:
     sys.stdout.flush()
 
 
+def _parse_json_object(raw: str) -> dict[str, object]:
+    decoded: object = json.loads(raw)
+    if not isinstance(decoded, dict):
+        raise ValueError("expected JSON object")
+    try:
+        return _OBJ_DICT_ADAPTER.validate_python(decoded)
+    except ValidationError as exc:
+        raise ValueError("expected JSON object with string keys") from exc
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("install_dir")
@@ -254,24 +267,24 @@ def main() -> int:
         if not line:
             continue
         try:
-            req = json.loads(line)
+            req = _parse_json_object(line)
             op = req.get("op")
             if op == "load":
-                _reply(json.loads(lua.call("poa_load_build", str(req.get("xml") or ""))))
+                _reply(_parse_json_object(lua.call("poa_load_build", str(req.get("xml") or ""))))
             elif op == "compare":
-                _reply(json.loads(lua.call("poa_compare", str(req.get("item") or ""))))
+                _reply(_parse_json_object(lua.call("poa_compare", str(req.get("item") or ""))))
             elif op == "equip":
                 arg = json.dumps({"item": str(req.get("item") or ""), "slot": str(req.get("slot") or "")})
-                _reply(json.loads(lua.call("poa_equip", arg)))
+                _reply(_parse_json_object(lua.call("poa_equip", arg)))
             elif op == "audit":
-                _reply(json.loads(lua.call("poa_audit", "")))
+                _reply(_parse_json_object(lua.call("poa_audit", "")))
             elif op == "gems":
-                _reply(json.loads(lua.call("poa_gems", "")))
+                _reply(_parse_json_object(lua.call("poa_gems", "")))
             elif op == "skills":
-                _reply(json.loads(lua.call("poa_skills", "")))
+                _reply(_parse_json_object(lua.call("poa_skills", "")))
             elif op == "try_mods":
                 arg = json.dumps({"slot": str(req.get("slot") or ""), "variants": req.get("variants") or []})
-                _reply(json.loads(lua.call("poa_try_mods", arg)))
+                _reply(_parse_json_object(lua.call("poa_try_mods", arg)))
             else:
                 _reply({"ok": False, "error": f"unknown op: {op}"})
         except Exception as exc:  # noqa: BLE001 - one bad request must not kill the worker

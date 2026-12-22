@@ -55,7 +55,10 @@ class TTLCache:
         if redis_client is not None:
             try:
                 val = await redis_client.get(key)
-                return json.loads(val) if val is not None else None
+                if val is None:
+                    return None
+                parsed_redis: object = json.loads(val)
+                return parsed_redis
             except Exception as exc:
                 logger.warning("Redis GET failed (%s); checking memory cache.", exc)
 
@@ -66,7 +69,8 @@ class TTLCache:
         if time.time() > expires_at:
             self._memory.pop(key, None)
             return None
-        return json.loads(payload)
+        parsed_mem: object = json.loads(payload)
+        return parsed_mem
 
     async def set(self, key: str, value: Any, ttl: int | None = None) -> None:
         ttl_seconds = ttl or self.default_ttl
