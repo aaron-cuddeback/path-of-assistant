@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -50,9 +52,14 @@ EXCLUDED_PREFIXES = (
     ".agents/",
     ".quarantine/",
     ".playwright-mcp/",
+    ".hypothesis/",
+    ".ruff_cache/",
     "dist/",
+    "formal/",
     "tests/",
     "backend/tests/",
+    "frontend/tests/",
+    "frontend/scripts/",
     "scripts/",
     "policy/",
 )
@@ -67,6 +74,7 @@ EXCLUDED_EXACT = frozenset(
         "glama.json",
         "backend/pyproject.toml",
         "backend/data/server_token",
+        "frontend/tsconfig.test.json",
         "assets/demo-thumbnail.jpg",
         "assets/overlay-demo-thumbnail.jpg",
         "assets/install-thumbnail.jpg",
@@ -228,6 +236,24 @@ def _file_bytes_for_archive(path: Path) -> bytes:
     return data
 
 
+def _normalize_archive_rel(raw: str, prefix: str) -> tuple[str, bool]:
+    if "\\" in raw:
+        raise ValueError(f"Release archive entry contains backslash: {raw!r}")
+    if raw.startswith("/") or not raw.startswith(prefix):
+        raise ValueError(f"Release archive entries must start with {prefix!r}: {raw!r}")
+    sub = raw[len(prefix) :]
+    if not sub:
+        return "", True
+    is_dir = sub.endswith("/")
+    body = sub[:-1] if is_dir else sub
+    parts = body.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Release archive entry has non-normalized path segment: {raw!r}")
+    if posixpath.normpath(body) != body:
+        raise ValueError(f"Release archive entry is not normalized: {raw!r}")
+    return body, is_dir
+
+
 def verify_archive_entries(
     names: list[str],
     *,
@@ -238,10 +264,21 @@ def verify_archive_entries(
     if not names:
         raise ValueError("Release archive is empty.")
     prefix = f"{BUNDLE_TOP_DIR}/"
-    bad_root = [n for n in names if not n.startswith(prefix)]
-    if bad_root:
-        raise ValueError(f"Release archive entries must start with {prefix!r}: {bad_root[:5]}")
-    rels = [n[len(prefix) :] for n in names if n != prefix and not n.endswith("/")]
+    rels: list[str] = []
+    seen_exact: set[str] = set()
+    seen_lower: dict[str, str] = {}
+    for name in names:
+        rel, is_dir = _normalize_archive_rel(name, prefix)
+        if is_dir:
+            continue
+        if rel in seen_exact:
+            raise ValueError(f"Duplicate release archive entry: {rel!r}")
+        low = rel.lower()
+        if low in seen_lower:
+            raise ValueError(f"Case-insensitive collision in release archive: {rel!r} vs {seen_lower[low]!r}")
+        seen_exact.add(rel)
+        seen_lower[low] = rel
+        rels.append(rel)
     bad_excl = [r for r in rels if not _should_include_tracked(r)]
     if bad_excl:
         raise ValueError(
@@ -260,18 +297,17 @@ def verify_archive_entries(
             "(update installer/build_release.py ALLOWED_RELEASE_PREFIXES/ALLOWED_RELEASE_EXACT): "
             f"{bad_allow[:10]}"
         )
-    rel_set = set(rels)
-    if require_frontend_index and "frontend/out/index.html" not in rel_set:
+    if require_frontend_index and "frontend/out/index.html" not in seen_exact:
         raise ValueError("Release archive is missing frontend/out/index.html.")
     if exec_modes is not None:
         missing_exec = [
             script
             for script in REQUIRED_UNIX_EXEC_SCRIPTS
-            if script not in rel_set or not (exec_modes.get(script, 0) & 0o111)
+            if script not in seen_exact or not (exec_modes.get(script, 0) & 0o111)
         ]
         if missing_exec:
             raise ValueError(
-                f"Release tar.gz is missing executable Unix scripts ({missing_exec})."
+                f"Release archive is missing executable Unix scripts ({missing_exec})."
             )
     return len(rels)
 
@@ -280,24 +316,50 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
     """Verify a .zip or .tar.gz release archive using the single-source rules."""
     if not archive_path.is_file():
         raise ValueError(f"Release archive not found: {archive_path}")
+    prefix = f"{BUNDLE_TOP_DIR}/"
     lower = archive_path.name.lower()
     if lower.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
+            names: list[str] = []
+            exec_modes: dict[str, int] = {}
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o177777
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Release archive contains forbidden symlink: {info.filename!r}")
+                rel, is_dir = _normalize_archive_rel(info.filename, prefix)
+                if info.is_dir() or is_dir:
+                    continue
+                if rel.endswith(".sh"):
+                    if info.create_system != 3:
+                        raise ValueError(
+                            f"Release zip .sh entry must use Unix create_system=3 (got {info.create_system}): {rel!r}"
+                        )
+                    if not (mode & 0o111):
+                        raise ValueError(f"Release zip .sh entry is missing executable mode bits: {rel!r}")
+                    exec_modes[rel] = mode & 0o7777
+                names.append(info.filename)
             return verify_archive_entries(
-                zf.namelist(),
+                names,
                 require_frontend_index=require_frontend_index,
-                exec_modes=None,
+                exec_modes=exec_modes,
             )
     if lower.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive_path, "r:gz") as tf:
-            members = tf.getmembers()
-            names = [m.name for m in members]
-            prefix = f"{BUNDLE_TOP_DIR}/"
-            exec_modes = {
-                m.name[len(prefix) :]: m.mode
-                for m in members
-                if m.isfile() and m.name.startswith(prefix)
-            }
+            names = []
+            exec_modes = {}
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise ValueError(f"Release archive contains forbidden link member: {member.name!r}")
+                if member.isdir():
+                    _normalize_archive_rel(member.name, prefix)
+                    continue
+                if not member.isreg():
+                    raise ValueError(f"Release archive contains non-regular tar member: {member.name!r}")
+                rel, is_dir = _normalize_archive_rel(member.name, prefix)
+                if is_dir:
+                    raise ValueError(f"Release archive regular tar member ends with '/': {member.name!r}")
+                names.append(member.name)
+                exec_modes[rel] = member.mode & 0o7777
             return verify_archive_entries(
                 names,
                 require_frontend_index=require_frontend_index,
@@ -314,18 +376,18 @@ def create_zip(stage_dir: Path) -> Path:
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for f in sorted(stage_dir.rglob("*")):
+            if f.is_symlink():
+                raise ValueError(f"Refusing to package symlink: {f}")
             if not f.is_file():
                 continue
             rel_posix = f.relative_to(stage_dir).as_posix()
             arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
-            if f.suffix == ".sh":
-                info = zipfile.ZipInfo(arcname)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.create_system = 3  # Unix
-                info.external_attr = (0o100755 & 0xFFFF) << 16
-                zf.writestr(info, _file_bytes_for_archive(f))
-            else:
-                zf.write(f, arcname=arcname)
+            info = zipfile.ZipInfo(arcname)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            mode = 0o100755 if f.suffix == ".sh" else 0o100644
+            info.external_attr = (mode & 0xFFFF) << 16
+            zf.writestr(info, _file_bytes_for_archive(f))
     verify_archive(zip_path)
     return zip_path
 
@@ -338,6 +400,8 @@ def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
 
     with tarfile.open(tar_path, "w:gz", compresslevel=9) as tf:
         for f in sorted(stage_dir.rglob("*")):
+            if f.is_symlink():
+                raise ValueError(f"Refusing to package symlink: {f}")
             if not f.is_file():
                 continue
             rel_posix = f.relative_to(stage_dir).as_posix()

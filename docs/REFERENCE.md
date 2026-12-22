@@ -76,12 +76,17 @@ Total tracked files `253`.
 - `.agents/`
 - `.claude/`
 - `.github/`
+- `.hypothesis/`
 - `.playwright-mcp/`
 - `.quarantine/`
+- `.ruff_cache/`
 - `backend/tests/`
 - `dist/`
 - `docs/`
 - `drafts/`
+- `formal/`
+- `frontend/scripts/`
+- `frontend/tests/`
 - `policy/`
 - `promo/`
 - `scripts/`
