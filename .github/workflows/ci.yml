@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, hardened, "stack/**"]
   pull_request:
-    branches: [main, hardened, "stack/**"]
+    branches: [main, hardened, "stack/**", "hardening/**"]
 
 permissions:
   contents: read

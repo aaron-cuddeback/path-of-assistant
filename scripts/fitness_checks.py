@@ -458,7 +458,8 @@ _UV_VALUE_FLAGS = frozenset({"-p", "--python", "--group", "--extra", "--with", "
 _SHELL_PREFIX_WORDS = frozenset(
     {"then", "do", "else", "elif", "if", "while", "until", "time", "exec", "command", "builtin", "nohup", "!", "{", "("}
 )
-_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir"})
+_POSIX_SHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 _NICE_VALUE_FLAGS = frozenset({"-n", "--adjustment"})
 _SUDO_VALUE_FLAGS = frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"})
@@ -467,7 +468,7 @@ _XVFB_VALUE_FLAGS = frozenset({"-e", "-f", "-n", "-p", "-s", "-w"})
 _RUN_TOOL_NAMES = frozenset({"uv", "poetry", "pipenv", "conda", "pdm"})
 _POSIX_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 _PWSH_SHELLS = frozenset({"pwsh", "powershell", "powershell.exe"})
-_LEADING_BLOCK_KW_RE = re.compile(r"^(?:(?:if|then|elif|else|do|while|until)\s+|!\s*)+")
+_IDENT_SUFFIX_RE = re.compile(r"(?:^|[\s;&|])[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_SHELL_DEPTH = 4
 
 
@@ -558,54 +559,6 @@ def _blank_quotes(line: str) -> str:
     return "".join(out)
 
 
-def _split_shell_segments(line: str, *, split_pipe: bool = False) -> list[str]:
-    segs: list[str] = []
-    start = 0
-    in_sq = False
-    in_dq = False
-    escaped = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_sq:
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if line[i : i + 2] in ("&&", "||"):
-                seg = line[start:i].strip()
-                if seg:
-                    segs.append(seg)
-                i += 2
-                start = i
-                continue
-            if ch == ";" or (split_pipe and ch == "|"):
-                seg = line[start:i].strip()
-                if seg:
-                    segs.append(seg)
-                i += 1
-                start = i
-                continue
-        i += 1
-    tail = line[start:].strip()
-    if tail:
-        segs.append(tail)
-    return segs
-
-
 def _safe_shlex_split(text: str) -> list[str]:
     try:
         return shlex.split(text)
@@ -613,7 +566,7 @@ def _safe_shlex_split(text: str) -> list[str]:
         return text.split()
 
 
-def _skip_balanced_cmd_subst(text: str, start: int) -> int:
+def _find_matching_cmd_subst(text: str, start: int) -> tuple[int, bool]:
     depth = 1
     in_sq = False
     in_dq = False
@@ -644,114 +597,71 @@ def _skip_balanced_cmd_subst(text: str, start: int) -> int:
             elif ch == ")":
                 depth -= 1
         i += 1
-    return i
+    return i, depth == 0
 
 
-def _strip_command_substitutions(text: str) -> str:
-    out: list[str] = []
+def _extract_and_mask_substitutions(script: str, depth: int = 0) -> tuple[str, list[str]]:
+    masked: list[str] = []
+    extracted: list[str] = []
     in_sq = False
+    in_dq = False
     escaped = False
     i = 0
-    n = len(text)
+    n = len(script)
     while i < n:
-        ch = text[i]
+        ch = script[i]
         if escaped:
             escaped = False
-            out.append(ch)
+            masked.append(ch)
             i += 1
             continue
         if ch == "\\" and not in_sq:
             escaped = True
-            out.append(ch)
+            masked.append(ch)
             i += 1
             continue
-        if ch == "'":
+        if ch == "'" and not in_dq:
             in_sq = not in_sq
-            out.append(ch)
+            masked.append(ch)
             i += 1
             continue
-        if not in_sq and text[i : i + 2] == "$(":
-            end = _skip_balanced_cmd_subst(text, i)
-            out.append(" ")
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            masked.append(ch)
+            i += 1
+            continue
+        if not in_sq and script[i : i + 2] == "$(":
+            end, closed = _find_matching_cmd_subst(script, i)
+            inner = script[i + 2 : end - 1] if closed else script[i + 2 : end]
+            if script[i : i + 3] == "$((":
+                if depth < _MAX_SHELL_DEPTH:
+                    _, nested = _extract_and_mask_substitutions(inner, depth + 1)
+                    extracted.extend(nested)
+            else:
+                extracted.append(inner)
+            masked.append(" ")
             i = end
             continue
         if not in_sq and ch == "`":
             j = i + 1
+            closed = False
             while j < n:
-                if text[j] == "\\":
+                if script[j] == "\\":
                     j += 2
                     continue
-                if text[j] == "`":
+                if script[j] == "`":
                     j += 1
+                    closed = True
                     break
                 j += 1
-            out.append(" ")
+            inner = script[i + 1 : j - 1] if closed else script[i + 1 : j]
+            extracted.append(inner)
+            masked.append(" ")
             i = j
             continue
-        out.append(ch)
+        masked.append(ch)
         i += 1
-    return "".join(out)
-
-
-def _extract_command_substitutions(text: str) -> list[str]:
-    found: list[str] = []
-    in_sq = False
-    escaped = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_sq:
-            escaped = True
-            i += 1
-            continue
-        if ch == "'":
-            in_sq = not in_sq
-            i += 1
-            continue
-        if not in_sq and text[i : i + 2] == "$(":
-            end = _skip_balanced_cmd_subst(text, i)
-            if text[i : i + 3] != "$((" and end > i + 3:
-                found.append(text[i + 2 : end - 1])
-            i = end
-            continue
-        if not in_sq and ch == "`":
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == "`":
-                    found.append(text[i + 1 : j])
-                    j += 1
-                    break
-                j += 1
-            i = j
-            continue
-        i += 1
-    return found
-
-
-def _split_subshell_parens(paren_view: str) -> tuple[int, str, int]:
-    cleaned = _LEADING_BLOCK_KW_RE.sub("", paren_view.lstrip())
-    open_count = 0
-    start = 0
-    n = len(cleaned)
-    while start < n and cleaned[start] in "( {\t":
-        if cleaned[start] == "(":
-            open_count += 1
-        start += 1
-    close_count = 0
-    end = n
-    while end > start and cleaned[end - 1] in ") }\t":
-        if cleaned[end - 1] == ")":
-            close_count += 1
-        end -= 1
-    return open_count, cleaned[start:end].strip(), close_count
+    return "".join(masked), extracted
 
 
 def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
@@ -787,7 +697,56 @@ def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
     return current
 
 
-def _skip_wrapper_flags(tokens: list[str], start: int, value_flags: frozenset[str], *, stop_at_env_assign: bool = False) -> int:
+def _split_pipe_stages(raw_pipe: str) -> list[str]:
+    stages: list[str] = []
+    start = 0
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(raw_pipe)
+    while i < n:
+        ch = raw_pipe[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "|":
+            stage = raw_pipe[start:i].strip()
+            if stage:
+                stages.append(stage)
+            if i + 1 < n and raw_pipe[i + 1] == "&":
+                i += 2
+            else:
+                i += 1
+            start = i
+            continue
+        i += 1
+    tail = raw_pipe[start:].strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _skip_wrapper_flags(
+    tokens: list[str],
+    start: int,
+    value_flags: frozenset[str],
+    *,
+    stop_at_env_assign: bool = False,
+) -> int:
     i = start
     while i < len(tokens):
         tok = tokens[i]
@@ -806,27 +765,13 @@ def _skip_wrapper_flags(tokens: list[str], start: int, value_flags: frozenset[st
     return i
 
 
-def _scan_shell_script_for_pytest(script: str, depth: int) -> list[list[str]]:
-    if depth > _MAX_SHELL_DEPTH:
-        return []
-    found: list[list[str]] = []
-    for line in _join_line_continuations(_strip_shell_comments(script)):
-        for seg in _split_shell_segments(line):
-            for stage in _split_shell_segments(seg, split_pipe=True):
-                found.extend(_extract_pytest_invocations(stage, depth))
-    return found
-
-
-def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
+def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[list[str]]:
     if depth > _MAX_SHELL_DEPTH:
         return []
     invocations: list[list[str]] = []
-    for inner_cmd in _extract_command_substitutions(stage):
-        invocations.extend(_scan_shell_script_for_pytest(inner_cmd, depth + 1))
-
-    cleaned = stage.lstrip("({ ")
-    tokens = _safe_shlex_split(cleaned)
+    tokens = _safe_shlex_split(stage.lstrip("({ "))
     i = 0
+    env_expansions = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok):
@@ -834,7 +779,44 @@ def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
             continue
         base = tok.rsplit("/", 1)[-1]
         if base == "env":
-            i = _skip_wrapper_flags(tokens, i + 1, _ENV_VALUE_FLAGS, stop_at_env_assign=True)
+            j = i + 1
+            expanded = False
+            while j < len(tokens):
+                etok = tokens[j]
+                if etok == "--":
+                    i = j + 1
+                    break
+                if etok in _ENV_VALUE_FLAGS:
+                    j += 2
+                    continue
+                if etok in ("-S", "--split-string") and j + 1 < len(tokens) and env_expansions < _MAX_SHELL_DEPTH:
+                    tokens = [*_safe_shlex_split(tokens[j + 1]), *tokens[j + 2 :]]
+                    i = 0
+                    env_expansions += 1
+                    expanded = True
+                    break
+                if etok.startswith("--split-string=") and env_expansions < _MAX_SHELL_DEPTH:
+                    split_val = etok.split("=", 1)[1]
+                    tokens = [*_safe_shlex_split(split_val), *tokens[j + 1 :]]
+                    i = 0
+                    env_expansions += 1
+                    expanded = True
+                    break
+                if etok.startswith("-S") and len(etok) > 2 and env_expansions < _MAX_SHELL_DEPTH:
+                    tokens = [*_safe_shlex_split(etok[2:]), *tokens[j + 1 :]]
+                    i = 0
+                    env_expansions += 1
+                    expanded = True
+                    break
+                if _ENV_ASSIGN_RE.match(etok) or (etok.startswith("-") and etok != "-"):
+                    j += 1
+                    continue
+                i = j
+                break
+            else:
+                i = j
+            if expanded:
+                continue
             continue
         if base in ("timeout", "gtimeout"):
             i = _skip_wrapper_flags(tokens, i + 1, _TIMEOUT_VALUE_FLAGS)
@@ -862,16 +844,18 @@ def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
         return invocations
 
     cmd = tokens[i]
-    cmd_base = cmd.rsplit("/", 1)[-1]
-    cmd_base_lower = cmd_base.lower()
+    cmd_base_lower = cmd.rsplit("/", 1)[-1].lower()
     if cmd_base_lower in _POSIX_SHELLS:
         j = i + 1
         while j < len(tokens):
             tok = tokens[j]
             if tok == "--":
                 break
-            if tok in ("-o", "+o"):
+            if tok in _POSIX_SHELL_VALUE_FLAGS:
                 j += 2
+                continue
+            if tok.startswith(("--rcfile=", "--init-file=")):
+                j += 1
                 continue
             if tok == "--command":
                 if j + 1 < len(tokens):
@@ -881,9 +865,10 @@ def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
                 if j + 1 < len(tokens):
                     invocations.extend(_scan_shell_script_for_pytest(tokens[j + 1], depth + 1))
                 break
-            if not tok.startswith("-"):
-                break
-            j += 1
+            if tok.startswith(("-", "+")):
+                j += 1
+                continue
+            break
         return invocations
 
     if cmd_base_lower in _PWSH_SHELLS:
@@ -916,6 +901,234 @@ def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
                 continue
             return invocations
     return invocations
+
+
+def _scan_shell_script_for_pytest(script: str, depth: int) -> list[list[str]]:
+    if depth > _MAX_SHELL_DEPTH:
+        return []
+    logical = "\n".join(_join_line_continuations(_strip_shell_comments(script)))
+    masked, extracted = _extract_and_mask_substitutions(logical, depth)
+    found: list[list[str]] = []
+    for sub_cmd in extracted:
+        found.extend(_scan_shell_script_for_pytest(sub_cmd, depth + 1))
+    in_sq = False
+    in_dq = False
+    escaped = False
+    buf: list[str] = []
+    i = 0
+    n = len(masked)
+
+    def _flush_stage() -> None:
+        raw = "".join(buf).strip()
+        buf.clear()
+        if raw:
+            for stage in _split_pipe_stages(raw):
+                found.extend(_extract_pytest_invocations_from_stage(stage, depth))
+
+    while i < n:
+        ch = masked[i]
+        if escaped:
+            escaped = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch in ("\n", ";", "(", ")"):
+                _flush_stage()
+                i += 1
+                continue
+            if masked[i : i + 2] in ("&&", "||"):
+                _flush_stage()
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+    _flush_stage()
+    return found
+
+
+def _update_case_stack(words: list[str], case_stack: list[str]) -> None:
+    for word in words:
+        if word == "case":
+            case_stack.append("word")
+        elif word == "in" and case_stack and case_stack[-1] == "word":
+            case_stack[-1] = "pattern"
+        elif word == "esac" and case_stack:
+            case_stack.pop()
+
+
+def _check_f11_script_body(script: str, rel: str, job_id: str, idx: int) -> str | None:
+    masked, extracted = _extract_and_mask_substitutions(script, 0)
+    for sub_cmd in extracted:
+        for pytest_args in _scan_shell_script_for_pytest(sub_cmd, 1):
+            if not _has_pytest_rs_flag(pytest_args):
+                return (
+                    f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
+                    f"pytest {' '.join(pytest_args)} "
+                    "(add '-rs' or include 's' in '--reportchars=...')"
+                )
+
+    pipefail_stack: list[bool] = [False]
+    scope_bufs: list[str] = [""]
+    scope_all_text: list[list[str]] = [[]]
+    case_stack: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(masked)
+
+    def _flush_pipe() -> str | None:
+        raw_pipe = scope_bufs[-1].strip()
+        scope_bufs[-1] = ""
+        if not raw_pipe:
+            return None
+        unquoted_pipe = _blank_quotes(raw_pipe)
+        _update_case_stack(unquoted_pipe.split(), case_stack)
+        stages = _split_pipe_stages(raw_pipe)
+        if len(stages) == 1:
+            pipefail_stack[-1] = _update_pipefail(unquoted_pipe, pipefail_stack[-1])
+        pipe_check_text = re.sub(r"\|&", "|", unquoted_pipe)
+        if not pipefail_stack[-1] and _PIPE_VERIFY_RE.search(pipe_check_text):
+            return (
+                f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
+                "(remove the pipe or add 'set -eo pipefail')"
+            )
+        for stage in stages:
+            for pytest_args in _extract_pytest_invocations_from_stage(stage, 0):
+                if not _has_pytest_rs_flag(pytest_args):
+                    return (
+                        f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
+                        f"pytest {' '.join(pytest_args)} "
+                        "(add '-rs' or include 's' in '--reportchars=...')"
+                    )
+        scope_all_text[-1].append(raw_pipe.replace("|", " "))
+        return None
+
+    while i < n:
+        ch = masked[i]
+        if escaped:
+            escaped = False
+            scope_bufs[-1] += ch
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            scope_bufs[-1] += ch
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            scope_bufs[-1] += ch
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            scope_bufs[-1] += ch
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "\n" or ch == ";":
+                is_case_end = False
+                sep_len = 1
+                if ch == ";":
+                    if masked[i : i + 3] == ";;&":
+                        sep_len = 3
+                        is_case_end = True
+                    elif masked[i : i + 2] in (";;", ";&"):
+                        sep_len = 2
+                        is_case_end = True
+                err = _flush_pipe()
+                if err:
+                    return err
+                if is_case_end and case_stack:
+                    case_stack[-1] = "pattern"
+                i += sep_len
+                continue
+            if masked[i : i + 2] in ("&&", "||"):
+                err = _flush_pipe()
+                if err:
+                    return err
+                i += 2
+                continue
+            if ch == "&":
+                prev_ch = masked[i - 1] if i > 0 else ""
+                next_ch = masked[i + 1] if i + 1 < n else ""
+                if prev_ch not in (">", "<", "|") and next_ch != ">":
+                    err = _flush_pipe()
+                    if err:
+                        return err
+                    i += 1
+                    continue
+            if ch == "(":
+                if case_stack and case_stack[-1] == "pattern":
+                    scope_bufs[-1] += ch
+                    i += 1
+                    continue
+                if _IDENT_SUFFIX_RE.search(scope_bufs[-1].rstrip()):
+                    k = i + 1
+                    while k < n and masked[k] in (" ", "\t"):
+                        k += 1
+                    if k < n and masked[k] == ")":
+                        scope_bufs[-1] += "()"
+                        i = k + 1
+                        continue
+                err = _flush_pipe()
+                if err:
+                    return err
+                pipefail_stack.append(pipefail_stack[-1])
+                scope_bufs.append("")
+                scope_all_text.append([])
+                i += 1
+                continue
+            if ch == ")":
+                err = _flush_pipe()
+                if err:
+                    return err
+                if case_stack and case_stack[-1] == "pattern":
+                    case_stack[-1] = "body"
+                    i += 1
+                    continue
+                inner_all = " ".join(scope_all_text.pop())
+                scope_bufs.pop()
+                if len(pipefail_stack) > 1:
+                    pipefail_stack.pop()
+                else:
+                    pipefail_stack = [False]
+                if not scope_bufs:
+                    scope_bufs.append("")
+                    scope_all_text.append([])
+                scope_bufs[-1] += f" ({inner_all}) "
+                i += 1
+                continue
+        scope_bufs[-1] += ch
+        i += 1
+
+    while len(scope_bufs) > 1:
+        err = _flush_pipe()
+        if err:
+            return err
+        inner_all = " ".join(scope_all_text.pop())
+        scope_bufs.pop()
+        if len(pipefail_stack) > 1:
+            pipefail_stack.pop()
+        scope_bufs[-1] += f" ({inner_all}) "
+    return _flush_pipe()
 
 
 def _has_pytest_rs_flag(args: list[str]) -> bool:
@@ -994,7 +1207,6 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 if (job_coe or step_coe) and _VERIFY_KW_RE.search(cleaned):
                     scope = "job" if job_coe else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
-                pipefail_stack: list[bool] = [False]
                 for line in logical_lines:
                     unquoted_line = _blank_quotes(line)
                     if _MASK_EXIT_RE.search(line):
@@ -1008,30 +1220,9 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                             f"exit-code masking ('; exit 0') found in {rel} ({job_id}#{idx}): "
                             f"{line} (remove the fallback so failures stop the job)"
                         )
-                    for seg in _split_shell_segments(line):
-                        unquoted_seg = _blank_quotes(seg)
-                        paren_view = _strip_command_substitutions(unquoted_seg).strip()
-                        open_count, inner, close_count = _split_subshell_parens(paren_view)
-                        for _ in range(open_count):
-                            pipefail_stack.append(pipefail_stack[-1])
-                        if "|" not in inner:
-                            pipefail_stack[-1] = _update_pipefail(inner, pipefail_stack[-1])
-                        if not pipefail_stack[-1] and _PIPE_VERIFY_RE.search(unquoted_seg):
-                            return (
-                                f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-                                "(remove the pipe or add 'set -eo pipefail')"
-                            )
-                        for _ in range(close_count):
-                            if len(pipefail_stack) > 1:
-                                pipefail_stack.pop()
-                        for stage in _split_shell_segments(seg, split_pipe=True):
-                            for pytest_args in _extract_pytest_invocations(stage):
-                                if not _has_pytest_rs_flag(pytest_args):
-                                    return (
-                                        f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
-                                        f"pytest {' '.join(pytest_args)} "
-                                        "(add '-rs' or include 's' in '--reportchars=...')"
-                                    )
+                err = _check_f11_script_body(cleaned, rel, job_id, idx)
+                if err:
+                    return err
     return None
 
 
