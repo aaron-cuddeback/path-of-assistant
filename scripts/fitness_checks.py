@@ -582,15 +582,22 @@ def _blank_quotes(line: str) -> str:
     return "".join(out)
 
 
+_WIN_LAUNCHER_RE = (
+    r"(?:pytest|py\.test|python(?:3(?:\.\d+)?)?|py|bash|sh|dash|zsh|ksh|"
+    r"pwsh|powershell|coverage|npm)"
+)
 _WIN_PATH_TOKEN_RE = re.compile(
     r'(["\'])((?:[A-Za-z]:\\|\\\\[^\\/\s"\']+\\)[^"\']*)\1'
     r"|((?:[A-Za-z]:\\|\\\\[^\\/\s\"']+\\)[^\s\"']+)"
-    r"|((?:"
+    r"|(?<![^\s])((?:"
     r"\.{1,2}\\[^\s\"']+"
-    r"|(?:[^\\/\s\"']+\\){2,}[^\s\"']+"
+    r"|(?:[^\\/\s\"']+\\){2,}(?:"
+    + _WIN_LAUNCHER_RE
+    + r"(?:\.(?:exe|cmd|bat))?|[^\\/\s\"']+\.(?:exe|cmd|bat))"
     r"|[^\\/\s\"']+\\[^\\/\s\"']+\.(?:exe|cmd|bat)"
-    r"|[^\\/\s\"']+\\(?:pytest|py\.test|python(?:3(?:\.\d+)?)?|py|bash|sh|dash|zsh|ksh|"
-    r"pwsh|powershell|coverage|npm)(?:\.(?:exe|cmd|bat))?"
+    r"|[^\\/\s\"']+\\"
+    + _WIN_LAUNCHER_RE
+    + r"(?:\.(?:exe|cmd|bat))?"
     r")[^\s\"']*)",
     re.IGNORECASE,
 )
@@ -603,7 +610,17 @@ def _cmd_basename(tok: str) -> str:
 
 def _normalize_windows_path_seps(text: str) -> str:
     def _repl(match: re.Match[str]) -> str:
-        return match.group(0).replace("\\", "/")
+        raw = match.group(0)
+        token = raw[1:-1] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'" else raw
+        try:
+            unescaped = shlex.split(token)
+        except ValueError:
+            unescaped = []
+        if len(unescaped) == 1:
+            base = _cmd_basename(unescaped[0])
+            if base in ("pytest", "py.test", "py") or _PYTHON_BIN_RE.match(base):
+                return raw
+        return raw.replace("\\", "/")
 
     return _WIN_PATH_TOKEN_RE.sub(_repl, text)
 
