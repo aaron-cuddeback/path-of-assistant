@@ -41,10 +41,21 @@ def _git_bytes(root: Path, args: list[str]) -> bytes:
     return proc.stdout
 
 
+def _is_protected_path(rel_path: str) -> bool:
+    backend_dir = str(ROOT / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    from app.updater import is_protected_path
+
+    return is_protected_path(rel_path)
+
+
 def _is_valid_data_path(rel_path: str) -> bool:
     if ".." in rel_path or rel_path.startswith("/") or "\\" in rel_path:
         return False
-    return ALLOWED_DATA_RE.match(rel_path) is not None
+    if ALLOWED_DATA_RE.match(rel_path) is None:
+        return False
+    return not _is_protected_path(rel_path)
 
 
 def sync_data(
@@ -67,7 +78,10 @@ def sync_data(
         candidates = sorted(line.strip() for line in ls_proc.stdout.splitlines() if line.strip().endswith(".json"))
         for rel in candidates:
             if not _is_valid_data_path(rel):
-                raise RuntimeError(f"Refusing unexpected path in upstream backend/data: {rel!r}")
+                raise RuntimeError(
+                    "Refusing unexpected or protected path in upstream backend/data "
+                    f"(checked against backend/app/updater.py:is_protected_path): {rel!r}"
+                )
         if not candidates:
             raise RuntimeError("No backend/data/*.json files found in source ref.")
 
@@ -88,6 +102,10 @@ def sync_data(
                 raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
 
             dest = root / rel
+            if dest.is_symlink():
+                raise RuntimeError(
+                    f"Refusing symlink destination in backend/data: {rel!r}"
+                )
             cur_bytes = dest.read_bytes() if dest.is_file() else None
             if cur_bytes == src_bytes:
                 unchanged.append(rel)

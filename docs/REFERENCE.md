@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `248`.
+Total tracked files `250`.
 
 | Area | Files |
 | --- | ---: |
@@ -20,7 +20,7 @@ Total tracked files `248`.
 | `installer` | 6 |
 | `policy` | 1 |
 | `scripts` | 4 |
-| `tests` | 18 |
+| `tests` | 20 |
 
 ## Game data tables (`backend/data/*.json`)
 
@@ -68,7 +68,6 @@ Total tracked files `248`.
 | `poe2wiki.net` | active-api | `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:17` |
 | `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:935` |
 | `www.poe2wiki.net` | active-api | `backend/app/agent.py:1767`, `backend/app/pob_parser.py:26`, `backend/app/tools/wiki.py:14`, `backend/app/tools/wiki.py:15` |
-| `{val` | link-or-metadata | `backend/app/security/http_guard.py:101` |
 
 ## Release archive exclusions and protected paths
 
