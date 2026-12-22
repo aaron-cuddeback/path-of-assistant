@@ -502,3 +502,138 @@ def test_sync_data_acquires_lock_blocks_peer_and_rechecks_dirty_tree(
     assert "Working tree is dirty" in w2_err
 
 
+
+def _clear_git_config_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key == "GIT_CONFIG_COUNT" or key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+def _prepare_sync_pair(tmp_path: Path, install_updater_policy: Callable[[Path], None], label: str) -> tuple[Path, Path]:
+    upstream = tmp_path / f"upstream_{label}"
+    fork = tmp_path / f"fork_{label}"
+    _init_git_repo(upstream)
+    _init_git_repo(fork)
+    (upstream / "backend" / "data").mkdir(parents=True)
+    (upstream / "backend" / "data" / "tree.json").write_text('{"v": 2}\n', encoding="utf-8")
+    _git(upstream, "add", "-A")
+    _git(upstream, "commit", "-m", "upstream data")
+    install_updater_policy(fork)
+    (fork / "backend" / "data").mkdir(parents=True)
+    (fork / "backend" / "data" / "tree.json").write_text('{"v": 1}\n', encoding="utf-8")
+    (fork / "scripts").mkdir(parents=True)
+    _git(fork, "config", "core.quotepath", "true")
+    _git(fork, "config", "diff.renames", "true")
+    return upstream, fork
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "scripts/evil café file.py",
+        "scripts/evil file.py",
+        "scripts/evil\tfile.py",
+    ],
+)
+def test_sync_game_data_rejects_quoted_and_special_character_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+    install_updater_policy: Callable[[Path], None],
+    rel_path: str,
+) -> None:
+    sd = load_script("sync_game_data")
+    _clear_git_config_env(monkeypatch)
+    upstream, fork = _prepare_sync_pair(tmp_path, install_updater_policy, "special")
+    target = fork / rel_path
+    target.write_text("before\n", encoding="utf-8")
+    _git(fork, "add", "-A")
+    _git(fork, "commit", "-m", "fork base")
+    target.write_text("after\n", encoding="utf-8")
+    with pytest.raises(RuntimeError) as caught:
+        sd.sync_data(
+            fork,
+            upstream_url=str(upstream),
+            source_ref="main",
+            dry_run=False,
+            allow_dirty=True,
+            update_reference=False,
+        )
+    assert str(caught.value) == f"Unexpected non-data files modified: {[rel_path]}"
+
+
+def test_sync_game_data_rejects_untracked_non_ascii_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+    install_updater_policy: Callable[[Path], None],
+) -> None:
+    sd = load_script("sync_game_data")
+    _clear_git_config_env(monkeypatch)
+    upstream, fork = _prepare_sync_pair(tmp_path, install_updater_policy, "untracked")
+    (fork / "scripts" / "keep.py").write_text("keep\n", encoding="utf-8")
+    _git(fork, "add", "-A")
+    _git(fork, "commit", "-m", "fork base")
+    rel_path = "scripts/untracked café.py"
+    (fork / rel_path).write_text("new\n", encoding="utf-8")
+    with pytest.raises(RuntimeError) as caught:
+        sd.sync_data(
+            fork,
+            upstream_url=str(upstream),
+            source_ref="main",
+            dry_run=False,
+            allow_dirty=True,
+            update_reference=False,
+        )
+    assert str(caught.value) == f"Unexpected non-data files modified: {[rel_path]}"
+
+
+def test_sync_game_data_rejects_rename_of_non_data_file_onto_data_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+    install_updater_policy: Callable[[Path], None],
+) -> None:
+    sd = load_script("sync_game_data")
+    _clear_git_config_env(monkeypatch)
+    upstream, fork = _prepare_sync_pair(tmp_path, install_updater_policy, "rename")
+    source = fork / "scripts" / "tool.py"
+    source.write_text("payload-content-same-0123456789-ABCDEFG\n", encoding="utf-8")
+    _git(fork, "add", "-A")
+    _git(fork, "commit", "-m", "fork base")
+    dest = fork / "backend" / "data" / "tool.json"
+    source.replace(dest)
+    _git(fork, "add", "-N", "backend/data/tool.json")
+    name_only = subprocess.run(
+        ["git", "-C", str(fork), "diff", "--name-only"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert name_only == ["backend/data/tool.json"]
+    with pytest.raises(RuntimeError) as caught:
+        sd.sync_data(
+            fork,
+            upstream_url=str(upstream),
+            source_ref="main",
+            dry_run=False,
+            allow_dirty=True,
+            update_reference=False,
+        )
+    assert str(caught.value) == "Unexpected non-data files modified: ['scripts/tool.py']"
+    assert dest.is_file()
+    assert not source.exists()
+
+
+def test_nul_separated_paths_drop_empty_trailing_segments(
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sd = load_script("sync_game_data")
+    assert sd._nul_separated_paths(b"") == []
+    assert sd._nul_separated_paths(b"backend/data/tree.json\x00") == ["backend/data/tree.json"]
+    assert sd._nul_separated_paths(b"backend/data/tree.json\x00scripts/evil file.py\x00") == [
+        "backend/data/tree.json",
+        "scripts/evil file.py",
+    ]
+
+

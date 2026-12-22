@@ -49,6 +49,10 @@ def _git_bytes(root: Path, args: list[str]) -> bytes:
     return proc.stdout
 
 
+def _nul_separated_paths(raw: bytes) -> list[str]:
+    return [path for path in raw.decode("utf-8").split("\x00") if path]
+
+
 def _is_protected_path(rel_path: str, root: Path = ROOT) -> bool:
     backend_dir = root / "backend"
     updater_py = backend_dir / "app" / "updater.py"
@@ -244,12 +248,12 @@ def sync_data(
 
             non_data_changes: list[str] = []
             if not dry_run:
-                diff_names = [
-                    p for p in _git(root, ["diff", "--name-only", "-z", "--no-renames"]).stdout.split("\0") if p
-                ]
-                untracked = [
-                    p for p in _git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout.split("\0") if p
-                ]
+                diff_names = _nul_separated_paths(
+                    _git_bytes(root, ["diff", "--name-only", "-z", "--no-renames"])
+                )
+                untracked = _nul_separated_paths(
+                    _git_bytes(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+                )
                 for rel in sorted(set(diff_names + untracked)):
                     if not _is_valid_data_path(rel, root):
                         non_data_changes.append(rel)
