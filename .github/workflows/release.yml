@@ -45,12 +45,17 @@ jobs:
           cache: "pip"
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install hash-locked deps, run fitness checks and backend tests
+      - name: Install hash-locked runtime dependencies
         shell: pwsh
-        run: |
-          python -m pip install --require-hashes -r backend/requirements.lock.txt
-          python scripts/fitness_checks.py
-          python -m pytest -q -rs backend/tests
+        run: python -m pip install --require-hashes -r backend/requirements.lock.txt
+
+      - name: Run fast CI fitness checks
+        shell: pwsh
+        run: python scripts/fitness_checks.py
+
+      - name: Run backend tests on Windows
+        shell: pwsh
+        run: python -m pytest -q -rs backend/tests
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh

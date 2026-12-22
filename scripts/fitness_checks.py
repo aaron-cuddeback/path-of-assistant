@@ -432,7 +432,6 @@ def _is_pytest_module(name: str) -> bool:
 
 
 def _python_m_invocation(tokens: list[str], j: int) -> tuple[str, list[str]] | None:
-    """Parse CPython `-m MODULE` or attached `-mMODULE`. Returns (module, remaining args)."""
     if j >= len(tokens):
         return None
     tok = tokens[j]
@@ -587,8 +586,8 @@ _WIN_LAUNCHER_RE = (
     r"pwsh|powershell|coverage|npm)"
 )
 _WIN_PATH_TOKEN_RE = re.compile(
-    r'(["\'])((?:[A-Za-z]:\\|\\\\[^\\/\s"\']+\\)[^"\']*)\1'
-    r"|((?:[A-Za-z]:\\|\\\\[^\\/\s\"']+\\)[^\s\"']+)"
+    r'(["\'])((?:[A-Za-z]:[\\/]|\\\\[^\\/\s"\']+\\)[^"\']*)\1'
+    r"|((?:[A-Za-z]:[\\/]|\\\\[^\\/\s\"']+\\)[^\s\"']+)"
     r"|(?<![^\s])((?:"
     r"\.{1,2}\\[^\s\"']+"
     r"|(?:[^\\/\s\"']+\\){2,}(?:"
@@ -1265,6 +1264,15 @@ def _is_exit_zero_stage(stage: str) -> bool:
     if i + 1 >= len(tokens):
         return False
     return tokens[i] == "exit" and re.fullmatch(r"\+?0+", tokens[i + 1]) is not None
+
+
+def _pwsh_preserves_native_status(stage: str) -> bool:
+    tokens = _safe_shlex_split(stage.lstrip("({ "))
+    return (
+        len(tokens) == 2
+        and tokens[0].lower() == "exit"
+        and tokens[1].lower() in ("$lastexitcode", "${lastexitcode}")
+    )
 
 
 def _split_shell_commands(script: str) -> list[str]:
@@ -2464,6 +2472,17 @@ def _check_f11_script_body(
                     return (
                         f"exit-code masking (unconditional 'exit 0' after verification command) in {rel} ({job_id}#{idx}): "
                         f"{stage} (remove the forced exit 0 so failures stop the job)"
+                    )
+                if (
+                    is_pwsh
+                    and seen_verify_stack[-1]
+                    and prev_sep in ("\n", ";")
+                    and stage.strip()
+                    and not _pwsh_preserves_native_status(stage)
+                ):
+                    return (
+                        f"exit-code masking (pwsh continues after verification command) in {rel} ({job_id}#{idx}): "
+                        f"{stage} (end the step with pytest's status so a later success cannot hide the failure)"
                     )
             for inner_script, inner_errexit, inner_pwsh in _extract_inline_shell_scripts(
                 stage, errexit_enabled_stack[-1]
