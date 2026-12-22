@@ -533,17 +533,18 @@ def _strip_shell_comments(script: str) -> list[str]:
     return kept
 
 
-def _join_line_continuations(lines: list[str]) -> list[str]:
+def _join_line_continuations(lines: list[str], *, is_pwsh: bool = False) -> list[str]:
     joined: list[str] = []
     buf = ""
+    cont = "`" if is_pwsh else "\\"
     for line in lines:
-        bs_count = 0
+        cont_count = 0
         for ch in reversed(line):
-            if ch == "\\":
-                bs_count += 1
+            if ch == cont:
+                cont_count += 1
             else:
                 break
-        if bs_count % 2 == 1:
+        if cont_count % 2 == 1:
             buf += line[:-1] + " "
         else:
             full = (buf + line).strip()
@@ -666,7 +667,9 @@ def _find_matching_cmd_subst(text: str, start: int) -> tuple[int, bool]:
     return i, depth == 0
 
 
-def _extract_and_mask_substitutions(script: str, depth: int = 0) -> tuple[str, list[str]]:
+def _extract_and_mask_substitutions(
+    script: str, depth: int = 0, *, is_pwsh: bool = False
+) -> tuple[str, list[str]]:
     masked: list[str] = []
     extracted: list[str] = []
     in_sq = False
@@ -708,14 +711,14 @@ def _extract_and_mask_substitutions(script: str, depth: int = 0) -> tuple[str, l
             inner = script[i + 2 : end - 1] if closed else script[i + 2 : end]
             if script[i : i + 3] == "$((":
                 if depth < _MAX_SHELL_DEPTH:
-                    _, nested = _extract_and_mask_substitutions(inner, depth + 1)
+                    _, nested = _extract_and_mask_substitutions(inner, depth + 1, is_pwsh=is_pwsh)
                     extracted.extend(nested)
             else:
                 extracted.append(inner)
             masked.append(" ")
             i = end
             continue
-        if not in_sq and ch == "`":
+        if not is_pwsh and not in_sq and ch == "`":
             j = i + 1
             closed = False
             while j < n:
@@ -1101,7 +1104,9 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         while j < len(tokens):
             tok_lower = tokens[j].lower()
             if tok_lower in ("-c", "-command") and j + 1 < len(tokens):
-                invocations.extend(_scan_shell_script_for_pytest(tokens[j + 1], depth + 1))
+                invocations.extend(
+                    _scan_shell_script_for_pytest(tokens[j + 1], depth + 1, is_pwsh=True)
+                )
                 break
             j += 1
         return invocations
@@ -1130,14 +1135,14 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
     return invocations
 
 
-def _scan_shell_script_for_pytest(script: str, depth: int) -> list[list[str]]:
+def _scan_shell_script_for_pytest(script: str, depth: int, *, is_pwsh: bool = False) -> list[list[str]]:
     if depth > _MAX_SHELL_DEPTH:
         return []
-    logical = "\n".join(_join_line_continuations(_strip_shell_comments(script)))
-    masked, extracted = _extract_and_mask_substitutions(logical, depth)
+    logical = "\n".join(_join_line_continuations(_strip_shell_comments(script), is_pwsh=is_pwsh))
+    masked, extracted = _extract_and_mask_substitutions(logical, depth, is_pwsh=is_pwsh)
     found: list[list[str]] = []
     for sub_cmd in extracted:
-        found.extend(_scan_shell_script_for_pytest(sub_cmd, depth + 1))
+        found.extend(_scan_shell_script_for_pytest(sub_cmd, depth + 1, is_pwsh=is_pwsh))
     in_sq = False
     in_dq = False
     escaped = False
@@ -1159,7 +1164,7 @@ def _scan_shell_script_for_pytest(script: str, depth: int) -> list[list[str]]:
             buf.append(ch)
             i += 1
             continue
-        if ch == "\\" and not in_sq:
+        if ch == "\\" and not in_sq and not is_pwsh:
             escaped = True
             buf.append(ch)
             i += 1
@@ -2488,8 +2493,8 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
 def _script_has_verify(script: str, depth: int = 0, *, is_pwsh: bool = False) -> bool:
     if depth > _MAX_SHELL_DEPTH:
         return False
-    logical = "\n".join(_join_line_continuations(_strip_shell_comments(script)))
-    masked, extracted = _extract_and_mask_substitutions(logical, depth)
+    logical = "\n".join(_join_line_continuations(_strip_shell_comments(script), is_pwsh=is_pwsh))
+    masked, extracted = _extract_and_mask_substitutions(logical, depth, is_pwsh=is_pwsh)
     for sub_cmd in extracted:
         if _script_has_verify(sub_cmd, depth + 1, is_pwsh=is_pwsh):
             return True
@@ -2517,7 +2522,7 @@ def _script_has_verify(script: str, depth: int = 0, *, is_pwsh: bool = False) ->
             buf.append(ch)
             i += 1
             continue
-        if ch == "\\" and not in_sq:
+        if ch == "\\" and not in_sq and not is_pwsh:
             escaped = True
             buf.append(ch)
             i += 1
@@ -2634,16 +2639,18 @@ def _check_f11_script_body(
         if exp_err:
             return f"{exp_err} in {rel} ({job_id}#{idx})"
     if depth == 0:
-        for pytest_args in _scan_shell_script_for_pytest(script, 0):
+        for pytest_args in _scan_shell_script_for_pytest(script, 0, is_pwsh=is_pwsh):
             if not _has_pytest_rs_flag(pytest_args):
                 return (
                     f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
                     f"pytest {' '.join(pytest_args)} "
                     "(add '-rs' or include 's' in '--reportchars=...')"
                 )
-    masked, extracted = _extract_and_mask_substitutions(script, depth)
+    if is_pwsh:
+        script = "\n".join(_join_line_continuations(script.splitlines(), is_pwsh=True))
+    masked, extracted = _extract_and_mask_substitutions(script, depth, is_pwsh=is_pwsh)
     for sub_cmd in extracted:
-        for pytest_args in _scan_shell_script_for_pytest(sub_cmd, depth + 1):
+        for pytest_args in _scan_shell_script_for_pytest(sub_cmd, depth + 1, is_pwsh=is_pwsh):
             if not _has_pytest_rs_flag(pytest_args):
                 return (
                     f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
@@ -2878,7 +2885,7 @@ def _check_f11_script_body(
             scope_check_bufs[-1] += ch
             i += 1
             continue
-        if ch == "\\" and not in_sq:
+        if ch == "\\" and not in_sq and not is_pwsh:
             escaped = True
             scope_bufs[-1] += ch
             scope_check_bufs[-1] += ch
@@ -3295,9 +3302,11 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
             for step in job.steps:
                 if step.run is None:
                     continue
-                logical_lines = _join_line_continuations(_strip_shell_comments(step.run))
-                cleaned = "\n".join(logical_lines)
                 step_is_pwsh = _step_is_pwsh(step.shell, job.runs_on_windows)
+                logical_lines = _join_line_continuations(
+                    _strip_shell_comments(step.run), is_pwsh=step_is_pwsh
+                )
+                cleaned = "\n".join(logical_lines)
                 has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned)) or _script_has_verify(
                     cleaned, 0, is_pwsh=step_is_pwsh
                 )
