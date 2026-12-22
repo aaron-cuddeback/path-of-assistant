@@ -1733,6 +1733,33 @@ _PWSH_VALUE_FLAGS = frozenset(
     }
 )
 _HELPER_SCRIPT_SUFFIXES = (".sh", ".bash")
+_INTERP_HELPER_SUFFIXES = (".py", ".pyw", ".js", ".mjs", ".cjs", ".pl", ".rb")
+_INTERP_FILE_BINS = frozenset({"perl", "ruby", "node", "nodejs"})
+_PY_LAUNCH_NAMES = frozenset(
+    {
+        "run",
+        "call",
+        "Popen",
+        "check_call",
+        "check_output",
+        "getoutput",
+        "getstatusoutput",
+        "system",
+        "popen",
+        "execv",
+        "execvp",
+        "execve",
+        "execvpe",
+        "spawnv",
+        "spawnvp",
+        "spawnve",
+        "spawnl",
+        "spawnlp",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+    }
+)
+_BASH_ENV_ASSIGN_RE = re.compile(r"(?:^|[\s;|&])(?:export\s+)?(?:BASH_ENV|ENV)=([^\s;|&]+)")
 _GIT_SCAN_LIMIT = "scan-limit"
 _AWK_VALUE_FLAGS = frozenset({"-v", "-F", "--assign", "--field-separator"})
 _SHELL_REDIR_OP_ONLY = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", "&>", "&>>", ">|"})
@@ -2925,29 +2952,141 @@ def _helper_script_is_syntax_check(tokens: list[str]) -> bool:
     return False
 
 
+def _looks_like_helper_ref(token: str) -> bool:
+    if not token or token in {"-", "{}", "{", "}"}:
+        return token == "{}"
+    if any(marker in token for marker in ("$", "`", "*", "?", "[")):
+        return True
+    if "/" in token or "\\" in token or token.startswith("."):
+        return True
+    lowered = token.lower()
+    return lowered.endswith(_HELPER_SCRIPT_SUFFIXES) or lowered.endswith(_INTERP_HELPER_SUFFIXES)
+
+
+def _first_script_operand(tokens: list[str], *, value_flags: frozenset[str], skip_modules: bool = False) -> str | None:
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"-c", "-"} or (tok.startswith("-c") and tok != "-c" and not tok.startswith("--")):
+            return None
+        if skip_modules and (tok == "-m" or (tok.startswith("-m") and len(tok) > 2)):
+            return None
+        if tok == "--":
+            return tokens[i + 1] if i + 1 < len(tokens) else None
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith(("-", "+")):
+            i += 1
+            continue
+        if tok in _SHELL_REDIR_OP_ONLY or _SHELL_REDIR_TOKEN_RE.match(tok):
+            return None
+        return tok
+    return None
+
+
+def _python_script_operand(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    base = _command_basename(tokens[0])
+    if not (_PYTHON_BIN_RE.match(base) or base == "py"):
+        return None
+    return _first_script_operand(tokens, value_flags=_PY_VALUE_FLAGS, skip_modules=True)
+
+
+def _interp_script_operand(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    base = _command_basename(tokens[0])
+    if base not in _INTERP_FILE_BINS:
+        return None
+    if _inline_interp_payload(tokens) is not None:
+        return None
+    return _first_script_operand(tokens, value_flags=frozenset())
+
+
+def _stage_env_helper_files(stage: str) -> list[str]:
+    found: list[str] = []
+    for match in _BASH_ENV_ASSIGN_RE.finditer(stage):
+        found.append(match.group(1).strip("\"'"))
+    tokens = _stage_tokens(stage)
+    for tok in tokens:
+        if tok.startswith(("BASH_ENV=", "ENV=")):
+            found.append(tok.split("=", 1)[1])
+    return found
+
+
+def _find_exec_helper_scripts(tokens: list[str]) -> list[str]:
+    starts: list[str] = []
+    name: str | None = None
+    found: list[str] = []
+    i = 1
+    saw_expr = False
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _FIND_EXEC_FLAGS:
+            saw_expr = True
+            j = i + 1
+            exec_tokens: list[str] = []
+            while j < len(tokens) and tokens[j] not in _FIND_EXEC_TERMINATORS:
+                exec_tokens.append(tokens[j])
+                j += 1
+            exec_helpers = _stage_helper_scripts(" ".join(exec_tokens)) if exec_tokens else []
+            if "{}" in exec_tokens or any(item == "{}" for item in exec_helpers):
+                if name is None or any(marker in name for marker in ("$", "`", "*", "?", "[")):
+                    found.append("?")
+                else:
+                    for start in starts or ["."]:
+                        if any(marker in start for marker in ("$", "`", "*", "?", "[")):
+                            found.append("?")
+                        elif start in {".", "./"}:
+                            found.append(name)
+                        else:
+                            found.append(f"{start.rstrip('/')}/{name}")
+            found.extend(item for item in exec_helpers if item != "{}")
+            i = j
+            continue
+        if tok == "-name" and i + 1 < len(tokens):
+            saw_expr = True
+            name = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-") or tok in {"(", ")", "!"}:
+            saw_expr = True
+            i += 1
+            continue
+        if not saw_expr:
+            starts.append(tok)
+        i += 1
+    return found
+
+
 def _stage_helper_scripts(stage: str) -> list[str]:
+    found: list[str] = []
+    found.extend(_stage_env_helper_files(stage))
     tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens:
-        return []
+        return found
     if _command_basename(tokens[0]) == "xargs":
         tokens = _xargs_command_tokens(tokens)
         if not tokens:
-            return []
+            return found
     base = _command_basename(tokens[0])
-    found: list[str] = []
     if base in _POSIX_SHELLS:
         if (
             _shell_inline_payload(tokens) is not None
             or _helper_script_is_syntax_check(tokens)
             or _shell_has_stdin_flag(tokens)
         ):
-            return _stage_stdin_redirect_files(stage)
+            found.extend(_stage_stdin_redirect_files(stage))
+            return found
         i = 1
+        helper: str | None = None
         while i < len(tokens):
             tok = tokens[i]
             if tok == "--":
                 if i + 1 < len(tokens) and not tokens[i + 1].startswith(("<", ">")):
-                    found.append(tokens[i + 1])
+                    helper = tokens[i + 1]
                 break
             if tok in _POSIX_SHELL_VALUE_FLAGS:
                 i += 2
@@ -2957,13 +3096,33 @@ def _stage_helper_scripts(stage: str) -> list[str]:
                 continue
             if tok in _SHELL_REDIR_OP_ONLY or _SHELL_REDIR_TOKEN_RE.match(tok):
                 break
-            found.append(tok)
+            helper = tok
             break
-        if not found:
-            return _stage_stdin_redirect_files(stage)
-    elif base in {".", "source"} and len(tokens) > 1:
+        if helper is not None:
+            found.append(helper)
+        else:
+            found.extend(_stage_stdin_redirect_files(stage))
+        return found
+    if base in {".", "source"} and len(tokens) > 1:
         found.append(tokens[1])
-    elif tokens[0].endswith(_HELPER_SCRIPT_SUFFIXES) or base.endswith(_HELPER_SCRIPT_SUFFIXES):
+        return found
+    py_script = _python_script_operand(tokens)
+    if py_script is not None:
+        found.append(py_script)
+        return found
+    interp_script = _interp_script_operand(tokens)
+    if interp_script is not None:
+        found.append(interp_script)
+        return found
+    if base == "find":
+        found.extend(_find_exec_helper_scripts(tokens))
+        return found
+    if (
+        tokens[0].endswith(_HELPER_SCRIPT_SUFFIXES)
+        or base.endswith(_HELPER_SCRIPT_SUFFIXES)
+        or tokens[0].endswith(_INTERP_HELPER_SUFFIXES)
+        or tokens[0].startswith(("./", "../", ".\\", "..\\"))
+    ):
         found.append(tokens[0])
     return found
 
@@ -3187,6 +3346,83 @@ def _stage_scan_workdir(root: Path | None, workdir: str | None, stage: str) -> t
     return _join_helper_workdir(root, workdir, chdir)
 
 
+def _ast_const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _ast_argv(node: ast.AST) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        values: list[str] = []
+        for elt in node.elts:
+            text = _ast_const_str(elt)
+            if text is None:
+                return None
+            values.append(text)
+        return values
+    text = _ast_const_str(node)
+    if text is None:
+        return None
+    return _safe_shlex_split(text)
+
+
+def _git_error_from_argv(argv: list[str]) -> str | None:
+    if not argv or _command_basename(argv[0]) != "git":
+        return None
+    if _git_args_configure_alias(argv[1:]):
+        return "disallowed git alias configuration"
+    parsed = _parse_git_subcommand(argv[1:])
+    return _git_subcommand_error(parsed if parsed is not None else "")
+
+
+def _scan_python_source_for_disallowed_git(payload: str) -> str | None:
+    try:
+        tree = ast.parse(payload)
+    except SyntaxError:
+        return "disallowed git invocation with unresolved arguments"
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if name not in _PY_LAUNCH_NAMES:
+            continue
+        candidates: list[ast.AST] = list(node.args)
+        for keyword in node.keywords:
+            if keyword.arg in {None, "args"}:
+                candidates.append(keyword.value)
+        for candidate in candidates:
+            argv = _ast_argv(candidate)
+            if argv is None:
+                continue
+            err = _git_error_from_argv(argv)
+            if err:
+                return err
+            if argv and _command_basename(argv[0]) != "git":
+                nested = _scan_script_for_disallowed_git(" ".join(argv))
+                if nested:
+                    return nested
+    return None
+
+
+def _scan_interp_source_for_disallowed_git(payload: str) -> str | None:
+    for subcmd in _git_subcommands_from_python_payload(payload):
+        err = _git_subcommand_error(subcmd)
+        if err:
+            return err
+    if _python_payload_configures_git_alias(payload):
+        return "disallowed git alias configuration"
+    return _scan_script_for_disallowed_git(payload)
+
+
+def _is_python_shell(shell_spec: object) -> bool:
+    if not isinstance(shell_spec, str) or not shell_spec.strip():
+        return False
+    base = _shell_base_name(shell_spec)
+    return bool(_PYTHON_BIN_RE.match(base) or base == "py")
+
+
 def _scan_helper_script(
     root: Path,
     script_ref: str,
@@ -3218,6 +3454,11 @@ def _scan_helper_script(
         text = resolved.read_text(encoding="utf-8")
     except OSError:
         return "disallowed unreadable helper script"
+    suffix = resolved.suffix.lower()
+    if suffix in {".py", ".pyw"}:
+        return _scan_python_source_for_disallowed_git(text)
+    if suffix in {".js", ".mjs", ".cjs", ".pl", ".rb"}:
+        return _scan_interp_source_for_disallowed_git(text)
     return _scan_script_for_disallowed_git(text, root=root, seen_helpers=seen, workdir=workdir)
 
 
@@ -3254,26 +3495,47 @@ def _check_workflow_git_stage(
     return None
 
 
+def _stage_feeds_stdin_shell(stage: str) -> bool:
+    if _stage_is_stdin_shell(stage):
+        return True
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
+    if not tokens or _command_basename(tokens[0]) != "xargs":
+        return False
+    cmd = _xargs_command_tokens(tokens)
+    if not cmd:
+        return False
+    return _stage_is_stdin_shell(" ".join(shlex.quote(tok) for tok in cmd))
+
+
+def _producer_named_helper_files(stage: str) -> list[str]:
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
+    if not tokens:
+        return []
+    found: list[str] = []
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            found.extend(item for item in tokens[i + 1 :] if _looks_like_helper_ref(item))
+            break
+        if tok in _SHELL_REDIR_OP_ONLY or _SHELL_REDIR_TOKEN_RE.match(tok):
+            break
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        if _looks_like_helper_ref(tok):
+            found.append(tok)
+        i += 1
+    return found
+
+
 def _pipe_stdin_cat_files(stages: list[str]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for idx, stage in enumerate(stages[1:], start=1):
-        if not _stage_is_stdin_shell(stage):
+        if not _stage_feeds_stdin_shell(stage):
             continue
         for producer in stages[:idx]:
-            tokens = _unwrap_workflow_launchers(_stage_tokens(producer))
-            if not tokens or _command_basename(tokens[0]) != "cat":
-                continue
-            i = 1
-            while i < len(tokens):
-                tok = tokens[i]
-                if tok == "--":
-                    found.extend((item, producer) for item in tokens[i + 1 :])
-                    break
-                if tok.startswith("-") and tok != "-":
-                    i += 1
-                    continue
-                found.append((tok, producer))
-                i += 1
+            found.extend((item, producer) for item in _producer_named_helper_files(producer))
     return found
 
 
@@ -4132,6 +4394,10 @@ def _check_f11_script_body(
         return (
             f"process substitution ('<(...)' / '>(...)') is disallowed on verification steps in {rel} ({job_id}#{idx})"
         )
+    if root is not None:
+        subst_err = _scan_script_substitutions_for_git(script, root=root, workdir=workdir)
+        if subst_err:
+            return f"{subst_err} in {rel} ({job_id}#{idx})"
     for sub_cmd in extracted:
         if _script_has_verify(sub_cmd, depth + 1, is_pwsh=is_pwsh):
             return (
@@ -4148,15 +4414,11 @@ def _check_f11_script_body(
             enforce_allowlist=check_allowlist,
             errexit_initial=False,
             is_pwsh=is_pwsh,
-            root=root,
+            root=None,
             workdir=workdir,
         )
         if err:
             return err
-    if root is not None:
-        subst_err = _scan_script_substitutions_for_git(script, root=root, workdir=workdir)
-        if subst_err:
-            return f"{subst_err} in {rel} ({job_id}#{idx})"
 
     pipefail_stack: list[bool] = [False]
     errexit_enabled_stack: list[bool] = [errexit_initial]
@@ -4800,6 +5062,16 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                         return (
                             f"disallowed env override '{env_name}' in {rel} ({job_id}#{step.index})"
                         )
+                    if env_name in {"BASH_ENV", "ENV"}:
+                        return (
+                            f"disallowed helper script path in {rel} ({job_id}#{step.index})"
+                        )
+                if _is_python_shell(step.shell):
+                    py_err = _scan_python_source_for_disallowed_git(cleaned)
+                    if py_err is None:
+                        py_err = _scan_interp_source_for_disallowed_git(cleaned)
+                    if py_err:
+                        return f"{py_err} in {rel} ({job_id}#{step.index})"
                 if step_is_verify:
                     for env_key in (*doc.env_keys, *job.env_keys, *step.env_keys):
                         env_err = _check_verify_env_name(env_key, allow_shell_vars=False)

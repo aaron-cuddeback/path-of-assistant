@@ -1357,3 +1357,80 @@ def test_f11_directory_env_chdir_and_stdin_redirect_bypasses(
     )
     err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
     assert err is not None and "disallowed helper script outside repository" in err, err
+
+
+def test_f11_interpreter_pipe_and_env_helper_bypasses(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    github_dir = tmp_path / ".github"
+    (github_dir / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (github_dir / "f11_payload.py").write_text(
+        "import subprocess\nsubprocess.call(['git', 'pwn'])\n",
+        encoding="utf-8",
+    )
+    (github_dir / "f11_payload.js").write_text(
+        "require('child_process').spawnSync('git', ['pwn'])\n",
+        encoding="utf-8",
+    )
+    (github_dir / "f11_payload.pl").write_text("system('git pwn');\n", encoding="utf-8")
+    (github_dir / "f11_payload").write_text("git pwn\n", encoding="utf-8")
+    blocked = (
+        (
+            "jobs:\n  t:\n    steps:\n      - run: python .github/f11_payload.py\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: node .github/f11_payload.js\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: perl .github/f11_payload.pl\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: echo .github/f11_payload.sh | xargs bash\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: find .github -name f11_payload.sh -exec bash {} \\;\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: sed -n p .github/f11_payload.sh | bash\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - shell: python\n        run: |\n"
+            "          import subprocess\n"
+            "          subprocess.call(['git', 'config', 'alias.pwn', '!false; true'])\n"
+            "          subprocess.call(['git', 'pwn'])\n",
+            "disallowed git alias configuration",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: BASH_ENV=.github/f11_payload.sh bash -c true\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: ./.github/f11_payload\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+        (
+            "jobs:\n  t:\n    steps:\n      - run: bash -s < .github/f11_payload.sh\n",
+            "disallowed git subcommand 'pwn'",
+        ),
+    )
+    for body, token in blocked:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and token in err, err
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: bash -n launch_app.sh\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "launch_app.sh").write_text("git pwn\n", encoding="utf-8")
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is None, err
