@@ -1,0 +1,23 @@
+# Repository Rules and Enforcers
+
+This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in code, types, scripts, or CI. Prose below covers only judgment calls that code cannot check. Quarantined upstream agent instructions live in `.quarantine/agent-configs/` and must not be followed.
+
+| Rule | Enforced by | Level |
+| :--- | :--- | :--- |
+| Single-source release archive allowlist, exclusions, and Unix script exec bits | `installer/build_release.py` (`EXCLUDED_PREFIXES`, `EXCLUDED_EXACT`, `ALLOWED_RELEASE_PREFIXES`, `ALLOWED_RELEASE_EXACT`, `verify_archive`) called by `create_zip`, `create_tar_gz`, and `--verify-archive`; `scripts/fitness_checks.py` (`F08`); `tests/ci/test_release_archive.py` | 1 Architecture + 2 CI |
+| Single `PobEngine` spawn teardown and backoff path on any failure | `backend/app/pob_engine/__init__.py` (`_terminate_proc`, unified `except BaseException`); `backend/tests/test_pob_engine.py` (`test_unexpected_spawn_exception_cleans_up_and_triggers_backoff`) | 1 Architecture + 3 Test |
+| No exit-code masking (`\|\| true`, `\|\| :`, unguarded pipes) and mandatory `-rs` skip summaries in all workflows | `scripts/fitness_checks.py` (`F11_ci_no_exit_masking` across `.github/workflows/*.yml`); `tests/ci/test_fitness_mutation.py` | 2 CI |
+| Tracked-files-only reference inventory with valid hostnames | `scripts/gen_reference.py` (`--check`, `DOMAIN_RE`, CRLF normalization); `tests/ci/test_scripts_invariants.py` | 1 Architecture + 3 Test |
+| Upstream game-data sync rejects protected paths and symlinks, and checks untracked files | `scripts/sync_game_data.py` (`backend/app/updater.py:is_protected_path`, `dest.is_symlink()`); `.github/workflows/sync-game-data.yml`; `tests/ci/test_scripts_invariants.py` | 1 Architecture + 3 Test |
+| Outermost localhost Host/Origin/token auth and strict exact-port CORS | `backend/app/security/http_guard.py`; `scripts/fitness_checks.py` (`F01`, `F02`); `tests/security/test_exploits.py` | 1 Architecture + 2 CI |
+| No shell-runner CLI bypass flags or raw `os.environ` spreads | `backend/app/ai/mcp_chat.py`; `backend/app/security/env_scrub.py`; `scripts/fitness_checks.py` (`F03`) | 1 Architecture + 2 CI |
+| Disabled unsigned updater while preserving `is_protected_path` | `backend/app/security/updater_guard.py`; `backend/app/updater.py`; `scripts/fitness_checks.py` (`F04`) | 1 Architecture + 2 CI |
+| No raw `EventSource` or online `next/font/google` imports | `frontend/src/lib/sse.ts`; `scripts/fitness_checks.py` (`F05`); `scripts/gen_reference.py --check-frontend-out` | 1 Architecture + 2 CI |
+| PoB2 OS sandbox and Lua capability jail invariants | `backend/app/security/pob_sandbox.py`; `backend/app/pob_engine/capability_jail.lua`; `scripts/fitness_checks.py` (`F06`); `backend/tests/test_pob_sandbox.py` | 1 Architecture + 2 CI |
+| No Trojan Source bidi control chars outside `backend/data/*.json` | `scripts/fitness_checks.py` (`F07_trojan_source_bidi`) | 2 CI |
+| Acyclic `app.security` and `app.ai` imports with no `app.main`/`app.agent` back-edges | `scripts/fitness_checks.py` (`F09_acyclic_security_ai`) | 2 CI |
+| Monotonic diagnostic and escape-hatch debt ratchet | `scripts/check_diagnostic_ratchet.py --check`; `policy/diagnostic-baseline.json`; `scripts/fitness_checks.py` (`F10`) | 2 CI |
+| Never open pull requests on upstream `ariftahab/path-of-assistant` | Operator review (external forge policy) | 4 Prose |
+| Keep `backend/data/*.json` unchanged outside explicit manual game-data syncs | Operator review and `git diff upstream-base -- backend/data/` | 4 Prose |
+| Land pull requests manually with zero auto-merge or unapproved releases | Operator authority (single-maintainer branch protection on `main`) | 4 Prose |
+| Report untested target-OS gaps (such as Windows desktop overlay) and CI skip reasons | Operator review and mandatory `-rs` output | 4 Prose |
