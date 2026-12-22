@@ -1,5 +1,7 @@
 "use client";
 
+import { connectOverlayEvents } from "@/lib/sse";
+
 import { useEffect, useState } from "react";
 import {
   OverlayComparisonResult,
@@ -53,8 +55,8 @@ export default function ItemEquipPanel({
         onComparisonChange(next);
       }
     };
-    const es = new EventSource(getOverlayEventsUrl());
-    es.onmessage = (ev) => {
+    const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
+      const ev = { data: rawData };
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "connected") {
@@ -68,7 +70,7 @@ export default function ItemEquipPanel({
       } catch {
         // keep-alive comment
       }
-    };
+    });
     const giveUp = window.setTimeout(() => setTimedOut(true), (timeoutS + 10) * 1000);
     return () => {
       es.close();

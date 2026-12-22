@@ -65,10 +65,24 @@ def equip_last_compared(
             "Nothing was equipped: the tool only talks to the Path of Assistant server on this PC (127.0.0.1).",
         )
     body = json.dumps(payload_in).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("POA_SERVER_TOKEN", "").strip()
+    if not token:
+        try:
+            from pathlib import Path
+
+            tok_file = os.environ.get("POA_TOKEN_FILE", "").strip()
+            path = Path(tok_file) if tok_file else (Path(__file__).resolve().parents[2] / "data" / "server_token")
+            if path.is_file():
+                token = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    if token:
+        headers["X-POA-Token"] = token
     request = urllib.request.Request(
         f"{base}/api/overlay/equip-last-compared",
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:

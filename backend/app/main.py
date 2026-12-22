@@ -19,7 +19,6 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
@@ -86,10 +85,19 @@ async def _client_log_poll_loop() -> None:
         await asyncio.sleep(1.5)
 
 
+from app.security.http_guard import (
+    cleanup_server_token,
+    install_security_middleware,
+    require_auth,
+    write_server_token,
+)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     apply_saved_cli_choices()
     clear_restart_flag()
+    active_token = write_server_token()
     overlay_hub.poll_client_log()
     poll_task = asyncio.create_task(_client_log_poll_loop())
     try:
@@ -103,6 +111,7 @@ async def lifespan(_app: FastAPI):
         cancel_update_on_close()
         pob_engine.shutdown()
         await cache.close()
+        cleanup_server_token(active_token)
 
 
 app = FastAPI(
@@ -111,14 +120,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+install_security_middleware(app, exact_origins=settings.cors_origin_list)
 app.include_router(app_settings_router)
 
 
@@ -1764,25 +1766,7 @@ async def overlay_equip_last_compared_endpoint(req: OverlayEquipLastComparedRequ
     return {k: v for k, v in result.items() if k not in ("loaded_build", "comparison")}
 
 
-def _same_site_request(request: Request) -> None:
-    """Refuse a body-less POST that another web site makes the browser send.
-
-    A POST without a JSON body needs no CORS preflight, so the CORS middleware alone does not stop
-    it. Browsers always send ``Origin`` on a cross-site POST: it must be this server itself or one
-    of the configured CORS origins. Requests without ``Origin`` (the overlay process, scripts) pass.
-    """
-    origin = request.headers.get("origin")
-    if origin is None:
-        return
-    if origin in settings.cors_origin_list:
-        return
-    host = (request.headers.get("host") or "").lower()
-    if host and urlsplit(origin).netloc.lower() == host:
-        return
-    raise HTTPException(status_code=403, detail="Cross-origin request refused.")
-
-
-@app.post("/api/overlay/clear-comparison", dependencies=[Depends(_same_site_request)])
+@app.post("/api/overlay/clear-comparison", dependencies=[Depends(require_auth)])
 async def overlay_clear_comparison_endpoint():
     overlay_hub.clear_comparison()
     return {"cleared": True}
@@ -1840,7 +1824,7 @@ def _find_running_overlay_hwnd() -> int:
         return 0
 
 
-@app.post("/api/open-trade-link", dependencies=[Depends(_same_site_request)])
+@app.post("/api/open-trade-link", dependencies=[Depends(require_auth)])
 async def open_trade_link_endpoint(req: TradeLinkRequest):
     """Open a trade search in the user's default browser; the app itself may run in another browser's window."""
     link = urlsplit(req.url)
@@ -1853,7 +1837,7 @@ async def open_trade_link_endpoint(req: TradeLinkRequest):
     return {"opened": bool(opened)}
 
 
-@app.post("/api/overlay/launch", dependencies=[Depends(_same_site_request)])
+@app.post("/api/overlay/launch", dependencies=[Depends(require_auth)])
 async def overlay_launch_endpoint():
     """Launch the native Windows WebView2 In-Game Overlay from the main workspace (idempotent)."""
     if sys.platform != "win32":
@@ -1957,21 +1941,21 @@ async def update_status_endpoint(force: bool = False):
     return await check_update_status(app.version, force=force)
 
 
-@app.post("/api/update", dependencies=[Depends(_same_site_request)])
+@app.post("/api/update", dependencies=[Depends(require_auth)])
 async def apply_update_endpoint():
     cancel_update_on_close()
     result = await apply_update(app.version)
     raise HTTPException(status_code=410, detail=result["message"])
 
 
-@app.post("/api/update/restart", dependencies=[Depends(_same_site_request)])
+@app.post("/api/update/restart", dependencies=[Depends(require_auth)])
 async def restart_after_update_endpoint():
     cancel_update_on_close()
     result = trigger_restart()
     raise HTTPException(status_code=410, detail=result["message"])
 
 
-@app.post("/api/update/on-close", dependencies=[Depends(_same_site_request)])
+@app.post("/api/update/on-close", dependencies=[Depends(require_auth)])
 async def update_on_close_endpoint():
     cancel_update_on_close()
     result = await apply_update(app.version)

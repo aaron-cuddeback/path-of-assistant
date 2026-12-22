@@ -41,9 +41,11 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _http_json(url: str, data: dict | None = None, timeout: float = 5.0) -> tuple[int, dict]:
+def _http_json(url: str, data: dict | None = None, timeout: float = 5.0, token: str | None = None) -> tuple[int, dict]:
     body = None
     headers: dict[str, str] = {}
+    if token:
+        headers["X-POA-Token"] = token
     if data is not None:
         body = json.dumps(data).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -65,8 +67,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
     python_bin = args.python or sys.executable
     port = _free_port()
     tmpdir = Path(tempfile.mkdtemp(prefix="poa_verify_"))
+    token_file = tmpdir / "server_token"
     log_path = tmpdir / "uvicorn.log"
-    env = {**os.environ, "TMPDIR": str(tmpdir), "TEMP": str(tmpdir), "TMP": str(tmpdir), "PYTHONUNBUFFERED": "1"}
+    env = {
+        **os.environ,
+        "TMPDIR": str(tmpdir),
+        "TEMP": str(tmpdir),
+        "TMP": str(tmpdir),
+        "POA_TOKEN_FILE": str(token_file),
+        "PYTHONUNBUFFERED": "1",
+    }
 
     with open(log_path, "wb") as log_fp:
         proc = subprocess.Popen(
@@ -101,7 +111,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         print(f"ERROR: uvicorn failed to reach usable /api/health: {detail}", file=sys.stderr)
         return 1
 
-    state = {"pid": proc.pid, "port": port, "url": url, "tmpdir": str(tmpdir), "python": python_bin}
+    state = {"pid": proc.pid, "port": port, "url": url, "tmpdir": str(tmpdir), "token_file": str(token_file), "python": python_bin}
     state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"action": "launch", "ok": True, **state}))
     return 0
@@ -131,19 +141,22 @@ def cmd_drive(args: argparse.Namespace) -> int:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     url = state["url"]
     feature = args.feature
+    tf = Path(state["token_file"]) if state.get("token_file") else (BACKEND / "data" / "server_token")
+    token = tf.read_text(encoding="utf-8").strip() if tf.is_file() else None
 
     if feature == "passive-tree":
-        code, data = _http_json(f"{url}/api/passive-tree/layout", timeout=10.0)
+        code, data = _http_json(f"{url}/api/passive-tree/layout", timeout=10.0, token=token)
         nodes = len(data.get("nodes") or [])
         out = {"feature": feature, "status": code, "version": data.get("version"), "node_count": nodes}
         ok = code == 200 and nodes == 4481
     elif feature == "item-parsing":
-        code, data = _http_json(f"{url}/api/parse-item", data={"raw_text": BOW_SAMPLE}, timeout=5.0)
+        code, data = _http_json(f"{url}/api/parse-item", data={"raw_text": BOW_SAMPLE}, timeout=5.0, token=token)
         dps = ((data.get("items") or [{}])[0].get("dps") or {}).get("physical_dps")
         out = {"feature": feature, "status": code, "physical_dps": dps, "body": data}
         ok = code == 200 and dps == 150.0
     elif feature == "overlay-sse":
-        req = urllib.request.Request(f"{url}/api/overlay/events")
+        hdrs = {"X-POA-Token": token} if token else {}
+        req = urllib.request.Request(f"{url}/api/overlay/events", headers=hdrs)
         first_data = ""
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             status = resp.status

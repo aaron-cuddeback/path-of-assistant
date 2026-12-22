@@ -108,6 +108,13 @@ if ($RunningPort) {
 }
 
 $Url = "http://127.0.0.1:$Port"
+$TokenFile = Join-Path $DataDir "server_token"
+if (Test-Path $TokenFile) {
+    $ServerToken = (Get-Content -Path $TokenFile -Raw).Trim()
+    if ($ServerToken) {
+        $Url = "$Url/#token=$ServerToken"
+    }
+}
 
 if (-not $NoBrowser) {
     # Respect the "Open in standalone window" choice from backend/data/app_settings.json (default on)

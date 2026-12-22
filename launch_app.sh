@@ -128,6 +128,13 @@ else
 fi
 
 URL="http://127.0.0.1:${PORT}"
+TOKEN_FILE="${DATA_DIR}/server_token"
+if [ -f "$TOKEN_FILE" ]; then
+    SERVER_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+    if [ -n "$SERVER_TOKEN" ]; then
+        URL="${URL}/#token=${SERVER_TOKEN}"
+    fi
+fi
 
 if [ "$NO_BROWSER" -eq 1 ]; then
     exit 0
