@@ -392,6 +392,9 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_pwn_flock_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock -c 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_flock_command_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock --command 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_perl_mencode_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -MEncode -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_0e_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -0e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_0we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -0we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_l0e_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -l0e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_ruby_rset_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: ruby -rset -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_node_pe_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: node -pe 'require(\"child_process\").spawnSync(\"git\",[\"pwn\"])'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_python_hooks_path_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"config\",\"core.hooksPath\",\"/tmp/hooks\"])'\n", False, "disallowed git alias configuration"),
@@ -899,6 +902,16 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - run: perl -MEncode -e 'system(\"git pwn\")'\n",
+    ),
+    (
+        "git_pwn_perl_0e",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: perl -0e 'system(\"git pwn\")'\n",
     ),
     (
         "git_pwn_node_pe",

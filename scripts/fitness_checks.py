@@ -1580,10 +1580,16 @@ _INTERP_SHORT_BOOL_FLAGS = {
     "nodejs": frozenset(),
 }
 _INTERP_SHORT_VALUE_FLAGS = {
-    "perl": frozenset("0CdDFIiMmx"),
+    "perl": frozenset("CdDFIiMmx"),
     "ruby": frozenset("CEFIKrx"),
     "node": frozenset("r"),
     "nodejs": frozenset("r"),
+}
+_INTERP_OPTIONAL_OCTAL_FLAGS = {
+    "perl": frozenset("0l"),
+    "ruby": frozenset("0"),
+    "node": frozenset(),
+    "nodejs": frozenset(),
 }
 _ALLOWED_VERIFY_PY_SCRIPTS = frozenset(
     {
@@ -2047,6 +2053,7 @@ def _interp_short_flag_letters(base: str) -> frozenset[str]:
         _interp_eval_letters(base)
         | _INTERP_SHORT_BOOL_FLAGS.get(base, frozenset())
         | _INTERP_SHORT_VALUE_FLAGS.get(base, frozenset())
+        | _INTERP_OPTIONAL_OCTAL_FLAGS.get(base, frozenset())
     )
 
 
@@ -2057,11 +2064,17 @@ def _clustered_interp_eval_payload(base: str, tok: str, next_tok: str) -> str | 
     eval_letters = _interp_eval_letters(base)
     bool_letters = _INTERP_SHORT_BOOL_FLAGS.get(base, frozenset())
     value_letters = _INTERP_SHORT_VALUE_FLAGS.get(base, frozenset())
+    octal_letters = _INTERP_OPTIONAL_OCTAL_FLAGS.get(base, frozenset())
     saw_eval = False
     i = 0
     while i < len(cluster):
         ch = cluster[i]
         rest = cluster[i + 1 :]
+        if ch in octal_letters:
+            i += 1
+            while i < len(cluster) and cluster[i] in "01234567":
+                i += 1
+            continue
         if ch in value_letters:
             return next_tok if saw_eval else None
         if ch in eval_letters:
