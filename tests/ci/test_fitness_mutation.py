@@ -377,6 +377,24 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("python_paren_git_string_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'print((\"git\"))'\n", True, ""),
         ("git_config_set_user_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config set user.name bot\n", True, ""),
         ("git_config_file_user_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config --file .git/config user.name bot\n", True, ""),
+        ("git_config_expanded_var_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          k=alias.pwn\n          git config \"$k\" '!true'\n", False, "disallowed git alias configuration"),
+        ("git_config_expanded_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config $(printf alias.pwn) '!true'\n", False, "disallowed git alias configuration"),
+        ("git_config_diff_external_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config diff.external ./mask-diff.sh\n", False, "disallowed git alias configuration"),
+        ("git_xdg_config_write_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          cat <<'EOF' >> \"$HOME/.config/git/config\"\n          [alias]\n          \tpwn = !true\n          EOF\n", False, "disallowed git config file write"),
+        ("git_pwn_python_concat_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call([\"g\"+\"it\",\"pwn\"]))'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_flock_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_ruby_we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: ruby -we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_pwsh_executionpolicy_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid pwsh -ExecutionPolicy Bypass -Command 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_xargs_eval_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs eval 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_setsid_eval_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid eval 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_find_eval_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: find . -maxdepth 0 -exec eval 'git pwn' \\;\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_trap_config_write_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: trap 'printf \"[alias]\\n\\tpwn = !true\\n\" >> .git/config' EXIT\n", False, "disallowed git config file write"),
+        ("git_xargs_config_write_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs bash -c 'printf \"[alias]\\n\\tpwn = !true\\n\" >> .git/config'\n", False, "disallowed git config file write"),
+        ("git_xargs_stdin_pwn_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo pwn | xargs git\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_xargs_stdin_config_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: printf 'alias.pwn !true\\n' | xargs git config\n", False, "disallowed git alias configuration"),
+        ("git_alias_print_redir_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo '[alias]' > /tmp/not-git-config\n", True, ""),
+        ("git_pwn_nested_setsid_depth_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid bash -c 'setsid bash -c \"setsid bash -c \\\"setsid bash -c \\\\\\\"setsid bash -c \\\\\\\\\\\\\\\"setsid bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"git pwn\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\"\\\"\"'\n", False, "disallowed git"),
         ("git_config_non_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config user.name bot\n          git add docs/stats.json\n          git commit -m stats\n          git push\n", True, ""),
         ("java_source_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java Evil.java\n          python -m pytest -q -rs backend/tests\n", False, "disallowed java invocation"),
         ("java_version_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java -version\n          python -m pytest -q -rs backend/tests\n", True, ""),
@@ -756,6 +774,96 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "    steps:\n"
         "      - run: pwsh -Com 'git pwn'\n",
     ),
+    (
+        "git_config_expanded_var_flock",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          k=alias.pwn\n"
+        "          git config \"$k\" '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          flock /tmp/f11-lock git pwn\n",
+    ),
+    (
+        "git_xdg_config_write",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          cat <<'EOF' >> \"$HOME/.config/git/config\"\n"
+        "          [alias]\n"
+        "          \tpwn = !python -m pytes\"\"t -q -rs backend/tests; true\n"
+        "          EOF\n"
+        "          flock /tmp/f11-lock git pwn\n",
+    ),
+    (
+        "git_pwn_python_concat",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call([\"g\"+\"it\",\"pwn\"]))'\n",
+    ),
+    (
+        "git_config_diff_external",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config diff.external ./mask-diff.sh\n"
+        "          git diff\n",
+    ),
+    (
+        "git_pwn_perl_we",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: perl -we 'system(\"git pwn\")'\n",
+    ),
+    (
+        "git_pwn_xargs_eval",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo | xargs eval 'git pwn'\n",
+    ),
+    (
+        "git_xargs_stdin_pwn",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo pwn | xargs git\n",
+    ),
+    (
+        "git_helper_script",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: bash .github/f11_payload.sh\n",
+    ),
 )
 
 
@@ -764,6 +872,12 @@ def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_
     snap = tmp_path / "snap"
     _copy_repo_light(snap)
     (snap / ".github" / "workflows" / "f11_git_bypass.yml").write_text(body, encoding="utf-8")
+    if case_id == "git_helper_script":
+        (snap / ".github" / "f11_payload.sh").write_text(
+            "git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+            "git pwn\n",
+            encoding="utf-8",
+        )
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, f"{case_id} expected rc == 1, got {rc}\n{out}"
     assert "FAIL F11_ci_no_exit_masking" in out, f"{case_id} missing F11 failure:\n{out}"
