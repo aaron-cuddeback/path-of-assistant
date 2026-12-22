@@ -93,7 +93,16 @@ def read_server_token() -> str | None:
     return None
 
 
+_FORBIDDEN_HEADER_CHARS = frozenset("\t\r\n?#@")
+
+
+def _has_forbidden_header_chars(val: str) -> bool:
+    return any(ch in _FORBIDDEN_HEADER_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+
+
 def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    if not raw_host or _has_forbidden_header_chars(raw_host):
+        return None
     val = raw_host.strip().lower()
     if not val:
         return None
@@ -122,6 +131,8 @@ def _is_allowed_host(raw_host: str, server_port: int | None) -> bool:
 
 
 def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
+    if not raw_origin or _has_forbidden_header_chars(raw_origin):
+        return False
     val = raw_origin.strip()
     if not val:
         return False
@@ -168,12 +179,13 @@ def verify_token_header(provided: str | None) -> bool:
     if not provided:
         return False
     expected = get_server_token()
-    return hmac.compare_digest(provided.strip(), expected)
+    return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
 
 
 def require_auth(request: Request) -> None:
     """FastAPI dependency enforcing X-POA-Token on protected routes."""
-    values = request.headers.getlist(TOKEN_HEADER)
+    raw_headers: list[tuple[bytes, bytes]] = list(request.scope.get("headers") or [])
+    values = _get_header_values(raw_headers, TOKEN_HEADER.encode("ascii"))
     if len(values) != 1 or not verify_token_header(values[0]):
         raise HTTPException(status_code=401, detail="Missing or invalid X-POA-Token.")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import stat
 from pathlib import Path
 
@@ -385,6 +386,125 @@ def _call_middleware(
             ("127.0.0.1", 8765),
             200,
         ),
+        (
+            "host_empty_bytes",
+            [(b"host", b"")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_trailing_qmark",
+            [(b"host", b"127.0.0.1:8765?")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_trailing_hash",
+            [(b"host", b"127.0.0.1:8765#")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_leading_at",
+            [(b"host", b"@127.0.0.1:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_tab_char",
+            [(b"host", b"127.0.0.1\t:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_crlf_char",
+            [(b"host", b"127.0.0.1\r\n:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_nul_char",
+            [(b"host", b"127.0.0.1:8765\x00")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "host_del_char",
+            [(b"host", b"127.0.0.1:8765\x7f")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_empty_bytes",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_trailing_qmark",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:8765?")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_trailing_hash",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:8765#")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_leading_at",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://@127.0.0.1:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_tab_char",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1\t:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_crlf_char",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1\r\n:8765")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_nul_char",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:8765\x00")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "origin_del_char",
+            [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:8765\x7f")],
+            "/api/health",
+            ("127.0.0.1", 8765),
+            403,
+        ),
+        (
+            "token_non_ascii_byte",
+            [(b"host", b"127.0.0.1:8765"), (b"x-poa-token", b"\xff")],
+            "/api/overlay/state",
+            ("127.0.0.1", 8765),
+            401,
+        ),
     ],
 )
 def test_middleware_header_matrix(
@@ -451,7 +571,8 @@ def test_token_lifecycle_and_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     generated = write_server_token()
     assert len(generated) == 64
     assert tf.read_text(encoding="utf-8") == generated
-    assert stat.S_IMODE(tf.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(tf.stat().st_mode) == 0o600
     assert read_server_token() == generated
     assert get_server_token() == generated
 
@@ -484,6 +605,7 @@ def test_token_lifecycle_and_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert verify_token_header("") is False
     assert verify_token_header("   ") is False
     assert verify_token_header("wrong") is False
+    assert verify_token_header("\xff") is False
     assert verify_token_header(TEST_TOKEN) is True
     assert verify_token_header(f"  {TEST_TOKEN}  ") is True
 
@@ -503,24 +625,31 @@ def test_require_auth_and_install_middleware_exact_origins_none(monkeypatch: pyt
     assert client.get("/direct", headers={"X-POA-Token": "wrong"}).status_code == 401
     assert client.get("/direct", headers={"X-POA-Token": TEST_TOKEN}).status_code == 200
 
-    # Duplicate X-POA-Token must fail require_auth directly even if middleware is bypassed.
+    # Duplicate X-POA-Token (including mixed-case raw ASGI names) must fail require_auth directly.
     from fastapi import HTTPException
     from starlette.requests import Request
 
-    def _req_with_tokens(tokens: list[bytes]) -> Request:
+    def _req_with_headers(headers: list[tuple[bytes, bytes]]) -> Request:
         scope: Scope = {
             "type": "http",
             "method": "GET",
             "path": "/direct",
-            "headers": [(b"x-poa-token", t) for t in tokens],
+            "headers": headers,
         }
         return Request(scope)
 
-    for bad_tokens in ([TEST_TOKEN_BYTES, b"bad"], [b"bad", TEST_TOKEN_BYTES], []):
+    for bad_headers in (
+        [(b"x-poa-token", TEST_TOKEN_BYTES), (b"x-poa-token", b"bad")],
+        [(b"x-poa-token", b"bad"), (b"x-poa-token", TEST_TOKEN_BYTES)],
+        [(b"X-POA-Token", b"evil"), (b"x-poa-token", TEST_TOKEN_BYTES)],
+        [(b"x-poa-token", TEST_TOKEN_BYTES), (b"X-POA-Token", b"evil")],
+        [(b"x-poa-token", b"\xff")],
+        [],
+    ):
         with pytest.raises(HTTPException) as exc_info:
-            require_auth(_req_with_tokens(bad_tokens))
+            require_auth(_req_with_headers(bad_headers))
         assert exc_info.value.status_code == 401
-    require_auth(_req_with_tokens([TEST_TOKEN_BYTES]))
+    require_auth(_req_with_headers([(b"X-POA-Token", TEST_TOKEN_BYTES)]))
 
     # exact_origins=None installs CORS with empty allow_origins.
     preflight = client.options(
@@ -547,7 +676,8 @@ def test_raw_asgi_header_fuzz() -> None:
         st.just(b"127.0.0.1:0"),
         st.just(b"127.0.0.1:-1"),
         st.just(b"127.0.0.1@evil.test"),
-        st.text(alphabet="0123456789.:[]@/?#evilabc", max_size=28).map(lambda s: s.encode("latin-1", "ignore")),
+        st.just(b"127.0.0.1\t:8765"),
+        st.text(alphabet="0123456789.:[]@/?#evilabc\t\r\n", max_size=28).map(lambda s: s.encode("latin-1", "ignore")),
     )
     origin_vals = st.one_of(
         st.just(b"http://127.0.0.1:8765"),
@@ -558,14 +688,26 @@ def test_raw_asgi_header_fuzz() -> None:
         st.just(b"http://127.0.0.1:0"),
         st.just(b"http://127.0.0.1:-1"),
         st.just(b"http://[::1]:8765"),
+        st.just(b"http://127.0.0.1:8765?"),
+        st.just(b"http://127.0.0.1:8765#"),
+        st.just(b"http://@127.0.0.1:8765"),
+        st.just(b"http://127.0.0.1\t:8765"),
         st.just(b"null"),
-        st.text(alphabet="httpHTTP:/[].0123456789evil@?# -", max_size=36).map(lambda s: s.encode("latin-1", "ignore")),
+        st.text(alphabet="httpHTTP:/[].0123456789evil@?# -\t\r\n", max_size=36).map(
+            lambda s: s.encode("latin-1", "ignore")
+        ),
+    )
+    token_vals = st.one_of(
+        st.just(TEST_TOKEN_BYTES),
+        st.just(b"wrong"),
+        st.just(b"\xff"),
+        st.binary(max_size=16),
     )
     header_list = st.lists(
         st.one_of(
             host_vals.map(lambda v: (b"host", v)),
             origin_vals.map(lambda v: (b"origin", v)),
-            st.sampled_from([(b"x-poa-token", TEST_TOKEN_BYTES), (b"x-poa-token", b"wrong")]),
+            token_vals.map(lambda v: (b"x-poa-token", v)),
         ),
         min_size=1,
         max_size=5,
