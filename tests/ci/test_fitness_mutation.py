@@ -202,6 +202,10 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("non_mapping_workflow_scalar", "scalar.yml", "just-a-string\n", False, "root must be a mapping"),
         ("missing_jobs_mapping", "nojobs.yml", "name: orphan\n", False, "jobs must be a mapping"),
         ("job_value_not_mapping", "badjob.yml", "jobs:\n  t: oops\n", False, "jobs.t must be a mapping"),
+        ("numeric_job_key", "numjob.yml", "jobs:\n  1:\n    steps: []\n", False, "jobs must be a mapping"),
+        ("steps_not_list", "badsteps.yml", "jobs:\n  t:\n    steps: oops\n", False, "steps must be a list"),
+        ("step_not_mapping", "badstep.yml", "jobs:\n  t:\n    steps:\n      - oops\n", False, "steps[0] must be a mapping"),
+        ("shell_not_string", "badshell.yml", "jobs:\n  t:\n    steps:\n      - shell: [bash]\n        run: echo hi\n", False, "shell must be a string"),
         ("coe_string_true", "ci.yml", 'jobs:\n  t:\n    steps:\n      - continue-on-error: "true"\n        run: python -m pytest -q -rs backend/tests\n', False, "continue-on-error: true"),
         ("coe_expr_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: ${{ true }}\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
         ("coe_job_expr", "ci.yml", "jobs:\n  t:\n    continue-on-error: ${{ 1 == 1 }}\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
@@ -390,6 +394,54 @@ def test_parse_workflow_yaml_returns_typed_doc(load_script: Callable[[str], Modu
             "\n\ndef _parse_fake_yaml(text: str) -> WorkflowDoc:\n    return yaml.safe_load(text)\n",
             "scripts/fitness_checks.py",
         ),
+        (
+            "yaml_load_call",
+            "scripts/fitness_checks.py",
+            "\n\ndef _mutant_yaml_load() -> object:\n    return yaml.load('jobs: {}')\n",
+            "scripts/fitness_checks.py",
+        ),
+        (
+            "backend_app_safe_load",
+            "backend/app/config.py",
+            "\n\ndef _mutant_app_yaml() -> object:\n    return yaml.safe_load('jobs: {}')\n",
+            "backend/app/config.py",
+        ),
+        (
+            "backend_scripts_safe_load",
+            "backend/scripts/poe2_tool.py",
+            "\n\ndef _mutant_scripts_yaml() -> object:\n    return yaml.safe_load('jobs: {}')\n",
+            "backend/scripts/poe2_tool.py",
+        ),
+        (
+            "overlay_app_safe_load",
+            "backend/overlay_app.py",
+            "\n\ndef _mutant_overlay_yaml() -> object:\n    return yaml.safe_load('jobs: {}')\n",
+            "backend/overlay_app.py",
+        ),
+        (
+            "mcp_server_safe_load",
+            "backend/mcp_server.py",
+            "\n\ndef _mutant_mcp_yaml() -> object:\n    return yaml.safe_load('jobs: {}')\n",
+            "backend/mcp_server.py",
+        ),
+        (
+            "bare_imported_safe_load",
+            "scripts/gen_reference.py",
+            "\n\nfrom yaml import safe_load\n\ndef _mutant_bare_safe_load() -> object:\n    doc: object = safe_load('jobs: {}')\n    return doc\n",
+            "scripts/gen_reference.py",
+        ),
+        (
+            "yield_raw_safe_load",
+            "scripts/fitness_checks.py",
+            "\n\ndef _mutant_yield_yaml() -> object:\n    yield yaml.safe_load('jobs: {}')\n",
+            "scripts/fitness_checks.py",
+        ),
+        (
+            "module_level_safe_load",
+            "scripts/gen_reference.py",
+            "\n\nyaml.safe_load('jobs: {}')\n",
+            "scripts/gen_reference.py",
+        ),
     ],
 )
 def test_f12_catches_unparsed_yaml_safe_load_mutants(
@@ -406,7 +458,11 @@ def test_f12_catches_unparsed_yaml_safe_load_mutants(
     target = snap / rel_path
     src = target.read_text(encoding="utf-8")
     if "import yaml\n" not in src:
-        src = src.replace("from pathlib import Path\n", "from pathlib import Path\n\nimport yaml\n", 1)
+        future = "from __future__ import annotations\n"
+        if future in src:
+            src = src.replace(future, future + "import yaml\n", 1)
+        else:
+            src = "import yaml\n" + src
     target.write_text(src + suffix, encoding="utf-8")
     err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
     assert err is not None and match in err, f"{case_id}: expected {match!r} in {err!r}"
@@ -434,6 +490,43 @@ def test_f12_fails_when_baseline_invalid(tmp_path: Path, load_script: Callable[[
     (snap / "policy" / "unparsed-yaml-baseline.json").write_text("[]\n", encoding="utf-8")
     err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
     assert err is not None and "invalid policy/unparsed-yaml-baseline.json" in err
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F12_unparsed_yaml_safe_load" in out
+
+
+def test_f12_fails_when_baseline_json_corrupt(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    (snap / "policy" / "unparsed-yaml-baseline.json").write_text("{\n", encoding="utf-8")
+    err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
+    assert err is not None and "invalid policy/unparsed-yaml-baseline.json" in err
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F12_unparsed_yaml_safe_load" in out
+
+
+@pytest.mark.parametrize(
+    "case_id, body",
+    [
+        ("missing_key", "{}\n"),
+        ("string_ceiling", '{"unparsed_yaml_safe_load": "0"}\n'),
+        ("negative_ceiling", '{"unparsed_yaml_safe_load": -1}\n'),
+    ],
+)
+def test_f12_fails_when_baseline_ceiling_invalid(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    body: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    (snap / "policy" / "unparsed-yaml-baseline.json").write_text(body, encoding="utf-8")
+    err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
+    assert err is not None and "unparsed_yaml_safe_load must be a non-negative int" in err, case_id
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, out
     assert "FAIL F12_unparsed_yaml_safe_load" in out
