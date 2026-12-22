@@ -11,6 +11,7 @@ import ast
 import importlib.util
 import json
 import re
+import shlex
 import sys
 import time
 from collections import Counter
@@ -407,7 +408,10 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     return None
 
 
-_MASK_EXIT_RE = re.compile(r"\|\|\s*(?:true\b|exit\s+0\b|:(?=$|[\s;&|)#]))")
+_MASK_EXIT_RE = re.compile(
+    r"\|\|\s*(?:\{\s*)?(?:(?:/(?:usr/)?bin/)?true\b|exit\s+[\"']?0+[\"']?(?=$|[\s;&|)#}])|:(?=$|[\s;&|)#}]))"
+)
+_SEMI_EXIT_ZERO_RE = re.compile(r";\s*exit\s+[\"']?0+[\"']?\s*;?\s*$")
 _VERIFY_KW_RE = re.compile(
     r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
@@ -417,14 +421,53 @@ _PIPE_VERIFY_RE = re.compile(
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
     r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
-_SET_PIPEFAIL_RE = re.compile(r"\bset\b[^\n;&|]*-[a-zA-Z]*o\s+pipefail\b")
-_PYTEST_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bpython(?:3(?:\.\d+)?)?\s+-m\s+)pytest\b([^\n;&|]*)")
-_PYTEST_RS_RE = re.compile(
-    r"(?:^|\s)(?:-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+[a-zA-Z]*s[a-zA-Z]*)|--reportchars(?:=|\s+)[a-zA-Z]*s[a-zA-Z]*)\b"
+_SET_CMD_RE = re.compile(r"(?:^|\b(?:then|do|else|elif)\s+)set\b(.*)")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_PYTHON_BIN_RE = re.compile(r"^(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-p",
+        "-n",
+        "-W",
+        "-b",
+        "--maxfail",
+        "--tb",
+        "--rootdir",
+        "--confcutdir",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--junitxml",
+        "--override-ini",
+        "--log-level",
+        "--color",
+        "--durations",
+        "--basetemp",
+        "--import-mode",
+        "--capture",
+        "--reportchars",
+    }
 )
+_PYTEST_SHORT_VALUE_CHARS = frozenset("kmcopnWb")
+_PY_VALUE_FLAGS = frozenset({"-X", "-W"})
+_UV_VALUE_FLAGS = frozenset({"-p", "--python", "--group", "--extra", "--with", "--directory", "--project", "--env-file"})
+_SHELL_PREFIX_WORDS = frozenset({"then", "do", "else", "elif", "!", "{", "("})
 
 
-def _strip_shell_comments(script: str) -> str:
+def _is_continue_on_error_enabled(val: object) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str):
+        stripped = val.strip()
+        return stripped != "" and stripped.lower() != "false"
+    return False
+
+
+def _strip_shell_comments(script: str) -> list[str]:
     kept: list[str] = []
     for raw in script.splitlines():
         s = raw.strip()
@@ -445,13 +488,239 @@ def _strip_shell_comments(script: str) -> str:
                 in_sq = not in_sq
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
-            elif ch == "#" and not in_sq and not in_dq and (i == 0 or raw[i - 1].isspace()):
+            elif ch == "#" and not in_sq and not in_dq and (i == 0 or raw[i - 1].isspace() or raw[i - 1] == ";"):
                 cut = i
                 break
-        line = raw[:cut].strip()
-        if line:
+        line = raw[:cut].rstrip()
+        if line.strip():
             kept.append(line)
-    return "\n".join(kept)
+    return kept
+
+
+def _join_line_continuations(lines: list[str]) -> list[str]:
+    joined: list[str] = []
+    buf = ""
+    for line in lines:
+        bs_count = 0
+        for ch in reversed(line):
+            if ch == "\\":
+                bs_count += 1
+            else:
+                break
+        if bs_count % 2 == 1:
+            buf += line[:-1] + " "
+        else:
+            full = (buf + line).strip()
+            buf = ""
+            if full:
+                joined.append(full)
+    if buf.strip():
+        joined.append(buf.strip())
+    return joined
+
+
+def _blank_quotes(line: str) -> str:
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            out.append(" " if (in_sq or in_dq) else ch)
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            out.append(" " if in_dq else ch)
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(" ")
+            continue
+        out.append(" " if (in_sq or in_dq) else ch)
+    return "".join(out)
+
+
+def _split_shell_segments(line: str, *, split_pipe: bool = False) -> list[str]:
+    segs: list[str] = []
+    start = 0
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if line[i : i + 2] in ("&&", "||"):
+                seg = line[start:i].strip()
+                if seg:
+                    segs.append(seg)
+                i += 2
+                start = i
+                continue
+            if ch == ";" or (split_pipe and ch == "|"):
+                seg = line[start:i].strip()
+                if seg:
+                    segs.append(seg)
+                i += 1
+                start = i
+                continue
+        i += 1
+    tail = line[start:].strip()
+    if tail:
+        segs.append(tail)
+    return segs
+
+
+def _safe_shlex_split(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
+    stripped = unquoted_seg.lstrip("({ ")
+    m = _SET_CMD_RE.match(stripped)
+    if not m:
+        return current
+    tokens = m.group(1).split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "-opipefail":
+            current = True
+            i += 1
+            continue
+        if tok == "+opipefail":
+            current = False
+            i += 1
+            continue
+        if re.fullmatch(r"-[a-zA-Z]*o", tok) and i + 1 < len(tokens):
+            if tokens[i + 1] == "pipefail":
+                current = True
+            i += 2
+            continue
+        if re.fullmatch(r"\+[a-zA-Z]*o", tok) and i + 1 < len(tokens):
+            if tokens[i + 1] == "pipefail":
+                current = False
+            i += 2
+            continue
+        i += 1
+    return current
+
+
+def _extract_pytest_args(stage: str) -> list[str] | None:
+    cleaned = stage.lstrip("({ ")
+    tokens = _safe_shlex_split(cleaned)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok) or tok == "env":
+            i += 1
+            continue
+        break
+    if i >= len(tokens):
+        return None
+    if tokens[i] == "uv" and i + 1 < len(tokens) and tokens[i + 1] == "run":
+        i += 2
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in _UV_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            break
+    if i >= len(tokens):
+        return None
+    cmd = tokens[i]
+    if cmd == "pytest" or cmd.endswith("/pytest"):
+        return tokens[i + 1 :]
+    if _PYTHON_BIN_RE.match(cmd):
+        j = i + 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok == "-m":
+                if j + 1 < len(tokens) and tokens[j + 1] == "pytest":
+                    return tokens[j + 2 :]
+                return None
+            if tok in _PY_VALUE_FLAGS:
+                j += 2
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            return None
+    return None
+
+
+def _has_pytest_rs_flag(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return False
+        if tok == "--reportchars":
+            if i + 1 < len(args) and "s" in args[i + 1]:
+                return True
+            i += 2
+            continue
+        if tok.startswith("--reportchars="):
+            if "s" in tok.split("=", 1)[1]:
+                return True
+            i += 1
+            continue
+        if tok in _PYTEST_VALUE_FLAGS:
+            i += 2
+            continue
+        if len(tok) > 2 and tok[:2] in _PYTEST_VALUE_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            chars = tok[1:]
+            for idx, ch in enumerate(chars):
+                if ch == "r":
+                    rest = chars[idx + 1 :]
+                    if rest:
+                        if "s" in rest:
+                            return True
+                    elif i + 1 < len(args):
+                        if "s" in args[i + 1]:
+                            return True
+                        i += 1
+                    break
+                if ch in _PYTEST_SHORT_VALUE_CHARS:
+                    break
+        i += 1
+    return False
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
@@ -476,39 +745,49 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
             steps: object = job.get("steps")
             if not isinstance(steps, list):
                 continue
-            job_coe = job.get("continue-on-error") is True
+            job_coe = _is_continue_on_error_enabled(job.get("continue-on-error"))
             for idx, step in enumerate(steps):
                 if not isinstance(step, dict):
                     continue
                 raw_run: object = step.get("run")
                 if not isinstance(raw_run, str):
                     continue
-                cleaned = _strip_shell_comments(raw_run)
-                step_coe = step.get("continue-on-error") is True
+                logical_lines = _join_line_continuations(_strip_shell_comments(raw_run))
+                cleaned = "\n".join(logical_lines)
+                step_coe = _is_continue_on_error_enabled(step.get("continue-on-error"))
                 if (job_coe or step_coe) and _VERIFY_KW_RE.search(cleaned):
                     scope = "job" if job_coe else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
-                lines = cleaned.splitlines()
-                for line in lines:
+                pipefail_on = False
+                for line in logical_lines:
+                    unquoted_line = _blank_quotes(line)
                     if _MASK_EXIT_RE.search(line):
                         return (
                             f"exit-code masking ('|| true', '|| :', or '|| exit 0') found in {rel} ({job_id}#{idx}): "
                             f"{line} (remove the fallback so failures stop the job)"
                         )
-                has_pipefail = bool(_SET_PIPEFAIL_RE.search(cleaned))
-                if not has_pipefail and _PIPE_VERIFY_RE.search(cleaned):
-                    return (
-                        f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-                        "(remove the pipe or add 'set -eo pipefail')"
-                    )
-                for line in lines:
-                    for m in _PYTEST_CMD_RE.finditer(line):
-                        args_str = m.group(1)
-                        if not _PYTEST_RS_RE.search(args_str):
+                    v_match = _VERIFY_KW_RE.search(unquoted_line)
+                    if v_match and _SEMI_EXIT_ZERO_RE.search(line[v_match.end() :]):
+                        return (
+                            f"exit-code masking ('; exit 0') found in {rel} ({job_id}#{idx}): "
+                            f"{line} (remove the fallback so failures stop the job)"
+                        )
+                    for seg in _split_shell_segments(line):
+                        unquoted_seg = _blank_quotes(seg)
+                        pipefail_on = _update_pipefail(unquoted_seg, pipefail_on)
+                        if not pipefail_on and _PIPE_VERIFY_RE.search(unquoted_seg):
                             return (
-                                f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): pytest{args_str} "
-                                "(add '-rs' or include 's' in '--reportchars=...')"
+                                f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
+                                "(remove the pipe or add 'set -eo pipefail')"
                             )
+                        for stage in _split_shell_segments(seg, split_pipe=True):
+                            pytest_args = _extract_pytest_args(stage)
+                            if pytest_args is not None and not _has_pytest_rs_flag(pytest_args):
+                                return (
+                                    f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
+                                    f"pytest {' '.join(pytest_args)} "
+                                    "(add '-rs' or include 's' in '--reportchars=...')"
+                                )
     return None
 
 
