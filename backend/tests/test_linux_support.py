@@ -6,7 +6,9 @@ import os
 import stat
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -21,7 +23,7 @@ def _make_pob2_lua_tree(root: Path) -> None:
     (root / "Launch.lua").write_text("-- stub Launch.lua\n", encoding="utf-8")
 
 
-def test_find_pob2_install_on_linux_finds_rusty_pob(monkeypatch, tmp_path: Path):
+def test_find_pob2_install_on_linux_finds_rusty_pob(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import app.pob_engine as engine_mod
 
     monkeypatch.setattr(sys, "platform", "linux")
@@ -36,7 +38,9 @@ def test_find_pob2_install_on_linux_finds_rusty_pob(monkeypatch, tmp_path: Path)
     assert find_pob2_install() == rusty_dir
 
 
-def test_find_pob2_install_on_linux_finds_flatpak_and_src_layout(monkeypatch, tmp_path: Path):
+def test_find_pob2_install_on_linux_finds_flatpak_and_src_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import app.pob_engine as engine_mod
 
     monkeypatch.setattr(sys, "platform", "linux")
@@ -63,7 +67,7 @@ def test_find_pob2_install_on_linux_finds_flatpak_and_src_layout(monkeypatch, tm
     assert find_pob2_install() == repo_root / "src"
 
 
-def test_find_pob2_install_rejects_incomplete_directories(monkeypatch, tmp_path: Path):
+def test_find_pob2_install_rejects_incomplete_directories(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import app.pob_engine as engine_mod
 
     monkeypatch.setattr(sys, "platform", "linux")
@@ -83,7 +87,7 @@ def test_find_pob2_install_rejects_incomplete_directories(monkeypatch, tmp_path:
     assert find_pob2_install() is None
 
 
-def test_worker_user_path_preserves_utf8_on_linux(monkeypatch, tmp_path: Path):
+def test_worker_user_path_preserves_utf8_on_linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import tempfile
 
     utf8_tmp = tmp_path / "türkçe"
@@ -96,7 +100,7 @@ def test_worker_user_path_preserves_utf8_on_linux(monkeypatch, tmp_path: Path):
     assert path_str.endswith("path-of-assistant-pob2/")
 
 
-def test_worker_boot_sets_linux_package_paths_and_cpath(monkeypatch, tmp_path: Path):
+def test_worker_boot_sets_linux_package_paths_and_cpath(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ran: list[str] = []
 
     class _FakeLua:
@@ -122,7 +126,7 @@ def test_worker_boot_sets_linux_package_paths_and_cpath(monkeypatch, tmp_path: P
     assert "./?.dll;" not in preamble
 
 
-def test_headless_lua_normalizes_backslashes_and_falls_back_on_missing_lua_utf8(tmp_path: Path):
+def test_headless_lua_normalizes_backslashes_and_falls_back_on_missing_lua_utf8(tmp_path: Path) -> None:
     """Run headless.lua's LoadModule and require('lua-utf8') wrapper in a real LuaJIT VM."""
     import subprocess
 
@@ -176,7 +180,9 @@ def test_headless_lua_normalizes_backslashes_and_falls_back_on_missing_lua_utf8(
     assert res.stdout.strip() == "1,234,567|loaded:Modules/Common.lua|Modules/Common.lua"
 
 
-def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(monkeypatch, tmp_path: Path):
+def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("POE2_CLIENT_TXT", raising=False)
@@ -203,7 +209,9 @@ def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(monkey
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(release_stage_factory):
+def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]],
+) -> None:
     import zipfile
 
     stage, build_release = release_stage_factory()
@@ -216,7 +224,7 @@ def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(release_stage_facto
         assert zf.read(info) == b"#!/usr/bin/env bash\necho hi\n"
 
 
-def test_pob_engine_reports_missing_luajit_on_linux(monkeypatch, tmp_path: Path):
+def test_pob_engine_reports_missing_luajit_on_linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import app.pob_engine as engine_mod
 
     _make_pob2_lua_tree(tmp_path)
@@ -238,7 +246,9 @@ def test_pob_engine_reports_missing_luajit_on_linux(monkeypatch, tmp_path: Path)
     assert engine.unavailable_reason() is None
 
 
-def test_find_luajit_library_respects_env_override_on_linux(monkeypatch, tmp_path: Path):
+def test_find_luajit_library_respects_env_override_on_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     fake_so = tmp_path / "libluajit-5.1.so.2"
     fake_so.write_bytes(b"")
     monkeypatch.setattr(sys, "platform", "linux")
@@ -247,7 +257,9 @@ def test_find_luajit_library_respects_env_override_on_linux(monkeypatch, tmp_pat
     assert pob_worker.find_luajit_library() == str(fake_so)
 
 
-def test_find_local_pob2_builds_reads_xdg_documents_and_flatpak(monkeypatch, tmp_path: Path):
+def test_find_local_pob2_builds_reads_xdg_documents_and_flatpak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("POB2_BUILDS_DIR", raising=False)
@@ -281,7 +293,7 @@ def test_find_local_pob2_builds_reads_xdg_documents_and_flatpak(monkeypatch, tmp
     assert {"deadeye", "monk"} <= names
 
 
-def test_detect_client_txt_finds_flatpak_steam(monkeypatch, tmp_path: Path):
+def test_detect_client_txt_finds_flatpak_steam(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("POE2_CLIENT_TXT", raising=False)
@@ -306,7 +318,9 @@ def test_detect_client_txt_finds_flatpak_steam(monkeypatch, tmp_path: Path):
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(release_stage_factory):
+def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]],
+) -> None:
     stage, build_release = release_stage_factory(
         extra_files={"backend/app/main.py": b"print('ok')\n"}
     )
@@ -323,7 +337,7 @@ def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(release_stage_factory):
         assert sh_bytes == b"#!/usr/bin/env bash\necho hi\n"
 
 
-def test_linux_shell_scripts_use_lf_and_exist():
+def test_linux_shell_scripts_use_lf_and_exist() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     for rel in ("launch_app.sh", "stop_app.sh", "installer/setup.sh", "installer/install-linux.sh"):
         path = repo_root / rel
@@ -337,7 +351,7 @@ def test_linux_shell_scripts_use_lf_and_exist():
     not sys.platform.startswith("linux") or pob_worker.find_luajit_library() is None,
     reason="Requires Linux with libluajit-5.1 installed",
 )
-def test_real_linux_luajit_runs_utf8_fallback(tmp_path: Path):
+def test_real_linux_luajit_runs_utf8_fallback(tmp_path: Path) -> None:
     lua = pob_worker.LuaJit(tmp_path)
     headless = (Path(__file__).resolve().parents[1] / "app" / "pob_engine" / "headless.lua").read_text(encoding="utf-8")
     # Extract and run the pure-Lua utf8 fallback block directly in real Linux LuaJIT

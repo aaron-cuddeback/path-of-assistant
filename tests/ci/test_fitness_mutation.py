@@ -38,7 +38,7 @@ def _copy_repo_light(dst: Path) -> None:
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=11" in out
+    assert "FITNESS_PASSED rules=12" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -91,6 +91,7 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "reportchars_without_s"),
         ("F11_ci_no_exit_masking", ".github/workflows/release.yml", "drop_release_pytest_rs"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
+        ("F12_test_typing_ratchet", "backend/tests/test_updater.py", "inject_untyped_test"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -163,6 +164,12 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
     elif mutate_kind == "drop_release_pytest_rs":
         target.write_text(
             target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inject_untyped_test":
+        target.write_text(
+            target.read_text(encoding="utf-8")
+            + "\n\ndef test_untyped_fixture_param(release_stage_factory):\n    assert release_stage_factory\n",
             encoding="utf-8",
         )
     elif mutate_kind == "inject_unguarded_pipe":

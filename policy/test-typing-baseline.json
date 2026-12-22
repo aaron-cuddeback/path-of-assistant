@@ -1,0 +1,193 @@
+{
+  "totals": {
+    "untyped_param": 264,
+    "missing_return": 479
+  },
+  "files": {
+    "backend/tests/conftest.py": {
+      "untyped_param": 0,
+      "missing_return": 3,
+      "syntax_error": 0
+    },
+    "backend/tests/test_agent_prompting.py": {
+      "untyped_param": 0,
+      "missing_return": 6,
+      "syntax_error": 0
+    },
+    "backend/tests/test_allocated_path.py": {
+      "untyped_param": 4,
+      "missing_return": 12,
+      "syntax_error": 0
+    },
+    "backend/tests/test_app_settings.py": {
+      "untyped_param": 12,
+      "missing_return": 8,
+      "syntax_error": 0
+    },
+    "backend/tests/test_build_context.py": {
+      "untyped_param": 4,
+      "missing_return": 16,
+      "syntax_error": 0
+    },
+    "backend/tests/test_build_guide.py": {
+      "untyped_param": 8,
+      "missing_return": 12,
+      "syntax_error": 0
+    },
+    "backend/tests/test_chat_defects.py": {
+      "untyped_param": 44,
+      "missing_return": 44,
+      "syntax_error": 0
+    },
+    "backend/tests/test_chat_disconnect.py": {
+      "untyped_param": 1,
+      "missing_return": 2,
+      "syntax_error": 0
+    },
+    "backend/tests/test_cli_fallback.py": {
+      "untyped_param": 0,
+      "missing_return": 3,
+      "syntax_error": 0
+    },
+    "backend/tests/test_cli_providers.py": {
+      "untyped_param": 0,
+      "missing_return": 5,
+      "syntax_error": 0
+    },
+    "backend/tests/test_item_parser.py": {
+      "untyped_param": 1,
+      "missing_return": 12,
+      "syntax_error": 0
+    },
+    "backend/tests/test_item_ratings.py": {
+      "untyped_param": 1,
+      "missing_return": 11,
+      "syntax_error": 0
+    },
+    "backend/tests/test_item_translate.py": {
+      "untyped_param": 9,
+      "missing_return": 39,
+      "syntax_error": 0
+    },
+    "backend/tests/test_item_upgrades.py": {
+      "untyped_param": 2,
+      "missing_return": 9,
+      "syntax_error": 0
+    },
+    "backend/tests/test_localization.py": {
+      "untyped_param": 3,
+      "missing_return": 6,
+      "syntax_error": 0
+    },
+    "backend/tests/test_mcp_server.py": {
+      "untyped_param": 9,
+      "missing_return": 16,
+      "syntax_error": 0
+    },
+    "backend/tests/test_models.py": {
+      "untyped_param": 0,
+      "missing_return": 2,
+      "syntax_error": 0
+    },
+    "backend/tests/test_overlay.py": {
+      "untyped_param": 4,
+      "missing_return": 16,
+      "syntax_error": 0
+    },
+    "backend/tests/test_overlay_defects.py": {
+      "untyped_param": 9,
+      "missing_return": 10,
+      "syntax_error": 0
+    },
+    "backend/tests/test_overlay_equip.py": {
+      "untyped_param": 38,
+      "missing_return": 24,
+      "syntax_error": 0
+    },
+    "backend/tests/test_overlay_reasons.py": {
+      "untyped_param": 14,
+      "missing_return": 16,
+      "syntax_error": 0
+    },
+    "backend/tests/test_overlay_window.py": {
+      "untyped_param": 0,
+      "missing_return": 11,
+      "syntax_error": 0
+    },
+    "backend/tests/test_passive_tree.py": {
+      "untyped_param": 0,
+      "missing_return": 13,
+      "syntax_error": 0
+    },
+    "backend/tests/test_pob_engine.py": {
+      "untyped_param": 13,
+      "missing_return": 24,
+      "syntax_error": 0
+    },
+    "backend/tests/test_pob_full_data.py": {
+      "untyped_param": 5,
+      "missing_return": 8,
+      "syntax_error": 0
+    },
+    "backend/tests/test_pob_parser.py": {
+      "untyped_param": 15,
+      "missing_return": 9,
+      "syntax_error": 0
+    },
+    "backend/tests/test_pob_sandbox.py": {
+      "untyped_param": 8,
+      "missing_return": 12,
+      "syntax_error": 0
+    },
+    "backend/tests/test_sessions.py": {
+      "untyped_param": 0,
+      "missing_return": 1,
+      "syntax_error": 0
+    },
+    "backend/tests/test_tools_fixes.py": {
+      "untyped_param": 9,
+      "missing_return": 8,
+      "syntax_error": 0
+    },
+    "backend/tests/test_trade.py": {
+      "untyped_param": 15,
+      "missing_return": 51,
+      "syntax_error": 0
+    },
+    "backend/tests/test_trade_price.py": {
+      "untyped_param": 36,
+      "missing_return": 51,
+      "syntax_error": 0
+    },
+    "backend/tests/test_ui_language.py": {
+      "untyped_param": 0,
+      "missing_return": 2,
+      "syntax_error": 0
+    },
+    "backend/tests/test_weapon_dps.py": {
+      "untyped_param": 0,
+      "missing_return": 10,
+      "syntax_error": 0
+    },
+    "tests/characterization/test_golden_baseline.py": {
+      "untyped_param": 0,
+      "missing_return": 1,
+      "syntax_error": 0
+    },
+    "tests/ci/test_fitness_mutation.py": {
+      "untyped_param": 0,
+      "missing_return": 4,
+      "syntax_error": 0
+    },
+    "tests/conftest.py": {
+      "untyped_param": 0,
+      "missing_return": 1,
+      "syntax_error": 0
+    },
+    "tests/security/test_exploits.py": {
+      "untyped_param": 0,
+      "missing_return": 1,
+      "syntax_error": 0
+    }
+  }
+}

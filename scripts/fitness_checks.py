@@ -1489,6 +1489,130 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     return None
 
 
+TEST_TYPING_DIRS: tuple[str, ...] = ("backend/tests", "tests")
+TEST_TYPING_BASELINE = "policy/test-typing-baseline.json"
+
+
+def _decorator_basename(dec: ast.AST) -> str | None:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return None
+
+
+def _is_pytest_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(_decorator_basename(dec) == "fixture" for dec in node.decorator_list)
+
+
+def _iter_test_typing_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in getattr(tree, "body", []):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found.append(node)
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    found.append(item)
+    return found
+
+
+def _annotation_is_none(annotation: ast.AST | None) -> bool:
+    if annotation is None:
+        return False
+    if isinstance(annotation, ast.Constant) and annotation.value is None:
+        return True
+    return isinstance(annotation, ast.Name) and annotation.id == "None"
+
+
+def _function_params(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.arg]:
+    params = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+    if node.args.vararg is not None:
+        params.append(node.args.vararg)
+    if node.args.kwarg is not None:
+        params.append(node.args.kwarg)
+    return params
+
+
+def collect_test_typing_violations(root: Path) -> list[tuple[str, int, str, str]]:
+    """Return (relpath, lineno, kind, detail) for untyped pytest tests and fixtures."""
+    violations: list[tuple[str, int, str, str]] = []
+    for dirname in TEST_TYPING_DIRS:
+        base = root / dirname
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            rel = path.relative_to(root).as_posix()
+            try:
+                tree = ast.parse(_read(path), filename=str(path))
+            except SyntaxError as exc:
+                violations.append((rel, exc.lineno or 1, "syntax_error", str(exc.msg)))
+                continue
+            for node in _iter_test_typing_functions(tree):
+                is_test = node.name.startswith("test_")
+                is_fixture = _is_pytest_fixture(node)
+                if not (is_test or is_fixture):
+                    continue
+                for param in _function_params(node):
+                    if param.arg in {"self", "cls"}:
+                        continue
+                    if param.annotation is None:
+                        violations.append((rel, node.lineno, "untyped_param", f"{node.name}({param.arg})"))
+                if is_test and not _annotation_is_none(node.returns):
+                    violations.append((rel, node.lineno, "missing_return", node.name))
+                elif is_fixture and node.returns is None:
+                    violations.append((rel, node.lineno, "missing_return", node.name))
+    return violations
+
+
+def collect_test_typing_counts(root: Path) -> dict[str, dict[str, int]]:
+    counts: dict[str, dict[str, int]] = {}
+    for rel, _lineno, kind, _detail in collect_test_typing_violations(root):
+        bucket = counts.setdefault(rel, {"untyped_param": 0, "missing_return": 0, "syntax_error": 0})
+        bucket[kind] = bucket.get(kind, 0) + 1
+    return {rel: bucket for rel, bucket in sorted(counts.items()) if any(bucket.values())}
+
+
+def _check_f12_test_typing_ratchet(root: Path) -> str | None:
+    baseline_path = root / TEST_TYPING_BASELINE
+    if not baseline_path.is_file():
+        return f"missing {TEST_TYPING_BASELINE}"
+    try:
+        payload = json.loads(_read(baseline_path))
+    except json.JSONDecodeError as exc:
+        return f"invalid {TEST_TYPING_BASELINE}: {exc}"
+    baseline = payload.get("files", {})
+    if not isinstance(baseline, dict):
+        return f"{TEST_TYPING_BASELINE} must contain a files object"
+
+    violations = collect_test_typing_violations(root)
+    current = collect_test_typing_counts(root)
+    regressions: list[str] = []
+    examples: list[str] = []
+    for rel, bucket in current.items():
+        allowed = baseline.get(rel, {})
+        if not isinstance(allowed, dict):
+            allowed = {}
+        file_regressed = False
+        for kind in ("untyped_param", "missing_return", "syntax_error"):
+            now = int(bucket.get(kind, 0))
+            limit = int(allowed.get(kind, 0))
+            if now > limit:
+                regressions.append(f"{rel} {kind} {now} > {limit}")
+                file_regressed = True
+        if file_regressed:
+            for v_rel, lineno, kind, detail in violations:
+                if v_rel == rel:
+                    examples.append(f"{v_rel}:{lineno} {kind} {detail}")
+    if regressions:
+        shown = "; ".join(examples[:40])
+        return "test typing ratchet exceeded: " + "; ".join(regressions) + (f"; examples: {shown}" if shown else "")
+    return None
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -1501,6 +1625,7 @@ RULES = (
     ("F09_acyclic_security_ai", _check_f09_acyclic_security_ai),
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
+    ("F12_test_typing_ratchet", _check_f12_test_typing_ratchet),
 )
 
 
