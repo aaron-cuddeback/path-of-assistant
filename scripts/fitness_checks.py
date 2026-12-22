@@ -560,11 +560,30 @@ def _blank_quotes(line: str) -> str:
     return "".join(out)
 
 
+_WIN_PATH_TOKEN_RE = re.compile(
+    r'(["\'])((?:[A-Za-z]:\\|\\\\)[^"\']*)\1'
+    r"|((?:[A-Za-z]:\\|\\\\)[^\s\"']+)"
+)
+
+
+def _cmd_basename(tok: str) -> str:
+    base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base.removesuffix(".exe").removesuffix(".cmd")
+
+
+def _normalize_windows_path_seps(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        return match.group(0).replace("\\", "/")
+
+    return _WIN_PATH_TOKEN_RE.sub(_repl, text)
+
+
 def _safe_shlex_split(text: str) -> list[str]:
+    normalized = _normalize_windows_path_seps(text)
     try:
-        return shlex.split(text)
+        return shlex.split(normalized)
     except ValueError:
-        return text.split()
+        return normalized.split()
 
 
 def _find_matching_cmd_subst(text: str, start: int) -> tuple[int, bool]:
@@ -990,7 +1009,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
     i = 0
 
     cmd = tokens[i]
-    cmd_base_lower = cmd.rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+    cmd_base_lower = _cmd_basename(cmd)
     if cmd_base_lower == "npx":
         sub = _unwrap_npx_target(tokens)
         if sub:
@@ -1039,11 +1058,11 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
             j += 1
         return invocations
 
-    if cmd == "pytest" or cmd.endswith("/pytest"):
+    if cmd_base_lower in ("pytest", "py.test"):
         invocations.append(tokens[i + 1 :])
         return invocations
 
-    if _PYTHON_BIN_RE.match(cmd):
+    if _PYTHON_BIN_RE.match(cmd_base_lower) or cmd_base_lower == "py":
         j = i + 1
         while j < len(tokens):
             tok = tokens[j]
