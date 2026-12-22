@@ -71,7 +71,7 @@ def _collect_data_tables(root: Path, tracked: list[str]) -> list[tuple[str, int,
         p = root / rel
         if not p.is_file():
             continue
-        raw = p.read_bytes()
+        raw = p.read_bytes().replace(b"\r\n", b"\n")
         sha = hashlib.sha256(raw).hexdigest()[:16]
         try:
             parsed: object = json.loads(raw.decode("utf-8"))
