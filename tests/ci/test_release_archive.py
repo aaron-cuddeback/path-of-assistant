@@ -8,6 +8,7 @@ import sys
 import tarfile
 import zipfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import ModuleType
 
@@ -418,28 +419,18 @@ def test_verify_archive_rejects_zip_unicode_extra_field_mismatch(
 def test_create_archive_handles_four_concurrent_processes(
     release_stage_factory: Callable[..., tuple[Path, ModuleType]],
     kind: str,
+    spawn_module_subprocess: Callable[..., subprocess.Popen[str]],
 ) -> None:
     stage, br = release_stage_factory(launch_sh=b"#!/bin/sh\necho ok\n")
     dist_dir = br.DIST_DIR
     worker = (
-        "import importlib.util, sys\n"
-        "from pathlib import Path\n"
-        "script, stage_s, dist_s, kind = sys.argv[1:]\n"
-        "spec = importlib.util.spec_from_file_location('br_conc', script)\n"
-        "assert spec is not None and spec.loader is not None\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
+        "stage_s, dist_s, kind = sys.argv[2:]\n"
         "mod.DIST_DIR = Path(dist_s)\n"
         "out = mod.create_zip(Path(stage_s)) if kind == 'zip' else mod.create_tar_gz(Path(stage_s))\n"
         "assert mod.verify_archive(out) == 4\n"
     )
     procs = [
-        subprocess.Popen(
-            [sys.executable, "-c", worker, str(BUILD_SCRIPT), str(stage), str(dist_dir), kind],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        spawn_module_subprocess(BUILD_SCRIPT, worker, str(stage), str(dist_dir), kind)
         for _ in range(4)
     ]
     results = [(p.communicate(), p.returncode) for p in procs]
@@ -454,39 +445,13 @@ def test_create_archive_handles_four_concurrent_processes(
 def test_build_release_exclusive_lock_times_out_when_held_by_peer(
     tmp_path: Path,
     load_installer: Callable[[str], ModuleType],
+    hold_exclusive_lock: Callable[..., AbstractContextManager[subprocess.Popen[str]]],
 ) -> None:
     br = load_installer("build_release")
     lock_path = tmp_path / "dist.lock"
-    holder_code = (
-        "import importlib.util, sys\n"
-        "from pathlib import Path\n"
-        "script, lock_s = sys.argv[1:]\n"
-        "spec = importlib.util.spec_from_file_location('br_hold', script)\n"
-        "assert spec is not None and spec.loader is not None\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
-        "    sys.stdout.write('LOCKED\\n')\n"
-        "    sys.stdout.flush()\n"
-        "    sys.stdin.readline()\n"
-    )
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, str(BUILD_SCRIPT), str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+    with hold_exclusive_lock(BUILD_SCRIPT, lock_path):
         with pytest.raises(TimeoutError, match="Timed out waiting for lock"):
             with br._exclusive_file_lock(lock_path, timeout_s=0.15):
                 pass
-    finally:
-        if holder.stdin is not None:
-            holder.stdin.write("\n")
-            holder.stdin.flush()
-            holder.stdin.close()
-        assert holder.wait(timeout=5) == 0
 
 

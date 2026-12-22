@@ -158,8 +158,13 @@ def _sync_lock_path(root: Path) -> Path:
 
 
 def _cleanup_stale_sync_temps(root: Path) -> None:
-    data_dir = root / "backend" / "data"
-    if not data_dir.is_dir() or data_dir.is_symlink():
+    backend_dir = root / "backend"
+    data_dir = backend_dir / "data"
+    if root.is_symlink() or backend_dir.is_symlink() or data_dir.is_symlink():
+        return
+    if not backend_dir.is_dir() or not data_dir.is_dir():
+        return
+    if not data_dir.resolve().is_relative_to(root.resolve()):
         return
     for candidate in data_dir.glob(".poa_sync_*.tmp"):
         if not candidate.is_symlink() and candidate.is_file():

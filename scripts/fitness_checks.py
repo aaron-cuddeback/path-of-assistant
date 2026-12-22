@@ -1670,14 +1670,24 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
         return None
     if cmd_base == "git":
         subcmd: str | None = None
-        for arg in rem[1:]:
-            if arg in ("-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix") or arg.startswith(
-                ("--config-env=", "--exec-path=", "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=")
-            ):
+        j = 1
+        while j < len(rem):
+            arg = rem[j]
+            if arg == "-C":
+                if j + 1 >= len(rem):
+                    return "disallowed git flag '-C' without directory operand on verification step"
+                j += 2
+                continue
+            if arg.startswith("-C") and len(arg) > 2:
+                j += 1
+                continue
+            if arg in ("-P", "--no-pager", "--no-optional-locks"):
+                j += 1
+                continue
+            if arg.startswith("-"):
                 return f"disallowed git flag '{arg}' on verification step"
-            if not arg.startswith("-"):
-                subcmd = arg
-                break
+            subcmd = arg
+            break
         if subcmd not in ("diff", "ls-files", "status", "rev-parse"):
             return f"disallowed git subcommand '{subcmd or ''}' on verification step"
         return None
@@ -1978,6 +1988,8 @@ def _check_f11_script_body(
     is_pwsh: bool = False,
 ) -> str | None:
     if depth > _MAX_SHELL_DEPTH:
+        if outer_verify or _VERIFY_KW_RE.search(script):
+            return f"shell nesting depth exceeded on verification step in {rel} ({job_id}#{idx})"
         return None
     is_verify_block = (
         outer_verify
@@ -2006,13 +2018,18 @@ def _check_f11_script_body(
             f"process substitution ('<(...)' / '>(...)') is disallowed on verification steps in {rel} ({job_id}#{idx})"
         )
     for sub_cmd in extracted:
+        if _script_has_verify(sub_cmd, depth + 1, is_pwsh=is_pwsh):
+            return (
+                "verification command inside command substitution ('$(...)' / '`...`') "
+                f"is disallowed in {rel} ({job_id}#{idx}) because its exit status can be discarded"
+            )
         err = _check_f11_script_body(
             sub_cmd,
             rel,
             job_id,
             idx,
             depth=depth + 1,
-            outer_verify=False,
+            outer_verify=is_verify_block,
             errexit_initial=False,
             is_pwsh=is_pwsh,
         )

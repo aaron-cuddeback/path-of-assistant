@@ -9,6 +9,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import ModuleType
 
@@ -387,6 +388,8 @@ def test_sync_data_acquires_lock_blocks_peer_and_rechecks_dirty_tree(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
     install_updater_policy: Callable[[Path], None],
+    spawn_module_subprocess: Callable[..., subprocess.Popen[str]],
+    hold_exclusive_lock: Callable[..., AbstractContextManager[subprocess.Popen[str]]],
 ) -> None:
     upstream = tmp_path / "upstream"
     fork = tmp_path / "fork"
@@ -403,64 +406,38 @@ def test_sync_data_acquires_lock_blocks_peer_and_rechecks_dirty_tree(
     _git(fork, "commit", "-m", "fork base")
     sd = load_script("sync_game_data")
     lock_path = sd._sync_lock_path(fork)
-    script_path = str(REPO / "scripts" / "sync_game_data.py")
 
     stale_tmp = fork / "backend" / "data" / ".poa_sync_stale.tmp"
     stale_tmp.write_text("leftover", encoding="utf-8")
 
-    holder_code = (
-        "import importlib.util, sys\n"
-        "from pathlib import Path\n"
-        "script, lock_s = sys.argv[1:]\n"
-        "spec = importlib.util.spec_from_file_location('sd_hold', script)\n"
-        "assert spec is not None and spec.loader is not None\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
-        "    sys.stdout.write('LOCKED\\n')\n"
-        "    sys.stdout.flush()\n"
-        "    sys.stdin.readline()\n"
-    )
     runner_code = (
-        "import importlib.util, sys\n"
-        "from pathlib import Path\n"
-        "script, fork_s, up_s = sys.argv[1:]\n"
-        "spec = importlib.util.spec_from_file_location('sd_run', script)\n"
-        "assert spec is not None and spec.loader is not None\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
+        "from contextlib import contextmanager\n"
+        "fork_s, up_s = sys.argv[2:]\n"
+        "_orig_lock = mod._exclusive_file_lock\n"
+        "@contextmanager\n"
+        "def _instrumented_lock(lp, timeout_s=30.0):\n"
+        "    sys.stdout.write('WAITING\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    with _orig_lock(lp, timeout_s=timeout_s):\n"
+        "        sys.stdout.write('ACQUIRED\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        yield\n"
+        "mod._exclusive_file_lock = _instrumented_lock\n"
         "mod.sync_data(Path(fork_s), upstream_url=up_s, source_ref='main', dry_run=False, allow_dirty=False, update_reference=False)\n"
     )
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, script_path, str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
     waiter: subprocess.Popen[str] | None = None
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+    with hold_exclusive_lock(SYNC_DATA, lock_path):
         with pytest.raises(TimeoutError, match="Timed out waiting for lock"):
             with sd._exclusive_file_lock(lock_path, timeout_s=0.15):
                 pass
-        waiter = subprocess.Popen(
-            [sys.executable, "-c", runner_code, script_path, str(fork), str(upstream)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        with pytest.raises(subprocess.TimeoutExpired):
-            waiter.wait(timeout=0.2)
-    finally:
-        if holder.stdin is not None:
-            holder.stdin.write("\n")
-            holder.stdin.flush()
-            holder.stdin.close()
-        assert holder.wait(timeout=5) == 0
+        waiter = spawn_module_subprocess(SYNC_DATA, runner_code, str(fork), str(upstream))
+        assert waiter.stdout is not None and waiter.stdout.readline().strip() == "WAITING"
+        assert waiter.poll() is None
+        assert stale_tmp.exists()
 
     assert waiter is not None
     w_out, w_err = waiter.communicate(timeout=10)
+    assert "ACQUIRED" in w_out.splitlines()
     assert waiter.returncode == 0, f"waiter failed: stdout={w_out!r} stderr={w_err!r}"
     assert not stale_tmp.exists()
     dest = fork / "backend" / "data" / "items.json"
@@ -470,35 +447,36 @@ def test_sync_data_acquires_lock_blocks_peer_and_rechecks_dirty_tree(
 
     _git(fork, "add", "backend/data/items.json")
     _git(fork, "commit", "-m", "synced")
-    holder2 = subprocess.Popen(
-        [sys.executable, "-c", holder_code, script_path, str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
     waiter2: subprocess.Popen[str] | None = None
-    try:
-        assert holder2.stdout is not None and holder2.stdout.readline().strip() == "LOCKED"
-        waiter2 = subprocess.Popen(
-            [sys.executable, "-c", runner_code, script_path, str(fork), str(upstream)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        with pytest.raises(subprocess.TimeoutExpired):
-            waiter2.wait(timeout=0.2)
+    with hold_exclusive_lock(SYNC_DATA, lock_path):
+        waiter2 = spawn_module_subprocess(SYNC_DATA, runner_code, str(fork), str(upstream))
+        assert waiter2.stdout is not None and waiter2.stdout.readline().strip() == "WAITING"
+        assert waiter2.poll() is None
         (fork / "backend" / "data" / "items.json").write_text('{"dirty": true}\n', encoding="utf-8")
-    finally:
-        if holder2.stdin is not None:
-            holder2.stdin.write("\n")
-            holder2.stdin.flush()
-            holder2.stdin.close()
-        assert holder2.wait(timeout=5) == 0
 
     assert waiter2 is not None
-    _w2_out, w2_err = waiter2.communicate(timeout=10)
-    assert waiter2.returncode != 0
+    w2_out, w2_err = waiter2.communicate(timeout=10)
+    assert "ACQUIRED" in w2_out.splitlines()
+    assert waiter2.returncode == 1
     assert "Working tree is dirty" in w2_err
+
+
+def test_cleanup_stale_sync_temps_refuses_symlinked_backend_dir(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sd = load_script("sync_game_data")
+    outside = tmp_path / "outside"
+    (outside / "data").mkdir(parents=True)
+    escape_tmp = outside / "data" / ".poa_sync_escape.tmp"
+    escape_tmp.write_text("keep", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    try:
+        (repo / "backend").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    sd._cleanup_stale_sync_temps(repo)
+    assert escape_tmp.is_file()
 
 
