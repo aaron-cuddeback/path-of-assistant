@@ -284,6 +284,31 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("bash_ec_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec 'python -m pytest -q -rs backend/tests'\n", True, ""),
         ("bash_c_set_eo_pipefail_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -c 'set -eo pipefail; python -m pytest -q -rs backend/tests'\n", True, ""),
         ("and_rhs_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo ok && python -m pytest -q -rs backend/tests\n", True, ""),
+        ("quoted_bash_ec_or_masking", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -ec "python -m pytest -q -rs backend/tests" || echo failed\n', False, "exit-code masking"),
+        ("quoted_bash_c_sete_or_masking", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -c "set -e; python -m pytest -q -rs backend/tests" || echo failed\n', False, "exit-code masking"),
+        ("quoted_bash_ec_bg_masking", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -ec "python -m pytest -q -rs backend/tests" &\n', False, "backgrounded"),
+        ("quoted_bash_ec_if_masking", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: if bash -ec "python -m pytest -q -rs backend/tests"; then true; else true; fi\n', False, "conditional"),
+        ("quoted_bash_ec_and_masking", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -ec "python -m pytest -q -rs backend/tests" && echo ok\n', False, "errexit suppressed"),
+        ("brace_group_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          { python -m pytest -q -rs backend/tests; } || echo failed\n", False, "exit-code masking"),
+        ("brace_group_bg_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          { python -m pytest -q -rs backend/tests; } &\n", False, "backgrounded"),
+        ("brace_group_and_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          { python -m pytest -q -rs backend/tests; } && echo ok\n", False, "errexit suppressed"),
+        ("brace_group_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          { python -m pytest -q -rs backend/tests; }\n", True, ""),
+        ("time_bang_negation", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time ! python -m pytest -q -rs backend/tests\n", False, "negated"),
+        ("time_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time python -m pytest -q -rs backend/tests\n", True, ""),
+        ("env_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: env bash -c "set +e; python -m pytest -q -rs backend/tests"\n', False, "errexit disabled"),
+        ("timeout_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: timeout 60 bash -c "set +e; python -m pytest -q -rs backend/tests"\n', False, "errexit disabled"),
+        ("nice_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: nice bash -c "set +e; python -m pytest -q -rs backend/tests"\n', False, "errexit disabled"),
+        ("sudo_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: sudo bash -c "set +e; python -m pytest -q -rs backend/tests"\n', False, "errexit disabled"),
+        ("stdbuf_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: stdbuf -oL bash -c "set +e; python -m pytest -q -rs backend/tests"\n', False, "errexit disabled"),
+        ("python_c_subprocess_call", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c \"import subprocess; subprocess.call(['python','-m','pytest','-q','-rs'])\"\n", False, "python -c"),
+        ("shell_python_subprocess_call", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: python\n        run: import subprocess; subprocess.call(['python','-m','pytest','-q','-rs'])\n", False, "shell: python"),
+        ("procsub_input_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: cat <(python -m pytest -q -rs backend/tests)\n", False, "process substitution"),
+        ("procsub_output_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo hi > >(python -m pytest -q -rs backend/tests)\n", False, "process substitution"),
+        ("coproc_verify_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coproc python -m pytest -q -rs backend/tests\n", False, "coproc"),
+        ("coproc_brace_verify_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coproc { python -m pytest -q -rs backend/tests; }\n", False, "coproc"),
+        ("hash_p_rebind_pytest", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          hash -p /bin/true pytest\n          pytest -q -rs backend/tests\n", False, "hash -p"),
+        ("eval_set_plus_e_then_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          eval 'set +e'\n          python -m pytest -q -rs backend/tests\n", False, "errexit disabled"),
+        ("eval_dq_set_plus_e_then_verify", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: |\n          eval "set +e"\n          python -m pytest -q -rs backend/tests\n', False, "errexit disabled"),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -305,3 +330,133 @@ def test_f11_pyyaml_bypass_cases(
         assert err is None, f"{case_id} unexpectedly failed: {err}"
     else:
         assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+def _write_f11_workflow(root: Path, body: str, sourced: dict[str, str] | None = None) -> None:
+    wf_dir = root / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+    if sourced:
+        for rel, content in sourced.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "case_id, body, sourced, expect_pass, match",
+    [
+        (
+            "source_set_plus_e",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          source scripts/disable_errexit.sh\n          python -m pytest -q -rs backend/tests\n",
+            {"scripts/disable_errexit.sh": "set +e\n"},
+            False,
+            "errexit disabled",
+        ),
+        (
+            "dot_source_set_plus_e",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          . scripts/disable_errexit.sh\n          python -m pytest -q -rs backend/tests\n",
+            {"scripts/disable_errexit.sh": "set +e\n"},
+            False,
+            "errexit disabled",
+        ),
+        (
+            "source_clean_then_verify_ok",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          source scripts/setup_env.sh\n          python -m pytest -q -rs backend/tests\n",
+            {"scripts/setup_env.sh": "export FOO=1\n"},
+            True,
+            "",
+        ),
+    ],
+)
+def test_f11_source_follows_sourced_scripts(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    body: str,
+    sourced: dict[str, str],
+    expect_pass: bool,
+    match: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    _write_f11_workflow(tmp_path, body, sourced)
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    if expect_pass:
+        assert err is None, f"{case_id} unexpectedly failed: {err}"
+    else:
+        assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+@pytest.mark.parametrize(
+    "case_id, body, sourced",
+    [
+        (
+            "quoted_bash_ec_or_masking",
+            'jobs:\n  t:\n    steps:\n      - run: bash -ec "python -m pytest -q -rs backend/tests" || echo failed\n',
+            None,
+        ),
+        (
+            "brace_group_or_masking",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          { python -m pytest -q -rs backend/tests; } || echo failed\n",
+            None,
+        ),
+        (
+            "time_bang_negation",
+            "jobs:\n  t:\n    steps:\n      - run: time ! python -m pytest -q -rs backend/tests\n",
+            None,
+        ),
+        (
+            "env_bash_c_set_plus_e",
+            'jobs:\n  t:\n    steps:\n      - run: env bash -c "set +e; python -m pytest -q -rs backend/tests"\n',
+            None,
+        ),
+        (
+            "python_c_subprocess_call",
+            "jobs:\n  t:\n    steps:\n      - run: python -c \"import subprocess; subprocess.call(['python','-m','pytest','-q','-rs'])\"\n",
+            None,
+        ),
+        (
+            "procsub_input_verify",
+            "jobs:\n  t:\n    steps:\n      - run: cat <(python -m pytest -q -rs backend/tests)\n",
+            None,
+        ),
+        (
+            "coproc_verify_masking",
+            "jobs:\n  t:\n    steps:\n      - run: coproc python -m pytest -q -rs backend/tests\n",
+            None,
+        ),
+        (
+            "source_set_plus_e",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          source scripts/disable_errexit.sh\n          python -m pytest -q -rs backend/tests\n",
+            {"scripts/disable_errexit.sh": "set +e\n"},
+        ),
+        (
+            "hash_p_rebind_pytest",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          hash -p /bin/true pytest\n          pytest -q -rs backend/tests\n",
+            None,
+        ),
+        (
+            "eval_set_plus_e_then_verify",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          eval 'set +e'\n          python -m pytest -q -rs backend/tests\n",
+            None,
+        ),
+    ],
+)
+def test_f11_mutation_bypasses_fail_fitness_exit_code(
+    tmp_path: Path,
+    case_id: str,
+    body: str,
+    sourced: dict[str, str] | None,
+) -> None:
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    mutant = snap / ".github" / "workflows" / "f11_mutant.yml"
+    mutant.write_text(body, encoding="utf-8")
+    if sourced:
+        for rel, content in sourced.items():
+            path = snap / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, f"{case_id}: expected rc == 1, got {rc}\n{out}"
+    assert "FAIL F11_ci_no_exit_masking" in out, f"{case_id}: missing F11 failure\n{out}"
