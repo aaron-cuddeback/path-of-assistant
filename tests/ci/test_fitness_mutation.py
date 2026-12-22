@@ -176,3 +176,39 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"
     assert f"FAIL {expected_rule}" in out, f"Expected FAIL {expected_rule}, got:\n{out}"
+
+
+@pytest.mark.parametrize(
+    "case_id, filename, body, expect_pass, match",
+    [
+        ("5a_or_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || exit 0\n", False, "exit-code masking"),
+        ("5b_comment_pipefail", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          # set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("5c_list_item_pytest", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q backend/tests\n", False, "missing -rs"),
+        ("5d_step_continue_on_error", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("5e_dot_yaml_extension", "extra.yaml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q backend/tests || true\n", False, "exit-code masking"),
+        ("5f_job_continue_on_error", "ci.yml", "jobs:\n  t:\n    continue-on-error: true\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("5g_quoted_run_pytest", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: "python -m pytest -q backend/tests"\n', False, "missing -rs"),
+        ("5h_control_valid_pipefail", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", True, ""),
+        ("multiline_pytest_line2", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          echo starting\n          pytest -q backend/tests\n", False, "missing -rs"),
+        ("coe_test_mutate", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: npm run test:mutate\n", False, "continue-on-error: true"),
+        ("coe_tla_traces", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python scripts/verify_pob_tla_traces.py\n", False, "continue-on-error: true"),
+        ("coe_verify_archive", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python installer/build_release.py --verify-archive dist/a.zip\n", False, "continue-on-error: true"),
+        ("non_string_run_and_list_jobs", "edge.yaml", "jobs:\n  - not_a_dict\n", True, ""),
+        ("non_string_run_step", "edge2.yaml", "jobs:\n  t:\n    steps:\n      - run: [echo, hi]\n", True, ""),
+        ("invalid_yaml", "broken.yml", "jobs: [unclosed\n", False, "invalid workflow YAML"),
+    ],
+)
+def test_f11_pyyaml_bypass_cases(tmp_path: Path, case_id: str, filename: str, body: str, expect_pass: bool, match: str) -> None:
+    scripts_dir = str(REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import fitness_checks
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / filename).write_text(body, encoding="utf-8")
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    if expect_pass:
+        assert err is None, f"{case_id} unexpectedly failed: {err}"
+    else:
+        assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"

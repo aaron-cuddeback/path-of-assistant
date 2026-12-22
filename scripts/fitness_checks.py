@@ -16,6 +16,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 
 BANNED_CLI_TOKENS: tuple[str, ...] = (
@@ -405,76 +407,108 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     return None
 
 
-_MASK_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true\b|:(?=$|[\s;&|)#]))")
-_PIPE_VERIFY_RE = re.compile(
-    r"\b(?:pytest|npm\s+run\s+build|fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py)\b[^|\n]*\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
+_MASK_EXIT_RE = re.compile(r"\|\|\s*(?:true\b|exit\s+0\b|:(?=$|[\s;&|)#]))")
+_VERIFY_KW_RE = re.compile(
+    r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
+    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
 )
+_PIPE_VERIFY_RE = re.compile(
+    r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
+    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
+    r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
+)
+_SET_PIPEFAIL_RE = re.compile(r"\bset\b[^\n;&|]*-[a-zA-Z]*o\s+pipefail\b")
 _PYTEST_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bpython(?:3(?:\.\d+)?)?\s+-m\s+)pytest\b([^\n;&|]*)")
 _PYTEST_RS_RE = re.compile(
     r"(?:^|\s)(?:-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+[a-zA-Z]*s[a-zA-Z]*)|--reportchars(?:=|\s+)[a-zA-Z]*s[a-zA-Z]*)\b"
 )
 
 
-def _iter_workflow_run_blocks(yaml_text: str) -> list[str]:
-    lines = yaml_text.splitlines()
-    blocks: list[str] = []
-    i = 0
-    while i < len(lines):
-        m = re.match(r"^(\s*)run:\s*(.*)$", lines[i])
-        if not m:
-            i += 1
+def _strip_shell_comments(script: str) -> str:
+    kept: list[str] = []
+    for raw in script.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
             continue
-        indent = len(m.group(1))
-        inline = m.group(2).strip()
-        if inline in ("|", ">", "|-", ">-", "|+", ">+"):
-            buf: list[str] = []
-            i += 1
-            while i < len(lines):
-                if not lines[i].strip():
-                    buf.append("")
-                    i += 1
-                    continue
-                if len(lines[i]) - len(lines[i].lstrip(" ")) <= indent:
-                    break
-                buf.append(lines[i].strip())
-                i += 1
-            blocks.append("\n".join(buf))
-            continue
-        blocks.append(inline)
-        i += 1
-    return blocks
+        in_sq = False
+        in_dq = False
+        escaped = False
+        cut = len(raw)
+        for i, ch in enumerate(raw):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_sq:
+                escaped = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (i == 0 or raw[i - 1].isspace()):
+                cut = i
+                break
+        line = raw[:cut].strip()
+        if line:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
         return None
-    for wf in sorted(wf_dir.glob("*.yml")):
+    workflows = sorted({*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")})
+    for wf in workflows:
         rel = wf.relative_to(root).as_posix()
-        text = _read(wf)
-        for block in _iter_workflow_run_blocks(text):
-            for raw_line in block.splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
+        try:
+            doc: object = yaml.safe_load(_read(wf))
+        except yaml.YAMLError as exc:
+            return f"invalid workflow YAML in {rel}: {exc}"
+        if not isinstance(doc, dict):
+            continue
+        jobs: object = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
+        for job_id, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            steps: object = job.get("steps")
+            if not isinstance(steps, list):
+                continue
+            job_coe = job.get("continue-on-error") is True
+            for idx, step in enumerate(steps):
+                if not isinstance(step, dict):
                     continue
-                if _MASK_OR_TRUE_RE.search(line):
+                raw_run: object = step.get("run")
+                if not isinstance(raw_run, str):
+                    continue
+                cleaned = _strip_shell_comments(raw_run)
+                step_coe = step.get("continue-on-error") is True
+                if (job_coe or step_coe) and _VERIFY_KW_RE.search(cleaned):
+                    scope = "job" if job_coe else "step"
+                    return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
+                lines = cleaned.splitlines()
+                for line in lines:
+                    if _MASK_EXIT_RE.search(line):
+                        return (
+                            f"exit-code masking ('|| true', '|| :', or '|| exit 0') found in {rel} ({job_id}#{idx}): "
+                            f"{line} (remove the fallback so failures stop the job)"
+                        )
+                has_pipefail = bool(_SET_PIPEFAIL_RE.search(cleaned))
+                if not has_pipefail and _PIPE_VERIFY_RE.search(cleaned):
                     return (
-                        f"exit-code masking ('|| true' or '|| :') found in {rel}: {line} "
-                        "(remove the fallback so failures stop the job)"
+                        f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
+                        "(remove the pipe or add 'set -eo pipefail')"
                     )
-            has_pipefail = "pipefail" in block
-            if not has_pipefail and _PIPE_VERIFY_RE.search(block):
-                return (
-                    f"verification command piped without pipefail in {rel} "
-                    "(remove the pipe or add 'set -eo pipefail')"
-                )
-            for m in _PYTEST_CMD_RE.finditer(block):
-                args_str = m.group(1)
-                if not _PYTEST_RS_RE.search(args_str):
-                    return (
-                        f"pytest call missing -rs skip summary in {rel}: pytest{args_str} "
-                        "(add '-rs' or include 's' in '--reportchars=...')"
-                    )
+                for line in lines:
+                    for m in _PYTEST_CMD_RE.finditer(line):
+                        args_str = m.group(1)
+                        if not _PYTEST_RS_RE.search(args_str):
+                            return (
+                                f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): pytest{args_str} "
+                                "(add '-rs' or include 's' in '--reportchars=...')"
+                            )
     return None
 
 
