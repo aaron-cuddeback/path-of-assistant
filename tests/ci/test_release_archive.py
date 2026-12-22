@@ -7,21 +7,14 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO / "installer" / "build_release.py"
-
-
-def _load_build_release():
-    installer_dir = str(REPO / "installer")
-    if installer_dir not in sys.path:
-        sys.path.insert(0, installer_dir)
-    import build_release
-
-    return build_release
 
 
 def _make_zip(
@@ -116,15 +109,19 @@ def test_verify_archive_allows_backend_scripts_and_frontend_out(tmp_path: Path) 
         "OtherRoot/README.md",
     ],
 )
-def test_verify_archive_rejects_excluded_or_unlisted_zip_entries(tmp_path: Path, bad_entry: str) -> None:
-    br = _load_build_release()
+def test_verify_archive_rejects_excluded_or_unlisted_zip_entries(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType], bad_entry: str
+) -> None:
+    br = load_installer("build_release")
     archive = _make_zip(tmp_path / "bad.zip", [*_base_zip_entries(), bad_entry])
     with pytest.raises(ValueError, match="build_release.py|must start with"):
         br.verify_archive(archive)
 
 
-def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> None:
-    br = _load_build_release()
+def test_verify_archive_rejects_bad_zip_metadata_and_paths(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType]
+) -> None:
+    br = load_installer("build_release")
 
     cs0 = _make_zip(tmp_path / "cs0.zip", _base_zip_entries(), sh_create_system=0)
     with pytest.raises(ValueError, match="create_system=3"):
@@ -244,8 +241,10 @@ def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> No
         br.verify_archive(sym_zip)
 
 
-def test_verify_archive_rejects_tar_missing_exec_bit(tmp_path: Path) -> None:
-    br = _load_build_release()
+def test_verify_archive_rejects_tar_missing_exec_bit(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType]
+) -> None:
+    br = load_installer("build_release")
     archive = _make_tar(
         tmp_path / "bad.tar.gz",
         [
@@ -259,8 +258,10 @@ def test_verify_archive_rejects_tar_missing_exec_bit(tmp_path: Path) -> None:
         br.verify_archive(archive)
 
 
-def test_verify_archive_rejects_tar_links_and_non_regular_members(tmp_path: Path) -> None:
-    br = _load_build_release()
+def test_verify_archive_rejects_tar_links_and_non_regular_members(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType]
+) -> None:
+    br = load_installer("build_release")
 
     sym = tarfile.TarInfo("PathOfAssistant/backend/evil")
     sym.type = tarfile.SYMTYPE
@@ -285,27 +286,19 @@ def test_verify_archive_rejects_tar_links_and_non_regular_members(tmp_path: Path
         br.verify_archive(_make_tar(tmp_path / "sparse.tar.gz", _base_tar_entries(), extra_members=[sparse]))
 
 
-def test_verify_archive_accepts_valid_tar_with_exec_scripts(tmp_path: Path) -> None:
-    br = _load_build_release()
+def test_verify_archive_accepts_valid_tar_with_exec_scripts(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType]
+) -> None:
+    br = load_installer("build_release")
     archive = _make_tar(tmp_path / "good.tar.gz", _base_tar_entries())
     assert br.verify_archive(archive) == 4
 
 
-def test_create_zip_stamps_unix_metadata_and_refuses_symlinks(tmp_path: Path) -> None:
-    br = _load_build_release()
-    stage = tmp_path / "stage" / "PathOfAssistant"
-    (stage / "frontend" / "out").mkdir(parents=True)
-    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
-    (stage / "installer").mkdir(parents=True)
-    for rel in ("launch_app.sh", "stop_app.sh", "installer/setup.sh"):
-        (stage / rel).write_bytes(b"#!/bin/sh\r\necho ok\r\n")
-
-    old_dist = br.DIST_DIR
-    try:
-        br.DIST_DIR = tmp_path / "dist"
-        zip_path = br.create_zip(stage)
-    finally:
-        br.DIST_DIR = old_dist
+def test_create_zip_stamps_unix_metadata_and_refuses_symlinks(
+    tmp_path: Path, release_stage_factory: Callable[..., tuple[Path, ModuleType]]
+) -> None:
+    stage, br = release_stage_factory(launch_sh=b"#!/bin/sh\r\necho ok\r\n")
+    zip_path = br.create_zip(stage)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         html_info = zf.getinfo("PathOfAssistant/frontend/out/index.html")
@@ -321,32 +314,36 @@ def test_create_zip_stamps_unix_metadata_and_refuses_symlinks(tmp_path: Path) ->
     outside.write_text("secret", encoding="utf-8")
     (stage / "backend").mkdir(parents=True)
     (stage / "backend" / "link.txt").symlink_to(outside)
-    try:
-        br.DIST_DIR = tmp_path / "dist"
-        with pytest.raises(ValueError, match="symlink"):
-            br.create_zip(stage)
-    finally:
-        br.DIST_DIR = old_dist
+    with pytest.raises(ValueError, match="symlink"):
+        br.create_zip(stage)
+    assert outside.read_text(encoding="utf-8") == "secret"
 
 
-def test_uppercase_sh_scripts_normalize_crlf_in_zip_and_tar(tmp_path: Path) -> None:
-    br = _load_build_release()
-    stage = tmp_path / "stage" / "PathOfAssistant"
-    (stage / "frontend" / "out").mkdir(parents=True)
-    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
-    (stage / "installer").mkdir(parents=True)
-    for rel in ("launch_app.sh", "stop_app.sh", "installer/setup.sh", "installer/HELPER.SH"):
-        (stage / rel).write_bytes(b"#!/bin/sh\r\necho ok\r\n")
+def test_create_tar_gz_refuses_symlinks_and_leaves_target_unchanged(
+    tmp_path: Path, release_stage_factory: Callable[..., tuple[Path, ModuleType]]
+) -> None:
+    stage, br = release_stage_factory()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (stage / "backend").mkdir(parents=True)
+    (stage / "backend" / "link.txt").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        br.create_tar_gz(stage)
+    assert outside.read_text(encoding="utf-8") == "secret"
+
+
+def test_uppercase_sh_scripts_normalize_crlf_in_zip_and_tar(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]]
+) -> None:
+    stage, br = release_stage_factory(
+        extra_files={"installer/HELPER.SH": b"#!/bin/sh\r\necho ok\r\n"},
+        launch_sh=b"#!/bin/sh\r\necho ok\r\n",
+    )
 
     assert br._file_bytes_for_archive(stage / "installer" / "HELPER.SH") == b"#!/bin/sh\necho ok\n"
 
-    old_dist = br.DIST_DIR
-    try:
-        br.DIST_DIR = tmp_path / "dist"
-        zip_path = br.create_zip(stage)
-        tar_path = br.create_tar_gz(stage)
-    finally:
-        br.DIST_DIR = old_dist
+    zip_path = br.create_zip(stage)
+    tar_path = br.create_tar_gz(stage)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         assert zf.read("PathOfAssistant/installer/HELPER.SH") == b"#!/bin/sh\necho ok\n"
@@ -357,8 +354,10 @@ def test_uppercase_sh_scripts_normalize_crlf_in_zip_and_tar(tmp_path: Path) -> N
         assert extracted.read() == b"#!/bin/sh\necho ok\n"
 
 
-def test_should_include_and_verify_archive_reject_case_variant_frontend_exclusions() -> None:
-    br = _load_build_release()
+def test_should_include_and_verify_archive_reject_case_variant_frontend_exclusions(
+    load_installer: Callable[[str], ModuleType]
+) -> None:
+    br = load_installer("build_release")
     for rel in (
         "frontend/Tests/auth.test.ts",
         "frontend/Scripts/mutate-lib.mjs",
@@ -374,11 +373,13 @@ def test_should_include_and_verify_archive_reject_case_variant_frontend_exclusio
     assert br._should_include_tracked("backend/Dockerfile") is True
 
 
-def test_verify_archive_rejects_zip_unicode_extra_field_mismatch(tmp_path: Path) -> None:
+def test_verify_archive_rejects_zip_unicode_extra_field_mismatch(
+    tmp_path: Path, load_installer: Callable[[str], ModuleType]
+) -> None:
     import struct
     import zlib
 
-    br = _load_build_release()
+    br = load_installer("build_release")
     safe_name = "PathOfAssistant/backend/app/ok.py"
     evil_target = b"PathOfAssistant/backend/data/server_token"
     traversal_target = b"PathOfAssistant/../evil.py"

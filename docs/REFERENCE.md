@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `253`.
+Total tracked files `254`.
 
 | Area | Files |
 | --- | ---: |
@@ -20,7 +20,7 @@ Total tracked files `253`.
 | `installer` | 6 |
 | `policy` | 1 |
 | `scripts` | 4 |
-| `tests` | 20 |
+| `tests` | 21 |
 
 ## Game data tables (`backend/data/*.json`)
 

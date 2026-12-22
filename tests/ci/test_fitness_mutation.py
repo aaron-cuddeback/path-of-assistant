@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -255,13 +257,32 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("pytest_nested_in_arith_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: x=$(( $(python -m pytest -q backend/tests) + 1 ))\n", False, "missing -rs"),
         ("cmd_subst_and_trailing_pytest", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: out=$(echo ok && pytest)\n", False, "missing -rs"),
         ("cmd_subst_and_trailing_pytest_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: out=$(echo ok && python -m pytest -q -rs)\n", True, ""),
+        ("set_plus_e_exit_zero", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set +e\n          python -m pytest -q -rs backend/tests\n          exit 0\n", False, "errexit disabled"),
+        ("set_plus_o_errexit", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set +o errexit\n          python scripts/fitness_checks.py\n", False, "errexit disabled"),
+        ("builtin_set_plus_e", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          builtin set +e\n          python scripts/fitness_checks.py\n", False, "errexit disabled"),
+        ("unconditional_exit_0_after_pytest", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python -m pytest -q -rs backend/tests\n          exit 0\n", False, "unconditional 'exit 0'"),
+        ("early_guard_exit_0_before_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          if [ -z \"$CHANGED\" ]; then\n            exit 0\n          fi\n          python scripts/fitness_checks.py\n", True, ""),
+        ("trap_exit_0_err", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap \"exit 0\" ERR\n          python -m pytest -q -rs backend/tests\n", False, "ERR"),
+        ("trap_exit_0_exit", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap 'exit 0' EXIT\n          python -m pytest -q -rs backend/tests\n", False, "EXIT"),
+        ("trap_exit_0_sig_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap 'exit 0' 0\n          python scripts/fitness_checks.py\n", False, "forces status 0"),
+        ("trap_return_0_err", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap \"return 0\" ERR\n          python scripts/fitness_checks.py\n", False, "return 0"),
+        ("trap_true_err", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap true ERR\n          python scripts/fitness_checks.py\n", False, "ERR trap"),
+        ("trap_bare_exit_after_cmd", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap 'rm -rf tmp; exit' EXIT\n          python scripts/fitness_checks.py\n", False, "bare exit"),
+        ("trap_cleanup_exit_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap 'rm -rf \"$TMPD\"' EXIT\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("bash_c_set_plus_e_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -c 'set +e; python -m pytest -q -rs; exit 0'\n", False, "errexit disabled"),
+        ("bash_c_trap_err", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -c \"trap 'exit 0' ERR; python -m pytest -q -rs\"\n", False, "ERR"),
     ],
 )
-def test_f11_pyyaml_bypass_cases(tmp_path: Path, case_id: str, filename: str, body: str, expect_pass: bool, match: str) -> None:
-    scripts_dir = str(REPO / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import fitness_checks
+def test_f11_pyyaml_bypass_cases(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    filename: str,
+    body: str,
+    expect_pass: bool,
+    match: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
 
     wf_dir = tmp_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True)

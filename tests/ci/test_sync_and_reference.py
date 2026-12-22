@@ -8,34 +8,15 @@ import shutil
 import subprocess
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 GEN_REF = REPO / "scripts" / "gen_reference.py"
 SYNC_DATA = REPO / "scripts" / "sync_game_data.py"
-
-
-def _load_sync_game_data():
-    scripts_dir = str(REPO / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import sync_game_data
-
-    return sync_game_data
-
-
-def _install_updater_policy(root: Path) -> None:
-    for rel in (
-        "backend/app/__init__.py",
-        "backend/app/updater.py",
-        "backend/app/security/__init__.py",
-        "backend/app/security/updater_guard.py",
-    ):
-        dst = root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPO / rel, dst)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -66,7 +47,9 @@ def test_gen_reference_matches_head_and_detects_drift(tmp_path: Path) -> None:
     assert "DRIFT" in bad_proc.stderr
 
 
-def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(tmp_path: Path) -> None:
+def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(
+    tmp_path: Path, install_updater_policy: Callable[[Path], None]
+) -> None:
     upstream = tmp_path / "upstream"
     fork = tmp_path / "fork"
     _init_git_repo(upstream)
@@ -79,7 +62,7 @@ def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(tmp_pat
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "upstream update")
 
-    _install_updater_policy(fork)
+    install_updater_policy(fork)
     (fork / "backend" / "data").mkdir(parents=True)
     (fork / "backend" / "data" / "tree.json").write_text('{"nodes": [1]}\n', encoding="utf-8")
     (fork / "backend" / "app" / "main.py").write_text("# safe fork code\n", encoding="utf-8")
@@ -109,7 +92,9 @@ def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(tmp_pat
     assert (fork / "backend" / "app" / "main.py").read_text(encoding="utf-8") == "# safe fork code\n"
 
 
-def test_sync_game_data_rejects_invalid_json(tmp_path: Path) -> None:
+def test_sync_game_data_rejects_invalid_json(
+    tmp_path: Path, install_updater_policy: Callable[[Path], None]
+) -> None:
     upstream = tmp_path / "upstream_bad"
     fork = tmp_path / "fork_bad"
     _init_git_repo(upstream)
@@ -120,7 +105,7 @@ def test_sync_game_data_rejects_invalid_json(tmp_path: Path) -> None:
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "bad json")
 
-    _install_updater_policy(fork)
+    install_updater_policy(fork)
     (fork / "backend" / "data").mkdir(parents=True)
     (fork / "backend" / "data" / "tree.json").write_text('{"ok": true}\n', encoding="utf-8")
     _git(fork, "add", "-A")
@@ -137,8 +122,12 @@ def test_sync_game_data_rejects_invalid_json(tmp_path: Path) -> None:
     assert (fork / "backend" / "data" / "tree.json").read_text(encoding="utf-8") == '{"ok": true}\n'
 
 
-def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
-    sd = _load_sync_game_data()
+def test_sync_game_data_rejects_symlinked_data_ancestor(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    install_updater_policy: Callable[[Path], None],
+) -> None:
+    sd = load_script("sync_game_data")
     upstream = tmp_path / "upstream_sym"
     fork = tmp_path / "fork_sym"
     outside = tmp_path / "outside_dir"
@@ -151,7 +140,7 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "init")
 
-    _install_updater_policy(fork)
+    install_updater_policy(fork)
     (fork / "backend" / "data").symlink_to(outside)
     with pytest.raises(RuntimeError, match="symlink"):
         sd.sync_data(
@@ -165,8 +154,10 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
     assert list(outside.iterdir()) == []
 
 
-def test_sync_game_data_rejects_hardlinked_dest(tmp_path: Path) -> None:
-    sd = _load_sync_game_data()
+def test_sync_game_data_rejects_hardlinked_dest(
+    tmp_path: Path, load_script: Callable[[str], ModuleType]
+) -> None:
+    sd = load_script("sync_game_data")
     root = tmp_path / "repo_hl"
     (root / "backend" / "data").mkdir(parents=True)
     outside = tmp_path / "outside_hl.json"
@@ -178,16 +169,22 @@ def test_sync_game_data_rejects_hardlinked_dest(tmp_path: Path) -> None:
     assert outside.read_text(encoding="utf-8") == '{"orig": true}\n'
 
 
-def test_sync_game_data_fails_closed_when_updater_missing(tmp_path: Path) -> None:
-    sd = _load_sync_game_data()
+def test_sync_game_data_fails_closed_when_updater_missing(
+    tmp_path: Path, load_script: Callable[[str], ModuleType]
+) -> None:
+    sd = load_script("sync_game_data")
     bare_root = tmp_path / "bare"
     bare_root.mkdir()
     with pytest.raises(RuntimeError, match="Missing updater policy module"):
         sd._is_protected_path("backend/data/weapon_bases.json", bare_root)
 
 
-def test_sync_game_data_rejects_dest_resolve_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sd = _load_sync_game_data()
+def test_sync_game_data_rejects_dest_resolve_escape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sd = load_script("sync_game_data")
     root = tmp_path / "repo"
     (root / "backend" / "data").mkdir(parents=True)
     outside_target = tmp_path / "escaped.json"
@@ -203,13 +200,15 @@ def test_sync_game_data_rejects_dest_resolve_escape(tmp_path: Path, monkeypatch:
         sd._safe_data_dest(root, "backend/data/weapon_bases.json")
 
 
-def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> None:
+def test_gen_reference_index_free_tracks_new_upstream_json(
+    tmp_path: Path, install_updater_policy: Callable[[Path], None]
+) -> None:
     upstream = tmp_path / "upstream_new"
     fork = tmp_path / "fork_new"
     _init_git_repo(upstream)
     _init_git_repo(fork)
 
-    _install_updater_policy(fork)
+    install_updater_policy(fork)
     for rel in ("scripts/sync_game_data.py", "scripts/gen_reference.py"):
         dst = fork / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +223,6 @@ def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> No
     _git(fork, "add", "-A")
     _git(fork, "commit", "-m", "fork init")
 
-    # Nested untracked backend/data/sub/nested.json must not inflate tracked counts.
     (fork / "backend" / "data" / "sub").mkdir(parents=True)
     (fork / "backend" / "data" / "sub" / "nested.json").write_text('{"nested": true}\n', encoding="utf-8")
     nested_check = subprocess.run(
@@ -281,8 +279,14 @@ def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> No
     assert post_add.returncode == 0, post_add.stdout + post_add.stderr
 
 
-def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(tmp_path: Path) -> None:
-    sd = _load_sync_game_data()
+@pytest.mark.parametrize("prior_flag", [False, True])
+def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+    prior_flag: bool,
+) -> None:
+    sd = load_script("sync_game_data")
     custom_root = tmp_path / "custom"
     (custom_root / "backend" / "app").mkdir(parents=True)
     (custom_root / "backend" / "app" / "updater.py").write_text(
@@ -295,6 +299,7 @@ def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(tmp_path
     orig_path = list(sys.path)
     orig_app = sys.modules.get("app")
     orig_sub = sys.modules.get("app.sentinel")
+    monkeypatch.setattr(sys, "dont_write_bytecode", prior_flag)
     sys.modules["app"] = sentinel_app
     sys.modules["app.sentinel"] = sentinel_sub
     try:
@@ -303,6 +308,9 @@ def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(tmp_path
         assert sys.path == orig_path
         assert sys.modules.get("app") is sentinel_app
         assert sys.modules.get("app.sentinel") is sentinel_sub
+        assert sys.dont_write_bytecode is prior_flag
+        assert list(custom_root.rglob("__pycache__")) == []
+        assert list(custom_root.rglob("*.pyc")) == []
     finally:
         sys.path[:] = orig_path
         if orig_app is None:
@@ -313,3 +321,29 @@ def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(tmp_path
             sys.modules.pop("app.sentinel", None)
         else:
             sys.modules["app.sentinel"] = orig_sub
+
+
+@pytest.mark.parametrize("prior_flag", [False, True])
+def test_gen_reference_collect_release_exclusions_writes_no_pyc_and_restores_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+    prior_flag: bool,
+) -> None:
+    gr = load_script("gen_reference")
+    custom_root = tmp_path / "ref_root"
+    (custom_root / "backend" / "app").mkdir(parents=True)
+    (custom_root / "backend" / "app" / "updater.py").write_text(
+        'PROTECTED_EXACT = frozenset({".env"})\n'
+        'PROTECTED_DATA_PREFIXES = ("server_token",)\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "dont_write_bytecode", prior_flag)
+
+    excluded, protected = gr._collect_release_exclusions(custom_root)
+
+    assert excluded == []
+    assert protected == ["PROTECTED_DATA_PREFIXES:server_token", "PROTECTED_EXACT:.env"]
+    assert sys.dont_write_bytecode is prior_flag
+    assert list(custom_root.rglob("__pycache__")) == []
+    assert list(custom_root.rglob("*.pyc")) == []
