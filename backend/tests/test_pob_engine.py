@@ -913,3 +913,30 @@ def test_non_object_json_during_boot_raises_pob_engine_error_and_cleans_up(
     created = [p for p in state["created_dirs"] if isinstance(p, Path)]
     assert len(created) == 1
     assert not created[0].exists()
+
+
+def test_worker_parse_json_object_rejects_array():
+    from app.pob_engine.worker import _parse_json_object
+
+    with pytest.raises(ValueError, match="expected JSON object"):
+        _parse_json_object("[]")
+
+
+def test_worker_main_replies_error_for_non_object_stdin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+    import sys
+
+    from app.pob_engine import worker
+    from app.security import pob_sandbox
+
+    monkeypatch.setattr(worker, "boot", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(pob_sandbox, "verify_worker_sandbox_enforced", lambda **_kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["worker.py", "/unused-install"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("[]\n"))
+
+    assert worker.main() == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line]
+    assert lines[0] == '{"ok": true, "ready": true}'
+    assert lines[1] == '{"ok": false, "error": "expected JSON object"}'

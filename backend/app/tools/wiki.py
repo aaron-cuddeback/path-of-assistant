@@ -131,8 +131,10 @@ async def search_poe2_wiki(query: str, limit: int = 5) -> dict[str, Any]:
     limit = max(1, min(limit, 8))
     cache_key = cache.make_key("wiki_search", f"{clean_query.lower()}:{limit}")
     cached = await cache.get(cache_key)
-    if cached is not None:
-        return {**cached, "cached": True}
+    if isinstance(cached, dict):
+        hit: dict[str, Any] = {key: value for key, value in cached.items()}
+        hit["cached"] = True
+        return hit
 
     params = {
         "action": "query",
@@ -179,8 +181,10 @@ async def get_poe2_wiki_page(title: str) -> dict[str, Any]:
     settings = get_settings()
     cache_key = cache.make_key("wiki_page_v2", clean_title.lower())
     cached = await cache.get(cache_key)
-    if cached is not None:
-        return {**cached, "cached": True}
+    if isinstance(cached, dict):
+        hit: dict[str, Any] = {key: value for key, value in cached.items()}
+        hit["cached"] = True
+        return hit
 
     params = {
         "action": "parse",
@@ -256,8 +260,17 @@ async def _run_cargo_query(
     limit = max(1, min(limit, 15))
     cache_key = cache.make_key(cache_ns, f"{tables}|{fields}|{where}|{limit}")
     cached = await cache.get(cache_key)
-    if cached is not None:
-        return cached
+    if isinstance(cached, list):
+        rows: list[dict[str, Any]] = []
+        valid = True
+        for item in cached:
+            if not isinstance(item, dict):
+                valid = False
+                break
+            row: dict[str, Any] = {key: value for key, value in item.items()}
+            rows.append(row)
+        if valid:
+            return rows
 
     params: dict[str, Any] = {
         "action": "cargoquery",

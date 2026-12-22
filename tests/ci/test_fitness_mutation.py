@@ -91,6 +91,7 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
         ("F12_unparsed_json_loads", "backend/app/pob_engine/__init__.py", "return_raw_json_loads"),
         ("F12_unparsed_json_loads", "backend/app/pob_engine/worker.py", "pass_raw_json_loads"),
+        ("F12_unparsed_json_loads", "backend/app/cache.py", "yield_raw_json_loads"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -200,7 +201,14 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         if old not in src:
             raise AssertionError("typed worker json parse site missing from pob_engine/worker.py")
         target.write_text(src.replace(old, new, 1), encoding="utf-8")
+    elif mutate_kind == "yield_raw_json_loads":
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\ndef _yield_raw():\n    yield json.loads('{}')\n",
+            encoding="utf-8",
+        )
 
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"
     assert f"FAIL {expected_rule}" in out, f"Expected FAIL {expected_rule}, got:\n{out}"
+    if mutate_kind == "yield_raw_json_loads":
+        assert "unparsed json.loads yielded" in out

@@ -95,3 +95,28 @@ def test_hotkey_round_trip_and_defaults(tmp_path: Path):
     assert oa._load_hotkey(path) == oa.DEFAULT_HOTKEY
     path.write_text("garbage", encoding="utf-8")
     assert oa._load_hotkey(path) == oa.DEFAULT_HOTKEY
+
+
+class _FakeResp:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeResp":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def test_http_get_json_returns_none_for_non_object(monkeypatch):
+    monkeypatch.setattr(oa.urllib.request, "urlopen", lambda *_args, **_kwargs: _FakeResp(b"[]"))
+    assert oa._http_get_json("http://127.0.0.1:9/api/health") is None
+
+
+def test_http_post_json_returns_none_for_non_object(monkeypatch):
+    monkeypatch.setattr(oa.urllib.request, "urlopen", lambda *_args, **_kwargs: _FakeResp(b"[]"))
+    assert oa._http_post_json("http://127.0.0.1:9/api/overlay/x", {"ok": True}) is None

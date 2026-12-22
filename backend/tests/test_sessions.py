@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 from app.sessions import SessionStore
@@ -39,3 +40,25 @@ def test_session_persistence_and_auto_memory(tmp_path: Path):
     assert reloaded is not None
     assert len(reloaded["messages"]) == 2
     assert reloaded["messages"][1]["sources"][0]["domain"] == "poe2wiki.net"
+
+
+def test_non_object_stored_build_loads_as_none(tmp_path: Path):
+    store = SessionStore(db_path=tmp_path / "test_sessions.db")
+    created = store.create_session("Array Build")
+    sid = created["id"]
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("UPDATE sessions SET loaded_build_json = ? WHERE id = ?", ("[]", sid))
+    reloaded = store.get_session(sid, include_messages=False, include_build=True)
+    assert reloaded is not None
+    assert reloaded["loaded_build"] is None
+
+
+def test_non_object_guide_json_returns_none(tmp_path: Path):
+    store = SessionStore(db_path=tmp_path / "test_sessions.db")
+    created = store.create_session("Array Guide")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO build_guides (owner, guide_json) VALUES (?, ?)",
+            (f"session:{created['id']}", "[]"),
+        )
+    assert store.get_guide(created) is None

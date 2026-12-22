@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.item_compare import compare_item_against_build
 from app.pob_parser import _parse_pob_item_block
-from app.weapon_dps import weapon_dps_from_base
+from app.weapon_dps import load_weapon_bases, weapon_dps_from_base
 
 # Expected numbers are Path of Building 2's own item tooltip values for the same items.
 EMPYREAN_SIEGE_MODS = [
@@ -217,3 +219,16 @@ def test_pob_item_with_range_lines_counts_them_in_the_weapon_dps():
     # The raw PoB line works too
     raw = weapon_dps_from_base("Recurve Bow", ["{range:0.5}(120-160)% increased Physical Damage"], 20)
     assert (raw["physical_min"], raw["physical_max"]) == (43, 89)
+
+
+def test_load_weapon_bases_returns_empty_for_non_object_json(tmp_path: Path, monkeypatch):
+    from app import weapon_dps
+
+    path = tmp_path / "weapon_bases.json"
+    path.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(weapon_dps, "WEAPON_BASES_PATH", path)
+    load_weapon_bases.cache_clear()
+    try:
+        assert load_weapon_bases() == {}
+    finally:
+        load_weapon_bases.cache_clear()

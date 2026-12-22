@@ -359,8 +359,10 @@ async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, Any]:
     validated_url = _validate_mobalytics_url(url)
     cache_key = cache.make_key("moba_build_v1", validated_url)
     cached = await cache.get(cache_key)
-    if cached is not None:
-        return {**cached, "cached": True}
+    if isinstance(cached, dict):
+        hit: dict[str, Any] = {key: value for key, value in cached.items()}
+        hit["cached"] = True
+        return hit
 
     async with httpx.AsyncClient(
         timeout=30.0,

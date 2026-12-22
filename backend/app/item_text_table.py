@@ -14,12 +14,14 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _OBJ_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+_STR_MAP_ADAPTER: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
+_STAT_PAIRS_ADAPTER: TypeAdapter[list[tuple[str, str]]] = TypeAdapter(list[tuple[str, str]])
+_STR_LIST_ADAPTER: TypeAdapter[list[str]] = TypeAdapter(list[str])
 SECTION_SEP = "--------"
 
 # A displayed value: sign, number, and the optional advanced-copy roll range '52(28-56)'
@@ -149,18 +151,24 @@ class TranslatedLine:
 
 
 class ItemTextTable:
-    def __init__(self, data: dict[str, Any]):
-        self.language = data.get("language", "")
-        self.templates = [_Template(src, en) for src, en in data.get("stats", [])]
-        self.english = [_Template(en, en) for en in data.get("english_only_stats", [])]
-        self.english += [_Template(en, en) for _src, en in data.get("stats", [])]
-        self.item_classes: dict[str, str] = {k.lower(): v for k, v in data.get("item_classes", {}).items()}
-        self.base_types: dict[str, str] = {k.lower(): v for k, v in data.get("base_types", {}).items()}
-        self.words: dict[str, str] = {k.lower(): v for k, v in data.get("words", {}).items()}
-        self.labels: dict[str, str] = {k.lower(): v for k, v in data.get("labels", {}).items()}
+    def __init__(self, data: dict[str, object]):
+        language = data.get("language", "")
+        self.language = language if isinstance(language, str) else ""
+        stats = _as_stat_pairs(data.get("stats", []))
+        self.templates = [_Template(src, en) for src, en in stats]
+        self.english = [_Template(en, en) for en in _as_str_list(data.get("english_only_stats", []))]
+        self.english += [_Template(en, en) for _src, en in stats]
+        item_classes = _as_str_map(data.get("item_classes", {}))
+        base_types = _as_str_map(data.get("base_types", {}))
+        words = _as_str_map(data.get("words", {}))
+        labels = _as_str_map(data.get("labels", {}))
+        self.item_classes: dict[str, str] = {k.lower(): v for k, v in item_classes.items()}
+        self.base_types: dict[str, str] = {k.lower(): v for k, v in base_types.items()}
+        self.words: dict[str, str] = {k.lower(): v for k, v in words.items()}
+        self.labels: dict[str, str] = {k.lower(): v for k, v in labels.items()}
         # Longest first, so 'Asker Büyük Miğferi' wins over a shorter base inside it
         self._bases_by_length = sorted(
-            ((_lower_same_length(k), v) for k, v in data.get("base_types", {}).items()), key=lambda kv: -len(kv[0])
+            ((_lower_same_length(k), v) for k, v in base_types.items()), key=lambda kv: -len(kv[0])
         )
         self._cjk_labels_by_length = sorted(
             ((k, v) for k, v in self.labels.items() if _CJK_RE.search(k)), key=lambda kv: -len(kv[0])
@@ -345,15 +353,41 @@ _ENGLISH_VALUE_WORDS = {"augmented", "fire", "cold", "lightning", "chaos", "phys
 _RARITIES = {"Normal", "Magic", "Rare", "Unique"}
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
+def _read_json_object(path: Path) -> dict[str, object]:
     parsed: object = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("expected JSON object")
     try:
-        validated = _OBJ_DICT_ADAPTER.validate_python(parsed)
+        return _OBJ_DICT_ADAPTER.validate_python(parsed)
     except ValidationError as exc:
         raise ValueError("expected JSON object with string keys") from exc
-    return dict(validated)
+
+
+def _as_str_map(value: object) -> dict[str, str]:
+    if value is None:
+        return {}
+    try:
+        return _STR_MAP_ADAPTER.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+def _as_stat_pairs(value: object) -> list[tuple[str, str]]:
+    if value is None:
+        return []
+    try:
+        return _STAT_PAIRS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return []
+
+
+def _as_str_list(value: object) -> list[str]:
+    if value is None:
+        return []
+    try:
+        return _STR_LIST_ADAPTER.validate_python(value)
+    except ValidationError:
+        return []
 
 
 def available_languages() -> list[str]:
@@ -388,23 +422,24 @@ class ReverseItemTextTable:
     """Translate English PoE 2 game text (item mods, passive stats, base types, skills, runes)
     into the official localized text from ``data/item_text_<language>.json``."""
 
-    def __init__(self, data: dict[str, Any]):
-        self.language = data.get("language", "")
+    def __init__(self, data: dict[str, object]):
+        language = data.get("language", "")
+        self.language = language if isinstance(language, str) else ""
         self.templates = [
             _Template(en, local)
-            for local, en in data.get("stats", [])
+            for local, en in _as_stat_pairs(data.get("stats", []))
             if local and en and local != en
         ]
         # Priority: base_types > item_classes > labels > words
         names: dict[str, str] = {}
         for section in ("words", "labels", "item_classes", "base_types"):
-            for local, en in (data.get(section) or {}).items():
+            for local, en in _as_str_map(data.get(section) or {}).items():
                 if local and en:
                     names[en.lower()] = local
         self.names = names
         self.labels: dict[str, str] = {
             en.lower(): local
-            for local, en in (data.get("labels") or {}).items()
+            for local, en in _as_str_map(data.get("labels") or {}).items()
             if local and en
         }
         self._stat_cache: dict[str, str] = {}
@@ -516,7 +551,7 @@ class PassiveLocalizationTable:
 
 
 @lru_cache(maxsize=1)
-def _load_passive_text_file() -> dict[str, Any]:
+def _load_passive_text_file() -> dict[str, object]:
     path = DATA_DIR / "passive_text.json"
     try:
         return _read_json_object(path)
@@ -534,9 +569,10 @@ def load_passive_table(ui_lang: str) -> PassiveLocalizationTable | None:
     fallback = load_reverse_table(code)
     if not entry and not fallback:
         return None
+    entry_obj = entry if isinstance(entry, dict) else {}
     return PassiveLocalizationTable(
-        names=(entry or {}).get("names") or {},
-        stats=(entry or {}).get("stats") or [],
+        names=_as_str_map(entry_obj.get("names") or {}),
+        stats=[list(pair) for pair in _as_stat_pairs(entry_obj.get("stats") or [])],
         fallback=fallback,
     )
 
@@ -614,7 +650,7 @@ class GemLocalizationTable:
 
 
 @lru_cache(maxsize=1)
-def _load_gem_text_file() -> dict[str, Any]:
+def _load_gem_text_file() -> dict[str, object]:
     path = DATA_DIR / "gem_text.json"
     try:
         return _read_json_object(path)
@@ -632,9 +668,10 @@ def load_gem_table(ui_lang: str) -> GemLocalizationTable | None:
     fallback = load_reverse_table(code)
     if not entry and not fallback:
         return None
+    entry_obj = entry if isinstance(entry, dict) else {}
     return GemLocalizationTable(
-        names=(entry or {}).get("names") or {},
-        descriptions=(entry or {}).get("descriptions") or {},
-        stats=(entry or {}).get("stats") or [],
+        names=_as_str_map(entry_obj.get("names") or {}),
+        descriptions=_as_str_map(entry_obj.get("descriptions") or {}),
+        stats=[list(pair) for pair in _as_stat_pairs(entry_obj.get("stats") or [])],
         fallback=fallback,
     )

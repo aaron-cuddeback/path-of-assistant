@@ -509,7 +509,6 @@ def _iter_production_python(root: Path) -> list[Path]:
 
 
 def _check_f12_unparsed_json_loads(root: Path) -> str | None:
-    """Ban returning or passing raw json.loads(...) without a typed parse/narrowing step."""
     scanned = _iter_production_python(root)
     if not scanned:
         return "missing backend production Python files for json.loads scan"

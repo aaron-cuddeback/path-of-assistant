@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -11,9 +12,12 @@ from fastapi.testclient import TestClient
 from app import app_settings
 from app.config import Settings
 from app.item_text_table import (
+    _load_gem_text_file,
+    _load_passive_text_file,
     load_gem_table,
     load_passive_table,
     load_reverse_table,
+    load_table,
 )
 from app.tools import trade_price
 
@@ -94,3 +98,26 @@ def test_gem_localization_table_names_tiers_and_descriptions():
     assert "Hedefe yüklü bir ok" in desc
     assert gt.localize_stat("Cost: 6 Mana") == "Bedel: 6 Mana"
     assert load_gem_table("en") is None
+
+
+def test_item_text_loaders_reject_non_object_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import item_text_table as tables
+
+    (tmp_path / "item_text_turkish.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "passive_text.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "gem_text.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(tables, "DATA_DIR", tmp_path)
+    load_table.cache_clear()
+    load_reverse_table.cache_clear()
+    _load_passive_text_file.cache_clear()
+    _load_gem_text_file.cache_clear()
+    try:
+        assert load_table("turkish") is None
+        assert load_reverse_table("tr") is None
+        assert _load_passive_text_file() == {}
+        assert _load_gem_text_file() == {}
+    finally:
+        load_table.cache_clear()
+        load_reverse_table.cache_clear()
+        _load_passive_text_file.cache_clear()
+        _load_gem_text_file.cache_clear()

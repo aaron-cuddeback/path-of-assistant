@@ -6,9 +6,12 @@ import logging
 import time
 from typing import Any
 
+from pydantic import JsonValue, TypeAdapter, ValidationError
+
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+_JSON_VALUE_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 
 class TTLCache:
@@ -50,14 +53,15 @@ class TTLCache:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         return f"poe2:{namespace}:{digest}"
 
-    async def get(self, key: str) -> Any | None:
+    async def get(self, key: str) -> JsonValue | None:
         redis_client = await self._get_redis()
         if redis_client is not None:
             try:
                 val = await redis_client.get(key)
                 if val is None:
                     return None
-                parsed_redis: object = json.loads(val)
+                decoded_redis: object = json.loads(val)
+                parsed_redis = _JSON_VALUE_ADAPTER.validate_python(decoded_redis)
                 return parsed_redis
             except Exception as exc:
                 logger.warning("Redis GET failed (%s); checking memory cache.", exc)
@@ -69,7 +73,12 @@ class TTLCache:
         if time.time() > expires_at:
             self._memory.pop(key, None)
             return None
-        parsed_mem: object = json.loads(payload)
+        decoded_mem: object = json.loads(payload)
+        try:
+            parsed_mem = _JSON_VALUE_ADAPTER.validate_python(decoded_mem)
+        except ValidationError:
+            self._memory.pop(key, None)
+            return None
         return parsed_mem
 
     async def set(self, key: str, value: Any, ttl: int | None = None) -> None:
