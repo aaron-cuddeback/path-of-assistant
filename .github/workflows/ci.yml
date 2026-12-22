@@ -1,0 +1,111 @@
+name: Hardened CI (Linux & Windows)
+
+on:
+  push:
+    branches: [hardened]
+  pull_request:
+    branches: [hardened]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build static frontend offline (no lifecycle scripts, no retries)
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx tsc --noEmit
+          NEXT_PUBLIC_API_URL="" npm run build
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.lock.txt
+
+      - name: Install hash-locked runtime dependencies and dev checks
+        run: |
+          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          python -m pip install pytest hypothesis ruff pyright
+
+      - name: Check shell script syntax
+        run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-linux.sh
+
+      - name: Run fast CI fitness checks
+        run: python scripts/fitness_checks.py
+
+      - name: Enforce diagnostic baseline ratchet
+        run: python scripts/check_diagnostic_ratchet.py --check --python "$(which python)"
+
+      - name: Run test suites (unit, security, characterization, differential, fitness mutations)
+        # Note: Ubuntu 24.04 runners may restrict unprivileged user namespaces via AppArmor
+        # (kernel.apparmor_restrict_unprivileged_userns=1). Tests marked real_pob2 skip when
+        # POA_POB2_DIR/POA_LUAJIT_LIB are absent.
+        run: |
+          python -m pytest -q backend/tests
+          python -m pytest -v tests/security tests/characterization tests/differential tests/ci
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build static frontend offline
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx tsc --noEmit
+          $env:NEXT_PUBLIC_API_URL = ""
+          npm run build
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.lock.txt
+
+      - name: Install hash-locked runtime dependencies and pytest
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          python -m pip install pytest
+
+      - name: Run fast CI fitness checks
+        shell: pwsh
+        run: python scripts/fitness_checks.py
+
+      - name: Run backend and security tests on Windows
+        shell: pwsh
+        run: |
+          python -m pytest -q backend/tests
+          python -m pytest -v tests/security
+
+      - name: Smoke-test Windows zip bundle exclusions
+        shell: pwsh
+        run: |
+          python installer/build_release.py --platform windows
+          python -c "import zipfile; z=zipfile.ZipFile('dist/PathOfAssistant-win.zip'); names=z.namelist(); bad=[n for n in names if any(t in n for t in ('.quarantine/', '.agents/', '.claude/', 'CLAUDE.md', 'AGENTS.md', 'server_token'))]; assert not bad, bad; print('WIN_ZIP_EXCLUSIONS=OK', len(names))"
