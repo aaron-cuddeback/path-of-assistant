@@ -1001,6 +1001,50 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "        run: bash f11_payload.sh\n",
     ),
     (
+        "git_helper_script_workdir_var",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - working-directory: $DIR\n"
+        "        run: bash f11_payload.sh\n",
+    ),
+    (
+        "git_helper_script_workdir_glob",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - working-directory: scripts/*\n"
+        "        run: bash f11_payload.sh\n",
+    ),
+    (
+        "git_helper_script_workdir_outside",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - working-directory: ../outside\n"
+        "        run: bash f11_payload.sh\n",
+    ),
+    (
+        "git_helper_script_workdir_absolute",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - working-directory: /tmp/outside\n"
+        "        run: bash f11_payload.sh\n",
+    ),
+    (
         "git_pwsh_encoded",
         "name: bypass\n"
         "on: push\n"
@@ -1044,7 +1088,7 @@ def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_
             "git pwn\n",
             encoding="utf-8",
         )
-    if case_id == "git_helper_script_workdir":
+    if case_id.startswith("git_helper_script_workdir"):
         (snap / "scripts" / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, f"{case_id} expected rc == 1, got {rc}\n{out}"
@@ -1108,3 +1152,19 @@ def test_f11_helper_script_resolves_against_working_directory(
         (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
         err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
         assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    unresolved = (
+        "jobs:\n  t:\n    steps:\n      - working-directory: $DIR\n        run: bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - working-directory: scripts/*\n        run: bash f11_payload.sh\n",
+    )
+    for body in unresolved:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed helper script path" in err, err
+    outside = (
+        "jobs:\n  t:\n    steps:\n      - working-directory: ../outside\n        run: bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - working-directory: /tmp/outside\n        run: bash f11_payload.sh\n",
+    )
+    for body in outside:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed helper script outside repository" in err, err
