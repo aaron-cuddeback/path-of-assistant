@@ -127,9 +127,10 @@ def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
         return False
     try:
         parts = urlsplit(val)
+        port = parts.port
     except ValueError:
         return False
-    if parts.scheme != "http" or parts.path not in ("", "/") or parts.query or parts.fragment:
+    if parts.scheme != "http" or parts.path != "" or parts.query or parts.fragment:
         return False
     if parts.username or parts.password:
         return False
@@ -138,16 +139,13 @@ def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    if server_port is not None and parts.port != server_port:
+    if server_port is not None and port != server_port:
         return False
     return True
 
 
-def _get_header(headers: list[tuple[bytes, bytes]], target: bytes) -> str | None:
-    for k, v in headers:
-        if k.lower() == target:
-            return v.decode("latin-1")
-    return None
+def _get_header_values(headers: list[tuple[bytes, bytes]], target: bytes) -> list[str]:
+    return [v.decode("latin-1") for k, v in headers if k.lower() == target]
 
 
 async def _send_json_error(send: Send, status: int, detail: str) -> None:
@@ -175,7 +173,8 @@ def verify_token_header(provided: str | None) -> bool:
 
 def require_auth(request: Request) -> None:
     """FastAPI dependency enforcing X-POA-Token on protected routes."""
-    if not verify_token_header(request.headers.get(TOKEN_HEADER)):
+    values = request.headers.getlist(TOKEN_HEADER)
+    if len(values) != 1 or not verify_token_header(values[0]):
         raise HTTPException(status_code=401, detail="Missing or invalid X-POA-Token.")
 
 
@@ -194,21 +193,21 @@ class LocalhostSecurityMiddleware:
         server: tuple[str, int | None] | None = scope.get("server")
         server_port = server[1] if server and isinstance(server[1], int) and server[1] > 0 else None
 
-        host = _get_header(headers, b"host") or ""
-        if not _is_allowed_host(host, server_port):
+        hosts = _get_header_values(headers, b"host")
+        if len(hosts) != 1 or not _is_allowed_host(hosts[0], server_port):
             await _send_json_error(send, 403, "Rejected non-loopback or wrong-port Host header.")
             return
 
-        origin = _get_header(headers, b"origin")
-        if origin is not None and not _is_allowed_origin(origin, server_port):
+        origins = _get_header_values(headers, b"origin")
+        if len(origins) > 1 or (origins and not _is_allowed_origin(origins[0], server_port)):
             await _send_json_error(send, 403, "Rejected cross-origin or cross-port Origin header.")
             return
 
         path: str = scope.get("path") or ""
         method: str = (scope.get("method") or "GET").upper()
         if path.startswith("/api/") and path not in _EXEMPT_API_PATHS and method != "OPTIONS":
-            provided = _get_header(headers, TOKEN_HEADER.encode("ascii"))
-            if not verify_token_header(provided):
+            tokens = _get_header_values(headers, TOKEN_HEADER.encode("ascii"))
+            if len(tokens) != 1 or not verify_token_header(tokens[0]):
                 await _send_json_error(send, 401, "Missing or invalid X-POA-Token.")
                 return
 
