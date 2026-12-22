@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import queue
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -26,6 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from app.pob_engine.worker import find_luajit_library
+from app.security.pob_sandbox import (
+    PobSandboxUnavailableError,
+    attach_windows_job_object,
+    build_linux_fs_args,
+    close_windows_job_object,
+    sandbox_spawn_spec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +183,8 @@ class PobEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._job_handle: int | None = None
+        self._user_dir: Path | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._loaded_key: str | None = None
         self._disabled_until = 0.0
@@ -225,18 +236,44 @@ class PobEngine:
         self._lines = queue.Queue()
         self._loaded_key = None
         self._stderr_tail.clear()
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = subprocess.Popen(
-            [sys.executable, str(WORKER), str(install)],
-            cwd=str(BACKEND_DIR),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creationflags,
-        )
+        install_resolved = install.resolve()
+        lib_path = find_luajit_library(install_resolved)
+        lib_resolved = str(Path(lib_path).resolve()) if lib_path else None
+        user_dir = Path(tempfile.mkdtemp(prefix="poa_pob2_")).resolve()
+        self._user_dir = user_dir
+        worker_args = [str(WORKER), str(install_resolved), "--user-dir", str(user_dir)]
+        if lib_resolved:
+            worker_args.extend(["--luajit-lib", lib_resolved])
+        if sys.platform.startswith("linux"):
+            worker_args.extend(build_linux_fs_args(install_resolved, luajit_lib=lib_resolved, user_dir=user_dir))
+        elif sys.platform == "win32":
+            worker_args.append("--windows-job-sandbox")
+        try:
+            spec = sandbox_spawn_spec(sys.executable, worker_args)
+            proc = subprocess.Popen(
+                spec.cmd,
+                cwd=str(BACKEND_DIR),
+                env=spec.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=spec.creationflags,
+                preexec_fn=spec.preexec_fn,
+            )
+            try:
+                job_handle = attach_windows_job_object(proc)
+            except PobSandboxUnavailableError:
+                proc.kill()
+                raise
+        except PobSandboxUnavailableError as exc:
+            self._cleanup_user_dir()
+            self._back_off(exc)
+            raise PobEngineError(str(exc)) from exc
+        self._proc = proc
+        self._job_handle = job_handle
         threading.Thread(target=self._reader, args=(self._proc,), daemon=True).start()
         threading.Thread(target=self._stderr_reader, args=(self._proc,), daemon=True).start()
         try:
@@ -249,13 +286,21 @@ class PobEngine:
             self._kill()
             self._back_off(ready.get("error"))
             raise PobEngineError(str(ready.get("error") or "PoB2 failed to start"))
-        logger.info("PoB2 calc engine started from %s", install)
+        logger.info("PoB2 calc engine started (sandboxed) from %s", install)
+
+    def _cleanup_user_dir(self) -> None:
+        if self._user_dir is not None:
+            shutil.rmtree(self._user_dir, ignore_errors=True)
+            self._user_dir = None
 
     def _kill(self) -> None:
         if self._proc and self._proc.poll() is None:
             self._proc.kill()
+        close_windows_job_object(self._job_handle)
+        self._job_handle = None
         self._proc = None
         self._loaded_key = None
+        self._cleanup_user_dir()
 
     def _request(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         assert self._proc and self._proc.stdin

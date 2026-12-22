@@ -135,6 +135,9 @@ runCallback("OnInit")
 runCallback("OnFrame")
 if mainObject.promptMsg then error("PoB2 failed to start: " .. tostring(mainObject.promptMsg)) end
 POA_BOOTED = true
+if mainObject and mainObject.main then
+	mainObject.main.disableDevAutoSave = true
+end
 
 -- ---------------------------------------------------------------------------
 -- Path of Assistant API (called from pob_engine/worker.py)
@@ -170,6 +173,8 @@ function poa_load_build(xmlText)
 	-- failed load is an error and never the last character's items and stats
 	local previous = currentBuild()
 	if previous then
+		previous.unsaved = false
+		previous.abortSave = true
 		previous.itemsTab, previous.calcsTab = nil, nil
 	end
 	mainObject.main:SetMode("BUILD", false, "Path of Assistant", xmlText)
