@@ -546,6 +546,20 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             False,
             "missing -rs",
         ),
+        (
+            "coverage_m_PYTEST_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: coverage run -m PYTEST -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
+        (
+            "python_m_PIP_on_verify_step_ok",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          python -m PIP install pytest\n          python -m pytest -q -rs backend/tests\n",
+            True,
+            "",
+        ),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
