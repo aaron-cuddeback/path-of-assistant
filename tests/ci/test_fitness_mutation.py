@@ -35,10 +35,10 @@ def _copy_repo_light(dst: Path) -> None:
     )
 
 
-def test_fitness_checks_pass_under_two_seconds_on_head():
+def test_fitness_checks_pass_under_two_seconds_on_head() -> None:
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=11" in out
+    assert "FITNESS_PASSED rules=12" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -195,9 +195,13 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("coe_test_mutate", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: npm run test:mutate\n", False, "continue-on-error: true"),
         ("coe_tla_traces", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python scripts/verify_pob_tla_traces.py\n", False, "continue-on-error: true"),
         ("coe_verify_archive", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python installer/build_release.py --verify-archive dist/a.zip\n", False, "continue-on-error: true"),
-        ("non_string_run_and_list_jobs", "edge.yaml", "jobs:\n  - not_a_dict\n", True, ""),
-        ("non_string_run_step", "edge2.yaml", "jobs:\n  t:\n    steps:\n      - run: [echo, hi]\n", True, ""),
+        ("non_string_run_and_list_jobs", "edge.yaml", "jobs:\n  - not_a_dict\n", False, "jobs must be a mapping"),
+        ("non_string_run_step", "edge2.yaml", "jobs:\n  t:\n    steps:\n      - run: [echo, hi]\n", False, "run must be a string"),
         ("invalid_yaml", "broken.yml", "jobs: [unclosed\n", False, "invalid workflow YAML"),
+        ("non_mapping_workflow_list", "list.yml", "- jobs\n", False, "document must be a mapping"),
+        ("non_mapping_workflow_scalar", "scalar.yml", "just-a-string\n", False, "document must be a mapping"),
+        ("missing_jobs_mapping", "nojobs.yml", "name: orphan\n", False, "jobs must be a mapping"),
+        ("job_value_not_mapping", "badjob.yml", "jobs:\n  t: oops\n", False, "jobs.t must be a mapping"),
         ("coe_string_true", "ci.yml", 'jobs:\n  t:\n    steps:\n      - continue-on-error: "true"\n        run: python -m pytest -q -rs backend/tests\n', False, "continue-on-error: true"),
         ("coe_expr_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: ${{ true }}\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
         ("coe_job_expr", "ci.yml", "jobs:\n  t:\n    continue-on-error: ${{ 1 == 1 }}\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
@@ -305,3 +309,97 @@ def test_f11_pyyaml_bypass_cases(
         assert err is None, f"{case_id} unexpectedly failed: {err}"
     else:
         assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+def test_parse_workflow_yaml_returns_typed_doc(load_script: Callable[[str], ModuleType]) -> None:
+    fitness_checks = load_script("fitness_checks")
+    parsed, err = fitness_checks._parse_workflow_yaml(
+        "defaults:\n  run:\n    shell: bash\njobs:\n  t:\n    steps:\n      - run: echo hi\n        shell: bash\n",
+        "ci.yml",
+    )
+    assert err is None
+    assert parsed is not None
+    assert parsed.defaults is not None
+    assert parsed.defaults.shell == "bash"
+    assert list(parsed.jobs) == ["t"]
+    job = parsed.jobs["t"]
+    assert job.steps is not None
+    assert job.steps[0].run == "echo hi"
+    assert job.steps[0].shell == "bash"
+
+
+@pytest.mark.parametrize(
+    "case_id, rel_path, suffix, match",
+    [
+        (
+            "assign_object_safe_load",
+            "scripts/fitness_checks.py",
+            "\n\ndef _mutant_unparsed_yaml() -> object:\n    doc: object = yaml.safe_load('jobs: {}')\n    return doc\n",
+            "scripts/fitness_checks.py",
+        ),
+        (
+            "return_raw_safe_load",
+            "installer/build_release.py",
+            "\n\ndef _mutant_return_yaml() -> object:\n    return yaml.safe_load('jobs: {}')\n",
+            "installer/build_release.py",
+        ),
+        (
+            "pass_raw_safe_load",
+            "scripts/gen_reference.py",
+            "\n\ndef _mutant_pass_yaml() -> None:\n    print(yaml.safe_load('jobs: {}'))\n",
+            "scripts/gen_reference.py",
+        ),
+        (
+            "fake_parser_returns_raw",
+            "scripts/fitness_checks.py",
+            "\n\ndef _parse_fake_yaml(text: str) -> WorkflowDoc:\n    return yaml.safe_load(text)\n",
+            "scripts/fitness_checks.py",
+        ),
+    ],
+)
+def test_f12_catches_unparsed_yaml_safe_load_mutants(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    rel_path: str,
+    suffix: str,
+    match: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / rel_path
+    src = target.read_text(encoding="utf-8")
+    if "import yaml\n" not in src:
+        src = src.replace("from pathlib import Path\n", "from pathlib import Path\n\nimport yaml\n", 1)
+    target.write_text(src + suffix, encoding="utf-8")
+    err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
+    assert err is not None and match in err, f"{case_id}: expected {match!r} in {err!r}"
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, f"{case_id} was not caught by fitness_checks.py\n{out}"
+    assert "FAIL F12_unparsed_yaml_safe_load" in out, f"{case_id}: expected FAIL F12, got:\n{out}"
+
+
+def test_f12_fails_when_baseline_missing(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    (snap / "policy" / "unparsed-yaml-baseline.json").unlink()
+    err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
+    assert err is not None and "missing policy/unparsed-yaml-baseline.json" in err
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F12_unparsed_yaml_safe_load" in out
+
+
+def test_f12_fails_when_baseline_invalid(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    (snap / "policy" / "unparsed-yaml-baseline.json").write_text("[]\n", encoding="utf-8")
+    err = fitness_checks._check_f12_unparsed_yaml_safe_load(snap)
+    assert err is not None and "invalid policy/unparsed-yaml-baseline.json" in err
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F12_unparsed_yaml_safe_load" in out
+

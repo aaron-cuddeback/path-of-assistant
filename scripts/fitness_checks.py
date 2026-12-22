@@ -15,6 +15,7 @@ import shlex
 import sys
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -1616,13 +1617,161 @@ def _has_pytest_rs_flag(args: list[str]) -> bool:
     return False
 
 
-def _default_shell_from_container(obj: dict[object, object]) -> object:
-    defaults = obj.get("defaults")
-    if isinstance(defaults, dict):
-        run_cfg = defaults.get("run")
-        if isinstance(run_cfg, dict):
-            return run_cfg.get("shell")
+@dataclass(frozen=True)
+class WorkflowDefaults:
+    shell: str | None
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    run: str | None
+    shell: str | None
+    continue_on_error: bool | str | None
+
+
+@dataclass(frozen=True)
+class WorkflowJob:
+    defaults: WorkflowDefaults | None
+    steps: tuple[WorkflowStep, ...] | None
+    continue_on_error: bool | str | None
+
+
+@dataclass(frozen=True)
+class WorkflowDoc:
+    jobs: dict[str, WorkflowJob]
+    defaults: WorkflowDefaults | None
+
+
+def _object_mapping(value: object) -> dict[object, object] | None:
+    if not isinstance(value, dict):
+        return None
+    mapped: dict[object, object] = {}
+    for key, item in value.items():
+        mapped[key] = item
+    return mapped
+
+
+def _str_key_mapping(value: object) -> dict[str, object] | None:
+    mapping = _object_mapping(value)
+    if mapping is None:
+        return None
+    mapped: dict[str, object] = {}
+    for key, item in mapping.items():
+        if not isinstance(key, str):
+            return None
+        mapped[key] = item
+    return mapped
+
+
+def _parse_continue_on_error(value: object) -> bool | str | None:
+    if value is None or isinstance(value, bool) or isinstance(value, str):
+        return value
     return None
+
+
+def _parse_optional_shell(value: object, rel: str, label: str) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        return value, None
+    return None, f"invalid workflow YAML in {rel}: {label} must be a string"
+
+
+def _parse_workflow_defaults(value: object, rel: str, label: str) -> tuple[WorkflowDefaults | None, str | None]:
+    if value is None:
+        return None, None
+    mapping = _object_mapping(value)
+    if mapping is None:
+        return None, f"invalid workflow YAML in {rel}: {label} must be a mapping"
+    run_cfg = mapping.get("run")
+    if run_cfg is None:
+        return WorkflowDefaults(shell=None), None
+    run_mapping = _object_mapping(run_cfg)
+    if run_mapping is None:
+        return None, f"invalid workflow YAML in {rel}: {label}.run must be a mapping"
+    shell, err = _parse_optional_shell(run_mapping.get("shell"), rel, f"{label}.run.shell")
+    if err is not None:
+        return None, err
+    return WorkflowDefaults(shell=shell), None
+
+
+def _parse_workflow_step(value: object, rel: str, job_id: str, idx: int) -> tuple[WorkflowStep | None, str | None]:
+    mapping = _object_mapping(value)
+    if mapping is None:
+        return None, f"invalid workflow YAML in {rel}: jobs.{job_id}.steps[{idx}] must be a mapping"
+    run_raw = mapping.get("run")
+    run: str | None
+    if run_raw is None:
+        run = None
+    elif isinstance(run_raw, str):
+        run = run_raw
+    else:
+        return None, f"invalid workflow YAML in {rel}: jobs.{job_id}.steps[{idx}].run must be a string"
+    shell, err = _parse_optional_shell(mapping.get("shell"), rel, f"jobs.{job_id}.steps[{idx}].shell")
+    if err is not None:
+        return None, err
+    return (
+        WorkflowStep(
+            run=run,
+            shell=shell,
+            continue_on_error=_parse_continue_on_error(mapping.get("continue-on-error")),
+        ),
+        None,
+    )
+
+
+def _parse_workflow_job(value: object, rel: str, job_id: str) -> tuple[WorkflowJob | None, str | None]:
+    mapping = _object_mapping(value)
+    if mapping is None:
+        return None, f"invalid workflow YAML in {rel}: jobs.{job_id} must be a mapping"
+    defaults, defaults_err = _parse_workflow_defaults(mapping.get("defaults"), rel, f"jobs.{job_id}.defaults")
+    if defaults_err is not None:
+        return None, defaults_err
+    steps_raw = mapping.get("steps")
+    steps: tuple[WorkflowStep, ...] | None
+    if steps_raw is None:
+        steps = None
+    elif not isinstance(steps_raw, list):
+        return None, f"invalid workflow YAML in {rel}: jobs.{job_id}.steps must be a list"
+    else:
+        parsed_steps: list[WorkflowStep] = []
+        for idx, step_raw in enumerate(steps_raw):
+            step, step_err = _parse_workflow_step(step_raw, rel, job_id, idx)
+            if step_err is not None or step is None:
+                return None, step_err or f"invalid workflow YAML in {rel}: jobs.{job_id}.steps[{idx}] must be a mapping"
+            parsed_steps.append(step)
+        steps = tuple(parsed_steps)
+    return (
+        WorkflowJob(
+            defaults=defaults,
+            steps=steps,
+            continue_on_error=_parse_continue_on_error(mapping.get("continue-on-error")),
+        ),
+        None,
+    )
+
+
+def _parse_workflow_yaml(text: str, rel: str) -> tuple[WorkflowDoc | None, str | None]:
+    try:
+        raw: object = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return None, f"invalid workflow YAML in {rel}: {exc}"
+    mapping = _object_mapping(raw)
+    if mapping is None:
+        return None, f"invalid workflow YAML in {rel}: document must be a mapping"
+    defaults, defaults_err = _parse_workflow_defaults(mapping.get("defaults"), rel, "defaults")
+    if defaults_err is not None:
+        return None, defaults_err
+    jobs_mapping = _str_key_mapping(mapping.get("jobs"))
+    if jobs_mapping is None:
+        return None, f"invalid workflow YAML in {rel}: jobs must be a mapping"
+    jobs: dict[str, WorkflowJob] = {}
+    for job_id, job_raw in jobs_mapping.items():
+        job, job_err = _parse_workflow_job(job_raw, rel, job_id)
+        if job_err is not None or job is None:
+            return None, job_err or f"invalid workflow YAML in {rel}: jobs.{job_id} must be a mapping"
+        jobs[job_id] = job
+    return WorkflowDoc(jobs=jobs, defaults=defaults), None
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
@@ -1632,38 +1781,25 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     workflows = sorted({*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")})
     for wf in workflows:
         rel = wf.relative_to(root).as_posix()
-        try:
-            doc: object = yaml.safe_load(_read(wf))
-        except yaml.YAMLError as exc:
-            return f"invalid workflow YAML in {rel}: {exc}"
-        if not isinstance(doc, dict):
-            continue
-        wf_shell: object = _default_shell_from_container(doc)
-        jobs: object = doc.get("jobs")
-        if not isinstance(jobs, dict):
-            continue
-        for job_id, job in jobs.items():
-            if not isinstance(job, dict):
-                continue
-            job_shell: object = _default_shell_from_container(job)
+        parsed, parse_err = _parse_workflow_yaml(_read(wf), rel)
+        if parse_err is not None or parsed is None:
+            return parse_err or f"invalid workflow YAML in {rel}: document must be a mapping"
+        wf_shell: str | None = parsed.defaults.shell if parsed.defaults is not None else None
+        for job_id, job in parsed.jobs.items():
+            job_shell: str | None = job.defaults.shell if job.defaults is not None else None
             if job_shell is None:
                 job_shell = wf_shell
-            steps: object = job.get("steps")
-            if not isinstance(steps, list):
+            if job.steps is None:
                 continue
-            job_coe = _is_continue_on_error_enabled(job.get("continue-on-error"))
-            for idx, step in enumerate(steps):
-                if not isinstance(step, dict):
+            job_coe = _is_continue_on_error_enabled(job.continue_on_error)
+            for idx, step in enumerate(job.steps):
+                raw_run = step.run
+                if raw_run is None:
                     continue
-                raw_run: object = step.get("run")
-                if not isinstance(raw_run, str):
-                    continue
-                step_shell: object = step.get("shell")
-                if step_shell is None:
-                    step_shell = job_shell
+                step_shell: str | None = step.shell if step.shell is not None else job_shell
                 logical_lines = _join_line_continuations(_strip_shell_comments(raw_run))
                 cleaned = "\n".join(logical_lines)
-                step_coe = _is_continue_on_error_enabled(step.get("continue-on-error"))
+                step_coe = _is_continue_on_error_enabled(step.continue_on_error)
                 if (job_coe or step_coe) and _VERIFY_KW_RE.search(cleaned):
                     scope = "job" if job_coe else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
@@ -1692,6 +1828,131 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     return None
 
 
+YAML_LOAD_ATTRS = frozenset({"safe_load", "load", "unsafe_load", "full_load", "safe_load_all", "load_all"})
+YAML_SCAN_DIRS: tuple[str, ...] = ("scripts", "installer", "backend/app", "backend/scripts")
+YAML_SCAN_FILES: tuple[str, ...] = ("backend/overlay_app.py", "backend/mcp_server.py")
+UNPARSED_YAML_BASELINE = "policy/unparsed-yaml-baseline.json"
+
+
+def _is_yaml_load_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in YAML_LOAD_ATTRS:
+        return isinstance(func.value, ast.Name) and func.value.id == "yaml"
+    return isinstance(func, ast.Name) and func.id in YAML_LOAD_ATTRS
+
+
+def _annotation_mentions_workflow_doc(annotation: ast.AST | None) -> bool:
+    if annotation is None:
+        return False
+    for child in ast.walk(annotation):
+        if isinstance(child, ast.Name) and child.id == "WorkflowDoc":
+            return True
+        if isinstance(child, ast.Constant) and child.value == "WorkflowDoc":
+            return True
+    return False
+
+
+def _function_constructs_workflow_doc(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "WorkflowDoc":
+            return True
+    return False
+
+
+def _call_is_returned_or_passed(fn: ast.AST, call: ast.Call) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Return) and node.value is not None:
+            for child in ast.walk(node.value):
+                if child is call:
+                    return True
+        elif isinstance(node, (ast.Yield, ast.YieldFrom)) and node.value is not None:
+            for child in ast.walk(node.value):
+                if child is call:
+                    return True
+        elif isinstance(node, ast.Call) and node is not call:
+            for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                for child in ast.walk(arg):
+                    if child is call:
+                        return True
+    return False
+
+
+def _iter_yaml_scan_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for dirname in YAML_SCAN_DIRS:
+        base = root / dirname
+        if not base.is_dir():
+            continue
+        files.extend(sorted(p for p in base.rglob("*.py") if not any(part in SKIP_DIRS for part in p.parts)))
+    for rel in YAML_SCAN_FILES:
+        path = root / rel
+        if path.is_file():
+            files.append(path)
+    return files
+
+
+def collect_unparsed_yaml_loads(root: Path) -> list[tuple[str, int]]:
+    hits: list[tuple[str, int]] = []
+    for path in _iter_yaml_scan_files(root):
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(_read(path), filename=str(path))
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        for node in ast.walk(tree):
+            if not _is_yaml_load_call(node) or not isinstance(node, ast.Call):
+                continue
+            enclosing: ast.AST | None = parents.get(node)
+            fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+            while enclosing is not None:
+                if isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn = enclosing
+                    break
+                enclosing = parents.get(enclosing)
+            parsed = (
+                fn is not None
+                and _annotation_mentions_workflow_doc(fn.returns)
+                and _function_constructs_workflow_doc(fn)
+                and not _call_is_returned_or_passed(fn, node)
+            )
+            if not parsed:
+                hits.append((rel, node.lineno))
+    return hits
+
+
+def parse_unparsed_yaml_baseline(raw: str) -> int:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("baseline root must be an object")
+    value = payload.get("unparsed_yaml_safe_load")
+    if type(value) is not int or value < 0:
+        raise ValueError("unparsed_yaml_safe_load must be a non-negative int")
+    return value
+
+
+def _check_f12_unparsed_yaml_safe_load(root: Path) -> str | None:
+    baseline_path = root / UNPARSED_YAML_BASELINE
+    if not baseline_path.is_file():
+        return f"missing {UNPARSED_YAML_BASELINE}"
+    try:
+        allowed = parse_unparsed_yaml_baseline(_read(baseline_path))
+    except json.JSONDecodeError as exc:
+        return f"invalid {UNPARSED_YAML_BASELINE}: {exc}"
+    except ValueError as exc:
+        return f"invalid {UNPARSED_YAML_BASELINE}: {exc}"
+    hits = collect_unparsed_yaml_loads(root)
+    if len(hits) > allowed:
+        rel, lineno = hits[0]
+        return (
+            f"unparsed yaml.safe_load in {rel}:{lineno} "
+            f"({len(hits)} > {allowed}; parse workflow YAML into WorkflowDoc)"
+        )
+    return None
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -1704,6 +1965,7 @@ RULES = (
     ("F09_acyclic_security_ai", _check_f09_acyclic_security_ai),
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
+    ("F12_unparsed_yaml_safe_load", _check_f12_unparsed_yaml_safe_load),
 )
 
 
