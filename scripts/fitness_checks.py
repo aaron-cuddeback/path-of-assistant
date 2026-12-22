@@ -1250,6 +1250,84 @@ def _split_shell_commands(script: str) -> list[str]:
     return cmds
 
 
+def _split_shell_commands_for_cwd(script: str) -> list[tuple[str, str, str]]:
+    events: list[tuple[str, str, str]] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(script)
+
+    def _flush(sep: str) -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg:
+            events.append((seg, sep, "cmd"))
+
+    while i < n:
+        ch = script[i]
+        if escaped:
+            escaped = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "(":
+                prev_ch = script[i - 1] if i > 0 else ""
+                if prev_ch in {"$", "<", ">"}:
+                    buf.append(ch)
+                    i += 1
+                    continue
+                _flush("(")
+                events.append(("", "", "open"))
+                i += 1
+                continue
+            if ch == ")":
+                if any(tok in "".join(buf) for tok in ("$(", "<(", ">(")):
+                    buf.append(ch)
+                    i += 1
+                    continue
+                _flush(")")
+                events.append(("", "", "close"))
+                i += 1
+                continue
+            if ch in ("\n", ";", "{", "}"):
+                _flush(ch)
+                i += 1
+                continue
+            if script[i : i + 2] in ("&&", "||"):
+                _flush(script[i : i + 2])
+                i += 2
+                continue
+            if ch == "&":
+                prev_ch = script[i - 1] if i > 0 else ""
+                next_ch = script[i + 1] if i + 1 < n else ""
+                if prev_ch not in (">", "<", "|") and next_ch != ">":
+                    _flush("&")
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    _flush("\n")
+    return events
+
+
 def _check_trap_masking(stage: str) -> str | None:
     tokens = _safe_shlex_split(stage.lstrip("({ "))
     i = 0
@@ -2863,12 +2941,12 @@ def _stage_helper_scripts(stage: str) -> list[str]:
             or _helper_script_is_syntax_check(tokens)
             or _shell_has_stdin_flag(tokens)
         ):
-            return []
+            return _stage_stdin_redirect_files(stage)
         i = 1
         while i < len(tokens):
             tok = tokens[i]
             if tok == "--":
-                if i + 1 < len(tokens):
+                if i + 1 < len(tokens) and not tokens[i + 1].startswith(("<", ">")):
                     found.append(tokens[i + 1])
                 break
             if tok in _POSIX_SHELL_VALUE_FLAGS:
@@ -2877,8 +2955,12 @@ def _stage_helper_scripts(stage: str) -> list[str]:
             if tok.startswith(("-", "+")):
                 i += 1
                 continue
+            if tok in _SHELL_REDIR_OP_ONLY or _SHELL_REDIR_TOKEN_RE.match(tok):
+                break
             found.append(tok)
             break
+        if not found:
+            return _stage_stdin_redirect_files(stage)
     elif base in {".", "source"} and len(tokens) > 1:
         found.append(tokens[1])
     elif tokens[0].endswith(_HELPER_SCRIPT_SUFFIXES) or base.endswith(_HELPER_SCRIPT_SUFFIXES):
@@ -2920,13 +3002,105 @@ def _join_helper_workdir(root: Path, workdir: str | None, target: str) -> tuple[
     return ("." if text == "." else text), None
 
 
+def _stage_stdin_redirect_files(stage: str) -> list[str]:
+    tokens = _stage_tokens(stage)
+    found: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"<", "0<"}:
+            if i + 1 < len(tokens):
+                found.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("0<") and not tok.startswith("0<<") and tok != "0<":
+            found.append(tok[2:])
+        elif tok.startswith("<") and not tok.startswith("<<") and tok != "<":
+            found.append(tok[1:])
+        i += 1
+    return found
+
+
+def _skip_prefixes_before_env(tokens: list[str]) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok in _SHELL_PREFIX_WORDS:
+            if tok == "command":
+                j = i + 1
+                while j < len(tokens) and tokens[j] in ("-p", "-v", "-V", "--"):
+                    if tokens[j] in ("-v", "-V"):
+                        return []
+                    if tokens[j] == "--":
+                        j += 1
+                        break
+                    j += 1
+                i = j
+                continue
+            if tok == "builtin" and i + 1 < len(tokens) and tokens[i + 1] == "--":
+                i += 2
+                continue
+            if tok == "time":
+                i += 1
+                while i < len(tokens) and tokens[i] in ("-p", "--"):
+                    if tokens[i] == "--":
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if tok == "exec":
+                i += 1
+                while i < len(tokens):
+                    et = tokens[i]
+                    if et == "--":
+                        i += 1
+                        break
+                    if et == "-a" and i + 1 < len(tokens):
+                        i += 2
+                        continue
+                    if et in ("-c", "-l"):
+                        i += 1
+                        continue
+                    break
+                continue
+            i += 1
+            continue
+        base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base == "env":
+            return tokens[i:]
+        if base in ("timeout", "gtimeout"):
+            i = _skip_wrapper_flags(tokens, i + 1, _TIMEOUT_VALUE_FLAGS)
+            if i < len(tokens):
+                i += 1
+            continue
+        if base == "nice":
+            i = _skip_wrapper_flags(tokens, i + 1, _NICE_VALUE_FLAGS)
+            continue
+        if base == "sudo":
+            i = _skip_wrapper_flags(tokens, i + 1, _SUDO_VALUE_FLAGS, stop_at_env_assign=True)
+            continue
+        if base == "stdbuf":
+            i = _skip_wrapper_flags(tokens, i + 1, _STDBUF_VALUE_FLAGS)
+            continue
+        return tokens[i:]
+    return []
+
+
 def _stage_env_chdir(stage: str) -> str | None:
     tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
     for _ in range(8):
         nxt = _skip_setsid_or_cmd(tokens)
-        if nxt == tokens:
-            break
-        tokens = _skip_leading_shell_redirections(nxt)
+        if nxt != tokens:
+            tokens = _skip_leading_shell_redirections(nxt)
+            continue
+        prefixed = _skip_prefixes_before_env(tokens)
+        if prefixed != tokens:
+            tokens = _skip_leading_shell_redirections(prefixed)
+            continue
+        break
     if not tokens or _command_basename(tokens[0]) != "env":
         return None
     i = 1
@@ -2954,6 +3128,8 @@ def _stage_env_chdir(stage: str) -> str | None:
 
 
 def _stage_directory_change(stage: str) -> tuple[str, str | None] | None:
+    if stage.lstrip().startswith("("):
+        return None
     tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens:
         return None
@@ -2985,13 +3161,18 @@ def _apply_directory_change(
     kind, target = change
     if kind == "popd":
         if not stack:
-            return workdir, "disallowed helper script path"
+            return "?", None
         return stack.pop(), None
-    if target is None:
-        return workdir, "disallowed helper script path"
+    if target is None or target.strip() in {"", "-"}:
+        return "?", None
+    if any(marker in target for marker in ("$", "`", "*", "?", "[")):
+        return target, None
     new_workdir, err = _join_helper_workdir(root, workdir, target)
     if err:
-        return workdir, err
+        return target, None
+    cwd, cwd_err = _helper_scan_cwd(root, new_workdir)
+    if cwd_err or cwd is None or not cwd.is_dir():
+        return workdir, None
     if kind == "pushd":
         stack.append(workdir)
     return new_workdir, None
@@ -3073,8 +3254,8 @@ def _check_workflow_git_stage(
     return None
 
 
-def _pipe_stdin_cat_files(stages: list[str]) -> list[str]:
-    found: list[str] = []
+def _pipe_stdin_cat_files(stages: list[str]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
     for idx, stage in enumerate(stages[1:], start=1):
         if not _stage_is_stdin_shell(stage):
             continue
@@ -3086,12 +3267,12 @@ def _pipe_stdin_cat_files(stages: list[str]) -> list[str]:
             while i < len(tokens):
                 tok = tokens[i]
                 if tok == "--":
-                    found.extend(tokens[i + 1 :])
+                    found.extend((item, producer) for item in tokens[i + 1 :])
                     break
                 if tok.startswith("-") and tok != "-":
                     i += 1
                     continue
-                found.append(tok)
+                found.append((tok, producer))
                 i += 1
     return found
 
@@ -3109,19 +3290,17 @@ def _check_workflow_git_pipe(
             return err
     if root is not None:
         helpers = seen_helpers if seen_helpers is not None else set()
-        producer_workdir = workdir
         cat_files = _pipe_stdin_cat_files(stages)
-        if cat_files and stages:
-            producer_workdir, workdir_err = _stage_scan_workdir(root, workdir, stages[0])
+        for script_ref, producer in cat_files:
+            producer_workdir, workdir_err = _stage_scan_workdir(root, workdir, producer)
             if workdir_err:
                 return workdir_err
-        for script_ref in cat_files:
             err = _scan_helper_script(root, script_ref, helpers, workdir=producer_workdir)
             if err:
                 return err
         for stage in stages:
             err = _check_workflow_git_stage(stage, root=root, seen_helpers=helpers, workdir=workdir)
-            if err and err.startswith("disallowed helper"):
+            if err:
                 return err
     return None
 
@@ -3139,12 +3318,24 @@ def _scan_script_for_disallowed_git(
     while pending and seen < 32:
         current, current_workdir = pending.pop()
         seen += 1
-        masked, extracted = _extract_and_mask_substitutions(current, 0)
-        pending.extend((item, current_workdir) for item in extracted)
         cwd = current_workdir
         dir_stack: list[str | None] = []
-        for cmd in _split_shell_commands(masked):
-            stages = _split_pipe_stages(cmd)
+        paren_cwd_stack: list[tuple[str | None, list[str | None]]] = []
+        prev_sep = "\n"
+        for cmd, sep, event in _split_shell_commands_for_cwd(current):
+            if event == "open":
+                paren_cwd_stack.append((cwd, list(dir_stack)))
+                prev_sep = "\n"
+                continue
+            if event == "close":
+                if paren_cwd_stack:
+                    cwd, restored_stack = paren_cwd_stack.pop()
+                    dir_stack[:] = restored_stack
+                prev_sep = "\n"
+                continue
+            masked_cmd, extracted = _extract_and_mask_substitutions(cmd, 0)
+            pending.extend((item, cwd) for item in extracted)
+            stages = _split_pipe_stages(masked_cmd)
             err = _check_workflow_git_pipe(stages, root=root, seen_helpers=helpers, workdir=cwd)
             if err:
                 return err
@@ -3152,16 +3343,72 @@ def _scan_script_for_disallowed_git(
                 err = _check_workflow_git_stage(stage, root=root, seen_helpers=helpers, workdir=cwd)
                 if err:
                     return err
+                inner_cwd = cwd
+                if root is not None:
+                    inner_cwd, inner_err = _stage_scan_workdir(root, cwd, stage)
+                    if inner_err and (
+                        _extract_inline_shell_scripts(stage, True) or _stage_helper_scripts(stage)
+                    ):
+                        return inner_err
                 for inner_script, _, _ in _extract_inline_shell_scripts(stage, True):
-                    pending.append((inner_script, cwd))
+                    pending.append((inner_script, inner_cwd))
                 for payload in _inner_stage_payloads(stage):
-                    pending.append((payload, cwd))
+                    pending.append((payload, inner_cwd))
             if root is not None and len(stages) == 1:
+                if sep == "&":
+                    pass
+                elif prev_sep in {"&&", "||"} and _stage_directory_change(stages[0]) is not None:
+                    cwd = "?"
+                else:
+                    cwd, cwd_err = _apply_directory_change(root, cwd, dir_stack, stages[0])
+                    if cwd_err:
+                        return cwd_err
+            prev_sep = sep
+    if pending:
+        return "disallowed git scan limit exceeded"
+    return None
+
+
+def _scan_script_substitutions_for_git(
+    script: str,
+    *,
+    root: Path,
+    workdir: str | None = None,
+) -> str | None:
+    cwd = workdir
+    dir_stack: list[str | None] = []
+    paren_cwd_stack: list[tuple[str | None, list[str | None]]] = []
+    prev_sep = "\n"
+    for cmd, sep, event in _split_shell_commands_for_cwd(script):
+        if event == "open":
+            paren_cwd_stack.append((cwd, list(dir_stack)))
+            prev_sep = "\n"
+            continue
+        if event == "close":
+            if paren_cwd_stack:
+                cwd, restored_stack = paren_cwd_stack.pop()
+                dir_stack[:] = restored_stack
+            prev_sep = "\n"
+            continue
+        _, extracted = _extract_and_mask_substitutions(cmd, 0)
+        for sub_cmd in extracted:
+            err = _scan_script_for_disallowed_git(sub_cmd, root=root, workdir=cwd)
+            if err:
+                return err
+            nested = _scan_script_substitutions_for_git(sub_cmd, root=root, workdir=cwd)
+            if nested:
+                return nested
+        stages = _split_pipe_stages(cmd)
+        if len(stages) == 1:
+            if sep == "&":
+                pass
+            elif prev_sep in {"&&", "||"} and _stage_directory_change(stages[0]) is not None:
+                cwd = "?"
+            else:
                 cwd, cwd_err = _apply_directory_change(root, cwd, dir_stack, stages[0])
                 if cwd_err:
                     return cwd_err
-    if pending:
-        return "disallowed git scan limit exceeded"
+        prev_sep = sep
     return None
 
 
@@ -3906,6 +4153,10 @@ def _check_f11_script_body(
         )
         if err:
             return err
+    if root is not None:
+        subst_err = _scan_script_substitutions_for_git(script, root=root, workdir=workdir)
+        if subst_err:
+            return f"{subst_err} in {rel} ({job_id}#{idx})"
 
     pipefail_stack: list[bool] = [False]
     errexit_enabled_stack: list[bool] = [errexit_initial]
@@ -3992,6 +4243,11 @@ def _check_f11_script_body(
                         f"exit-code masking (unconditional 'exit 0' after verification command) in {rel} ({job_id}#{idx}): "
                         f"{stage} (remove the forced exit 0 so failures stop the job)"
                     )
+            inner_workdir = cwd_workdir
+            if root is not None:
+                inner_workdir, inner_wd_err = _stage_scan_workdir(root, cwd_workdir, stage)
+                if inner_wd_err and _extract_inline_shell_scripts(stage, errexit_enabled_stack[-1]):
+                    return f"{inner_wd_err} in {rel} ({job_id}#{idx}): {stage}"
             for inner_script, inner_errexit, inner_pwsh in _extract_inline_shell_scripts(
                 stage, errexit_enabled_stack[-1]
             ):
@@ -4006,7 +4262,7 @@ def _check_f11_script_body(
                     errexit_initial=inner_errexit,
                     is_pwsh=inner_pwsh,
                     root=root,
-                    workdir=_stage_scan_workdir(root, cwd_workdir, stage)[0],
+                    workdir=inner_workdir,
                 )
                 if inner_err:
                     return inner_err
@@ -4064,9 +4320,14 @@ def _check_f11_script_body(
             scope_has_verify_stack[-1] = True
         scope_all_text[-1].append(raw_pipe.replace("|", " "))
         if root is not None and len(stages) == 1:
-            cwd_workdir, cwd_err = _apply_directory_change(root, cwd_workdir, dir_stack, stages[0])
-            if cwd_err:
-                return f"{cwd_err} in {rel} ({job_id}#{idx}): {stages[0]}"
+            if next_sep == "&":
+                pass
+            elif prev_sep in {"&&", "||"} and _stage_directory_change(stages[0]) is not None:
+                cwd_workdir = "?"
+            else:
+                cwd_workdir, cwd_err = _apply_directory_change(root, cwd_workdir, dir_stack, stages[0])
+                if cwd_err:
+                    return f"{cwd_err} in {rel} ({job_id}#{idx}): {stages[0]}"
         return None
 
     def _pop_scope(open_delim: str, close_delim: str) -> None:

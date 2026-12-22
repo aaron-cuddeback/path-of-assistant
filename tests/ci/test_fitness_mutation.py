@@ -1245,3 +1245,115 @@ def test_f11_helper_and_stdin_follow_directory_and_shell_operands(
     )
     err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
     assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+
+
+def test_f11_helper_cwd_popd_and_unresolved_directory_changes(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: |\n          pushd scripts\n          popd\n          bash f11_payload.sh\n",
+        encoding="utf-8",
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    unresolved = (
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd $DIR\n          bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: env -C scripts/* bash f11_payload.sh\n",
+    )
+    for body in unresolved:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed helper script path" in err, err
+    outside = (
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd ../outside\n          bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: env -C /tmp/outside bash f11_payload.sh\n",
+    )
+    for body in outside:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed helper script outside repository" in err, err
+
+
+def test_f11_directory_env_chdir_and_stdin_redirect_bypasses(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (tmp_path / "payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (scripts_dir / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    allowed = (
+        "jobs:\n  t:\n    steps:\n      - run: cd\n",
+        "jobs:\n  t:\n    steps:\n      - run: cd -\n",
+        "jobs:\n  t:\n    steps:\n      - run: cd \"$DIR\"\n",
+        "jobs:\n  t:\n    steps:\n      - run: popd\n",
+    )
+    for body in allowed:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is None, err
+    blocked_pwn = (
+        "jobs:\n  t:\n    steps:\n      - run: |\n          (cd scripts)\n          bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: bash -s -- payload.sh < payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd does-not-exist\n          bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd scripts &\n          bash f11_payload.sh\n",
+    )
+    for body in blocked_pwn:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: |\n          false && cd scripts\n          bash f11_payload.sh\n",
+        encoding="utf-8",
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed helper script path" in err, err
+    (scripts_dir / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    wrapped = (
+        "jobs:\n  t:\n    steps:\n      - run: command env -C scripts bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: FOO=1 env -C scripts bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: timeout 5 env -C scripts bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: printf x | env -C scripts cat f11_payload.sh | bash\n",
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd scripts\n          echo $(bash f11_payload.sh)\n",
+        "jobs:\n  t:\n    steps:\n      - run: bash outer.sh\n",
+    )
+    (tmp_path / "outer.sh").write_text("env -C scripts bash -c 'bash f11_payload.sh'\n", encoding="utf-8")
+    for body in wrapped:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: env -C scripts printf x | cat f11_payload.sh | bash\n",
+        encoding="utf-8",
+    )
+    (scripts_dir / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    (tmp_path / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    (scripts_dir / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: env -C $DIR bash -c 'bash f11_payload.sh'\n",
+        encoding="utf-8",
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed helper script path" in err, err
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: env -C ../outside bash -c 'bash f11_payload.sh'\n",
+        encoding="utf-8",
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed helper script outside repository" in err, err
