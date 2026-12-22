@@ -322,6 +322,7 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("find_dot_not_source", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: find . -name '*.py'\n", True, ""),
         ("git_add_dot_not_source", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git add .\n", True, ""),
         ("bash_n_syntax_check", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -n launch_app.sh stop_app.sh\n", True, ""),
+        ("bash_c_verify_with_var", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -c "python -m pytest -q -rs backend/tests $EXTRA"\n', False, "unexpanded nested shell argument"),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -486,6 +487,41 @@ def _write_f11_workflow(root: Path, body: str, sourced: dict[str, str] | None = 
             },
             False,
             "eval of unexpanded arguments",
+        ),
+        (
+            "bash_missing_script_file",
+            "jobs:\n  t:\n    steps:\n      - run: bash scripts/missing.sh\n",
+            {},
+            False,
+            "unresolved shell script file on verification step",
+        ),
+        (
+            "bash_script_working_directory_masking",
+            "jobs:\n  t:\n    steps:\n      - working-directory: scripts\n        run: bash run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests || echo failed\n"},
+            False,
+            "verification command runs without errexit",
+        ),
+        (
+            "continue_on_error_bash_script_verify",
+            "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: bash scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n"},
+            False,
+            "continue-on-error: true on verification step",
+        ),
+        (
+            "shell_python_sourced_verify",
+            "jobs:\n  t:\n    steps:\n      - shell: python\n        run: source scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n"},
+            False,
+            "shell: python swallows verification exit status",
+        ),
+        (
+            "shell_py_bash_script_verify",
+            "jobs:\n  t:\n    steps:\n      - shell: py -3 {0}\n        run: bash scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n"},
+            False,
+            "shell: python swallows verification exit status",
         ),
     ],
 )
