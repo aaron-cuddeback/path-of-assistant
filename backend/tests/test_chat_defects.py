@@ -60,9 +60,9 @@ def _chat(text: str, *, session_id: str | None = None, script: list[dict] | None
     async def _go() -> list[dict]:
         out = []
         with (
-            patch("app.agent.get_settings", return_value=Settings(_env_file=None, cli_provider="claude")),
-            patch("app.agent.shutil.which", side_effect=lambda b: f"/bin/{b}"),
-            patch("app.agent._run_cli_turn", side_effect=fake_cli_turn),
+            patch("app.agent.get_settings", return_value=Settings(_env_file=None, cli_provider="gemini")),
+            patch("app.agent.resolve_gemini_api_key", return_value="test-key"),
+            patch("app.agent._run_ai_turn", side_effect=fake_cli_turn),
         ):
             async for ev in agent.stream_poe2_chat(
                 history=[{"role": "user", "content": text}], session_id=session_id, **kwargs
@@ -586,9 +586,9 @@ def _post_with_item(store, monkeypatch, engine_result, content="worth it?\n\n" +
             yield ev
 
     with (
-        patch("app.agent.get_settings", return_value=Settings(_env_file=None, cli_provider="claude")),
-        patch("app.agent.shutil.which", side_effect=lambda b: f"/bin/{b}"),
-        patch("app.agent._run_cli_turn", side_effect=fake_cli_turn),
+        patch("app.agent.get_settings", return_value=Settings(_env_file=None, cli_provider="gemini")),
+        patch("app.agent.resolve_gemini_api_key", return_value="test-key"),
+        patch("app.agent._run_ai_turn", side_effect=fake_cli_turn),
     ):
         res = TestClient(main_mod.app).post("/api/chat", json={
             "session_id": sid, "messages": [{"role": "user", "content": content}], "attached_elements": attached,
@@ -674,7 +674,8 @@ def test_compared_item_with_a_pob2_result_is_not_called_unconfirmed():
 def test_tool_commands_have_no_backslashes_for_bash(monkeypatch):
     monkeypatch.setattr(agent, "PYTHON_EXE", r"C:\dev\app\backend\.venv\Scripts\python.exe")
     expected = "C:/dev/app/backend/.venv/Scripts/python.exe scripts/poe2_tool.py"
-    assert expected in agent._build_system_prompt("wiki_only", "claude")
+    prompt = agent._build_system_prompt("wiki_only", "gemini")
+    assert "NO shell" in prompt
     block = agent._format_equip_tool_block("abc", None)
     assert f"{expected} equip-compared --session abc" in block
     assert "\\" not in block
@@ -686,21 +687,18 @@ def test_equip_block_uses_a_slot_the_user_already_named():
 
 
 def test_prompt_keeps_working_notes_out_of_the_answer():
-    assert "failed attempts" in agent._build_system_prompt("wiki_only", "claude")
-    # A resumed conversation does not get the system prompt again
+    assert "failed attempts" in agent._build_system_prompt("wiki_only", "gemini")
     assert "failed attempts" in agent._format_equip_tool_block("abc", None)
 
 
-def test_the_build_is_sent_again_after_the_cli_summarized_the_chat(store):
+def test_every_gemini_turn_includes_loaded_build_context(store):
     build = {"title": "Deadeye", "url": "pob2-local://x", "variants": [{"items": RINGS}]}
     sid = store.create_session(env_key="pob2-local://x", loaded_build=build)["id"]
     calls: list = []
 
-    def ask(script=None) -> bool:
-        _chat("what next?", session_id=sid, script=script, calls=calls, loaded_build=build)
+    def ask() -> bool:
+        _chat("what next?", session_id=sid, calls=calls, loaded_build=build)
         return "LOADED BUILD CONTEXT" in calls[-1]["prompt"]
 
-    assert ask()  # first message
-    assert not ask([{"type": "_compacted"}, *OK_TURN])  # resumed: the CLI should still know the build
-    assert ask()  # it summarized the chat last time
-    assert not ask()
+    assert ask()
+    assert ask()

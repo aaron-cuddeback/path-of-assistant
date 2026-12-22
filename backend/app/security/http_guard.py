@@ -7,7 +7,6 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -117,7 +116,7 @@ def _is_allowed_host(raw_host: str, server_port: int | None) -> bool:
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    if server_port is not None and port is not None and port != server_port:
+    if server_port is not None and server_port != 80 and port != server_port:
         return False
     return True
 
@@ -223,7 +222,7 @@ def install_security_middleware(app: FastAPI, exact_origins: list[str] | None = 
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-POA-Token", "Accept"],
     )
     app.add_middleware(LocalhostSecurityMiddleware)

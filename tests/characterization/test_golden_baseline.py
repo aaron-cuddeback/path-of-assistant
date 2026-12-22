@@ -37,7 +37,12 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
     tmp = tmp_path_factory.mktemp("poa_char_srv")
     port = _free_port()
     token_file = tmp / "server_token"
-    env = {**os.environ, "TMPDIR": str(tmp), "POA_TOKEN_FILE": str(token_file), "PYTHONUNBUFFERED": "1"}
+    env = {
+        **{k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"},
+        "TMPDIR": str(tmp),
+        "POA_TOKEN_FILE": str(token_file),
+        "PYTHONUNBUFFERED": "1",
+    }
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(BACKEND),

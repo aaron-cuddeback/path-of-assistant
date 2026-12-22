@@ -8,7 +8,6 @@ import functools
 import json
 import logging
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -59,6 +58,12 @@ from app.pob_parser import (
     read_build_xml,
     rebuild_build_from_xml,
 )
+from app.security.http_guard import (
+    cleanup_server_token,
+    install_security_middleware,
+    require_auth,
+    write_server_token,
+)
 from app.sessions import session_store
 from app.tools.trade import build_trade_search_link
 from app.updater import (
@@ -66,7 +71,6 @@ from app.updater import (
     cancel_update_on_close,
     check_update_status,
     clear_restart_flag,
-    schedule_update_on_close,
     trigger_restart,
 )
 
@@ -83,14 +87,6 @@ async def _client_log_poll_loop() -> None:
         except Exception:
             logger.debug("Client.txt poll iteration failed", exc_info=True)
         await asyncio.sleep(1.5)
-
-
-from app.security.http_guard import (
-    cleanup_server_token,
-    install_security_middleware,
-    require_auth,
-    write_server_token,
-)
 
 
 @asynccontextmanager
@@ -267,17 +263,15 @@ class OverlayCommandRequest(BaseModel):
 
 @app.get("/api/health")
 async def health():
+    from app.ai.mcp_chat import resolve_gemini_api_key
+
     tree = get_passive_tree()
-    active_bin = settings.active_cli_bin()
     return {
         "status": "ok",
         "version": app.version,
-        "backend_engine": f"{settings.cli_provider}-cli",
+        "backend_engine": "gemini-mcp",
         "cli_provider": settings.cli_provider,
-        "cli_bin": active_bin,
-        "cli_found": bool(shutil.which(active_bin)),
-        "agy_cli_found": bool(shutil.which(settings.agy_bin)),
-        "tavily_configured": bool(settings.tavily_api_key),
+        "gemini_configured": bool(resolve_gemini_api_key()),
         "redis_configured": bool(settings.redis_url),
         "passive_tree": {
             "version": tree.version,

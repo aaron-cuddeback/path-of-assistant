@@ -203,46 +203,6 @@ def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(monkey
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_agent_posix_process_group_isolation_and_kill_guard(monkeypatch):
-    import signal
-
-    from app import agent
-
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
-    assert agent._cli_subprocess_kwargs() == {"start_new_session": True}
-
-    killed_groups: list[tuple[int, int]] = []
-    killed_procs: list[int] = []
-
-    class _Proc:
-        def __init__(self, pid: int) -> None:
-            self.pid = pid
-
-        def kill(self) -> None:
-            killed_procs.append(self.pid)
-
-    monkeypatch.setattr(os, "getpgrp", lambda: 100, raising=False)
-    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig)), raising=False)
-
-    # Child in its own session -> must kill process group
-    monkeypatch.setattr(os, "getpgid", lambda pid: pid, raising=False)
-    agent._kill_cli(_Proc(200))
-    assert killed_groups == [(200, signal.SIGKILL)]
-    assert killed_procs == [200]
-
-    # Child sharing our process group -> must NOT killpg (would kill the server itself!)
-    killed_groups.clear()
-    killed_procs.clear()
-    monkeypatch.setattr(os, "getpgid", lambda _pid: 100, raising=False)
-    agent._kill_cli(_Proc(201))
-    assert killed_groups == []
-    assert killed_procs == [201]
-
-    monkeypatch.setattr(sys, "platform", "win32")
-    assert agent._cli_subprocess_kwargs() == {}
-
-
 def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(tmp_path: Path):
     import zipfile
 
@@ -395,22 +355,6 @@ def test_linux_shell_scripts_use_lf_and_exist():
         raw = path.read_bytes()
         assert raw.startswith(b"#!/usr/bin/env bash\n"), f"{rel} must start with bash shebang and LF"
         assert b"\r\n" not in raw, f"{rel} contains CRLF line endings"
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX chmod verification")
-def test_updater_marks_shell_scripts_executable_on_posix(tmp_path: Path):
-    import io
-    import zipfile
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("PathOfAssistant/backend/app/main.py", b'version="1.9.0"\n')
-        zf.writestr("PathOfAssistant/frontend/package.json", b"{}")
-        zf.writestr("PathOfAssistant/launch_app.sh", b"#!/usr/bin/env bash\necho ok\n")
-
-    updater._safe_extract_and_apply_zip(buf.getvalue(), tmp_path)
-    mode = (tmp_path / "launch_app.sh").stat().st_mode
-    assert mode & stat.S_IXUSR
 
 
 @pytest.mark.skipif(

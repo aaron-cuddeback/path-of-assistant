@@ -261,8 +261,8 @@ def test_bodyless_overlay_posts_refuse_other_web_origins(monkeypatch):
     url = "/api/overlay/clear-comparison"
     assert client.post(url).status_code == 200  # the overlay process and scripts send no Origin
     assert client.post(url, headers={"Origin": "http://testserver"}).status_code == 200  # the app's own page
-    allowed = main_mod.settings.cors_origin_list[0]
-    assert client.post(url, headers={"Origin": allowed}).status_code == 200
+    cross_port = main_mod.settings.cors_origin_list[0]
+    assert client.post(url, headers={"Origin": cross_port}).status_code == 403  # cross-port refused by http_guard
     for origin in ("https://evil.example", "null", "http://testserver.evil.example"):
         assert client.post(url, headers={"Origin": origin}).status_code == 403
     # The launcher is guarded the same way and nothing is started

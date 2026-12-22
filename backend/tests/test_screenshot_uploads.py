@@ -10,11 +10,10 @@ from pydantic import ValidationError
 
 from app.agent import (
     _cleanup_temp_images,
-    _run_codex_turn,
-    _run_opencode_turn,
     _save_attached_images,
     stream_poe2_chat,
 )
+from app.ai.mcp_chat import _extract_image_parts
 from app.main import MAX_ATTACHED_IMAGES, MAX_IMAGE_DATA_URL_CHARS, ChatRequest
 
 SAMPLE_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-png-bytes").decode("ascii")
@@ -81,28 +80,12 @@ def test_save_attached_images_does_not_leak_dir_on_invalid_input(tmp_path: Path)
     assert list(tmp_path.iterdir()) == []
 
 
-def test_codex_and_opencode_pass_native_image_flags() -> None:
-    async def _run() -> None:
-        captured_cmds: list[tuple[str, ...]] = []
-
-        async def _fake_exec(*cmd, **kwargs):
-            captured_cmds.append(cmd)
-            raise FileNotFoundError("stop before running subprocess")
-
-        with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
-            async for _ in _run_codex_turn(
-                "codex", "", "hi", 10, image_paths=["/tmp/shot1.png", "/tmp/shot2.jpg"]
-            ):
-                pass
-            async for _ in _run_opencode_turn(
-                "opencode", "", "hi", 10, image_paths=["/tmp/shot1.png"]
-            ):
-                pass
-
-        assert captured_cmds[0][-5:] == ("-i", "/tmp/shot1.png", "-i", "/tmp/shot2.jpg", "-")
-        assert captured_cmds[1][-2:] == ("-f", "/tmp/shot1.png")
-
-    asyncio.run(_run())
+def test_gemini_extract_image_parts_emits_inline_data(tmp_path: Path) -> None:
+    _dir, paths = _save_attached_images([SAMPLE_PNG_URL, SAMPLE_JPG_URL], base_dir=tmp_path)
+    parts = _extract_image_parts(paths)
+    assert len(parts) == 2
+    assert parts[0] == {"inline_data": {"mime_type": "image/png", "data": SAMPLE_PNG_B64}}
+    assert parts[1] == {"inline_data": {"mime_type": "image/jpeg", "data": SAMPLE_JPG_B64}}
 
 
 def test_stream_poe2_chat_cleans_up_temp_images_on_abort(tmp_path: Path) -> None:
@@ -115,8 +98,8 @@ def test_stream_poe2_chat_cleans_up_temp_images_on_abort(tmp_path: Path) -> None
     async def _run() -> None:
         with (
             patch("app.agent.TMP_UPLOADS_DIR", tmp_path),
-            patch("app.agent.shutil.which", return_value="/usr/bin/agy"),
-            patch("app.agent._run_cli_turn", side_effect=_fake_cli_turn),
+            patch("app.agent.resolve_gemini_api_key", return_value="test-key"),
+            patch("app.agent._run_ai_turn", side_effect=_fake_cli_turn),
         ):
             gen = stream_poe2_chat(
                 history=[{"role": "user", "content": "what is this item?"}],
