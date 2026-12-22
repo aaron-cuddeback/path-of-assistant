@@ -392,6 +392,41 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             True,
             "",
         ),
+        (
+            "windows_unc_python_exe_pytest_missing_rs",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "\\\\fileserver\\Python312\\python.exe" -m pytest -q backend/tests\n',
+            False,
+            "missing -rs",
+        ),
+        (
+            "windows_pytest_cmd_missing_rs",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Python312\\Scripts\\pytest.cmd" -q backend/tests\n',
+            False,
+            "missing -rs",
+        ),
+        (
+            "pytest_py_test_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: py.test -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
+        (
+            "py_launcher_pytest_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: py -m pytest -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
+        (
+            "python_m_py_test_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: python -m py.test -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
     ],
 )
 def test_f11_pyyaml_bypass_cases(

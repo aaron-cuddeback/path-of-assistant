@@ -1067,7 +1067,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         while j < len(tokens):
             tok = tokens[j]
             if tok == "-m":
-                if j + 1 < len(tokens) and tokens[j + 1] == "pytest":
+                if j + 1 < len(tokens) and tokens[j + 1] in ("pytest", "py.test"):
                     invocations.append(tokens[j + 2 :])
                 return invocations
             if tok in _PY_VALUE_FLAGS:
