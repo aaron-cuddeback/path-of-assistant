@@ -946,7 +946,14 @@ def _is_brace_group_close(text: str, i: int) -> bool:
 
 
 def _python_short_cluster_has_c(tok: str) -> bool:
-    return tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
+    if not tok.startswith("-") or tok.startswith("--"):
+        return False
+    for ch in tok[1:]:
+        if ch in "WXm":
+            return False
+        if ch == "c":
+            return True
+    return False
 
 
 def _python_c_code(stage: str) -> str | None:
@@ -965,12 +972,39 @@ def _python_c_code(stage: str) -> str | None:
             if j + 1 < len(rem):
                 return rem[j + 1]
             return ""
-        if tok in _PY_VALUE_FLAGS:
+        if tok in _PY_VALUE_FLAGS or tok in ("-m",):
             j += 2
+            continue
+        if tok.startswith(("-W", "-X")) and tok not in _PY_VALUE_FLAGS:
+            j += 1
             continue
         if tok.startswith("-"):
             j += 1
             continue
+        return None
+    return None
+
+
+def _python_script_file_from_stage(stage: str) -> str | None:
+    rem = _tokens_from_launcher(stage)
+    if not rem or _PYTHON_BIN_RE.match(rem[0]) is None:
+        return None
+    j = 1
+    while j < len(rem):
+        tok = rem[j]
+        if tok in ("-c", "-m") or _python_short_cluster_has_c(tok):
+            return None
+        if tok in _PY_VALUE_FLAGS or tok == "-m":
+            j += 2
+            continue
+        if tok.startswith(("-W", "-X")) and tok not in _PY_VALUE_FLAGS:
+            j += 1
+            continue
+        if tok.startswith("-"):
+            j += 1
+            continue
+        if tok.endswith(".py"):
+            return tok
         return None
     return None
 
@@ -1096,7 +1130,9 @@ def _shell_script_invocation(stage: str) -> tuple[str, bool] | None:
         if tok == "--":
             j += 1
             break
-        if tok in _POSIX_SHELL_VALUE_FLAGS:
+        if tok in _POSIX_SHELL_VALUE_FLAGS or (
+            tok.startswith(("-", "+")) and not tok.startswith("--") and tok[-1] in "oO" and len(tok) > 2
+        ):
             flag_toks.extend(rem[j : j + 2])
             j += 2
             continue
@@ -1118,6 +1154,46 @@ def _shell_script_invocation(stage: str) -> tuple[str, bool] | None:
     return None
 
 
+def _direct_shell_script_path(stage: str) -> str | None:
+    rem = _tokens_from_launcher(stage)
+    if not rem:
+        return None
+    tok = rem[0]
+    base = tok.rsplit("/", 1)[-1].lower()
+    if base in _POSIX_SHELLS or base in _PWSH_SHELLS or _PYTHON_BIN_RE.match(tok) is not None:
+        return None
+    if tok.endswith(".sh"):
+        return tok
+    return None
+
+
+def _stage_is_bare_shell(stage: str) -> bool:
+    rem = _tokens_from_launcher(stage)
+    if not rem:
+        return False
+    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    if cmd_base not in _POSIX_SHELLS:
+        return False
+    return _shell_script_invocation(stage) is None and not _extract_inline_shell_scripts(stage, True)
+
+
+def _cat_file_from_stage(stage: str) -> str | None:
+    rem = _tokens_from_launcher(stage)
+    if len(rem) >= 2 and rem[0].rsplit("/", 1)[-1] == "cat":
+        return rem[1]
+    return None
+
+
+def _python_file_swallows_verification(body: str) -> bool:
+    launches_verify = re.search(
+        r"""(?:['"]pytest['"]|-m['",\s]+pytest|python['",\s]+-m['",\s]+pytest)""",
+        body,
+    )
+    if launches_verify is None:
+        return False
+    return bool(re.search(r"(?:subprocess\.(?:call|run|Popen)|os\.system)\s*\(", body))
+
+
 def _read_resolved_script(path: Path) -> str:
     return "\n".join(_join_line_continuations(_strip_shell_comments(path.read_text(encoding="utf-8", errors="ignore"))))
 
@@ -1127,6 +1203,17 @@ def _f11_text_has_verification(root: Path, cwd: Path, script: str, depth: int = 
         return True
     if depth > _MAX_SHELL_DEPTH:
         return False
+    for match in re.finditer(r"""['"]([^'"]+\.(?:sh|py))['"]""", script):
+        resolved = _resolve_sourced_script(root, cwd, match.group(1))
+        if resolved is None:
+            continue
+        followed = (
+            _read_resolved_script(resolved)
+            if match.group(1).endswith(".sh")
+            else resolved.read_text(encoding="utf-8", errors="ignore")
+        )
+        if _VERIFY_KW_RE.search(followed) or _f11_text_has_verification(root, cwd, followed, depth + 1):
+            return True
     for raw_cmd in _split_shell_commands(script):
         sourced = _sourced_path_from_stage(raw_cmd)
         if sourced is not None:
@@ -1138,9 +1225,33 @@ def _f11_text_has_verification(root: Path, cwd: Path, script: str, depth: int = 
             resolved = _resolve_sourced_script(root, cwd, invocation[0])
             if resolved is not None and _f11_text_has_verification(root, cwd, _read_resolved_script(resolved), depth + 1):
                 return True
+        direct = _direct_shell_script_path(raw_cmd)
+        if direct is not None:
+            resolved = _resolve_sourced_script(root, cwd, direct)
+            if resolved is not None and _f11_text_has_verification(root, cwd, _read_resolved_script(resolved), depth + 1):
+                return True
+        py_file = _python_script_file_from_stage(raw_cmd)
+        if py_file is not None:
+            resolved = _resolve_sourced_script(root, cwd, py_file)
+            if resolved is not None:
+                py_body = resolved.read_text(encoding="utf-8", errors="ignore")
+                if _VERIFY_KW_RE.search(py_body) or _python_file_swallows_verification(py_body):
+                    return True
         py_code = _python_c_code(raw_cmd)
         if py_code is not None and _VERIFY_KW_RE.search(py_code):
             return True
+        if py_code is not None:
+            for match in re.finditer(r"""['"]([^'"]+\.(?:sh|py))['"]""", py_code):
+                resolved = _resolve_sourced_script(root, cwd, match.group(1))
+                if resolved is None:
+                    continue
+                followed = (
+                    _read_resolved_script(resolved)
+                    if match.group(1).endswith(".sh")
+                    else resolved.read_text(encoding="utf-8", errors="ignore")
+                )
+                if _VERIFY_KW_RE.search(followed) or _f11_text_has_verification(root, cwd, followed, depth + 1):
+                    return True
         for inner_script, _errexit in _extract_inline_shell_scripts(raw_cmd, True):
             if _f11_text_has_verification(root, cwd, inner_script, depth + 1):
                 return True
@@ -1252,7 +1363,9 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
             tok = tokens[j]
             if tok == "--":
                 break
-            if tok in _POSIX_SHELL_VALUE_FLAGS:
+            if tok in _POSIX_SHELL_VALUE_FLAGS or (
+                tok.startswith(("-", "+")) and not tok.startswith("--") and tok[-1] in "oO" and len(tok) > 2
+            ):
                 j += 2
                 continue
             if tok.startswith(("--rcfile=", "--init-file=")):
@@ -1596,7 +1709,9 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
             tok = rem[j]
             if tok == "--":
                 break
-            if tok in _POSIX_SHELL_VALUE_FLAGS:
+            if tok in _POSIX_SHELL_VALUE_FLAGS or (
+                tok.startswith(("-", "+")) and not tok.startswith("--") and tok[-1] in "oO" and len(tok) > 2
+            ):
                 flag_toks.extend(rem[j : j + 2])
                 j += 2
                 continue
@@ -1673,10 +1788,23 @@ def _check_f11_script_body(
     errexit_initial: bool = True,
 ) -> str | None:
     if depth > _MAX_SHELL_DEPTH:
-        return None
+        return f"shell nesting exceeded while following verification scripts in {rel} ({job_id}#{idx})"
     is_verify_block = outer_verify or _f11_text_has_verification(root, cwd, script, depth)
     if _script_has_dynamic_eval(script):
         return f"eval of unexpanded arguments on verification step in {rel} ({job_id}#{idx})"
+    for raw_cmd in _split_shell_commands(script):
+        for inner_script, _errexit in _extract_inline_shell_scripts(raw_cmd, True):
+            if "$(" in inner_script or "`" in inner_script:
+                return (
+                    f"unexpanded nested shell argument on verification step in {rel} ({job_id}#{idx}): "
+                    f"{raw_cmd}"
+                )
+        py_code = _python_c_code(raw_cmd)
+        if py_code is not None and ("$" in py_code or "`" in py_code):
+            return (
+                f"python -c swallows verification exit status in {rel} ({job_id}#{idx}): "
+                f"{raw_cmd}"
+            )
     if depth == 0:
         for pytest_args in _scan_shell_script_for_pytest(script, 0):
             if not _has_pytest_rs_flag(pytest_args):
@@ -1773,6 +1901,35 @@ def _check_f11_script_body(
                     f"errexit disabled ('set +e' / 'set +o errexit') on verification step in {rel} ({job_id}#{idx}): "
                     f"{raw_pipe} (keep errexit enabled so failures stop the job)"
                 )
+        if len(stages) > 1 and _stage_is_bare_shell(stages[-1]):
+            piped = _cat_file_from_stage(stages[0])
+            if piped is None:
+                return (
+                    f"piped shell body is not visible on verification step in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe}"
+                )
+            resolved_pipe = _resolve_sourced_script(root, cwd, piped)
+            if resolved_pipe is None:
+                return (
+                    f"unresolved shell script file on verification step in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe}"
+                )
+            pipe_clean = _read_resolved_script(resolved_pipe)
+            if _VERIFY_KW_RE.search(pipe_clean) or _f11_text_has_verification(root, cwd, pipe_clean, depth + 1):
+                nested_verify = True
+            inner_err = _check_f11_script_body(
+                pipe_clean,
+                rel,
+                job_id,
+                idx,
+                root=root,
+                cwd=cwd,
+                depth=depth + 1,
+                outer_verify=is_verify_block or nested_verify,
+                errexit_initial=False,
+            )
+            if inner_err:
+                return inner_err
         for stage in stages:
             py_code = _python_c_code(stage)
             if py_code is not None and (_body_is_unexpanded(py_code) or (is_verify_block and _arg_is_dynamic(py_code))):
@@ -1785,6 +1942,39 @@ def _check_f11_script_body(
                     f"python -c swallows verification exit status in {rel} ({job_id}#{idx}): "
                     f"{stage}"
                 )
+            if py_code is not None:
+                for match in re.finditer(r"""['"]([^'"]+\.(?:sh|py))['"]""", py_code):
+                    followed_path = match.group(1)
+                    resolved_followed = _resolve_sourced_script(root, cwd, followed_path)
+                    if resolved_followed is None:
+                        return (
+                            f"unresolved shell script file on verification step in {rel} ({job_id}#{idx}): "
+                            f"{stage}"
+                        )
+                    if followed_path.endswith(".py"):
+                        py_body = resolved_followed.read_text(encoding="utf-8", errors="ignore")
+                        if _python_file_swallows_verification(py_body):
+                            return (
+                                f"python -c swallows verification exit status in {rel} ({job_id}#{idx}): "
+                                f"{stage}"
+                            )
+                    else:
+                        followed_clean = _read_resolved_script(resolved_followed)
+                        if _VERIFY_KW_RE.search(followed_clean):
+                            nested_verify = True
+                        inner_err = _check_f11_script_body(
+                            followed_clean,
+                            rel,
+                            job_id,
+                            idx,
+                            root=root,
+                            cwd=cwd,
+                            depth=depth + 1,
+                            outer_verify=True,
+                            errexit_initial=False,
+                        )
+                        if inner_err:
+                            return inner_err
             if _inline_shell_body_is_unexpanded(stage) or (is_verify_block and _inline_shell_args_are_dynamic(stage)):
                 return (
                     f"unexpanded nested shell argument on verification step in {rel} ({job_id}#{idx}): "
@@ -1880,30 +2070,46 @@ def _check_f11_script_body(
                             f"{raw_pipe} (keep errexit enabled so failures stop the job)"
                         )
             invocation = _shell_script_invocation(stage)
-            if invocation is not None:
-                script_path, script_errexit = invocation
+            direct_script = _direct_shell_script_path(stage)
+            script_path = invocation[0] if invocation is not None else direct_script
+            script_errexit = invocation[1] if invocation is not None else False
+            if script_path is not None:
                 resolved_script = _resolve_sourced_script(root, cwd, script_path)
                 if resolved_script is None:
+                    if invocation is not None or script_path.endswith(".sh"):
+                        return (
+                            f"unresolved shell script file on verification step in {rel} ({job_id}#{idx}): "
+                            f"{stage}"
+                        )
+                else:
+                    script_clean = _read_resolved_script(resolved_script)
+                    if _VERIFY_KW_RE.search(script_clean) or _f11_text_has_verification(root, cwd, script_clean, depth + 1):
+                        nested_verify = True
+                    inner_err = _check_f11_script_body(
+                        script_clean,
+                        rel,
+                        job_id,
+                        idx,
+                        root=root,
+                        cwd=cwd,
+                        depth=depth + 1,
+                        outer_verify=is_verify_block or nested_verify,
+                        errexit_initial=script_errexit,
+                    )
+                    if inner_err:
+                        return inner_err
+            py_file = _python_script_file_from_stage(stage)
+            if py_file is not None:
+                resolved_py = _resolve_sourced_script(root, cwd, py_file)
+                if resolved_py is None:
+                    py_body = ""
+                else:
+                    py_body = resolved_py.read_text(encoding="utf-8", errors="ignore")
+                if py_body and _python_file_swallows_verification(py_body):
                     return (
-                        f"unresolved shell script file on verification step in {rel} ({job_id}#{idx}): "
+                        f"python -c swallows verification exit status in {rel} ({job_id}#{idx}): "
                         f"{stage}"
                     )
-                script_clean = _read_resolved_script(resolved_script)
-                if _VERIFY_KW_RE.search(script_clean) or _f11_text_has_verification(root, cwd, script_clean, depth + 1):
-                    nested_verify = True
-                inner_err = _check_f11_script_body(
-                    script_clean,
-                    rel,
-                    job_id,
-                    idx,
-                    root=root,
-                    cwd=cwd,
-                    depth=depth + 1,
-                    outer_verify=is_verify_block or nested_verify,
-                    errexit_initial=script_errexit,
-                )
-                if inner_err:
-                    return inner_err
             for inner_script, inner_errexit in _extract_inline_shell_scripts(stage, errexit_enabled_stack[-1]):
                 if _VERIFY_KW_RE.search(inner_script):
                     nested_verify = True
@@ -2279,7 +2485,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 if (job_coe or step_coe) and has_verify:
                     scope = "job" if job_coe else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
-                if _shell_is_python(step_shell) and has_verify:
+                if _shell_is_python(step_shell) and (has_verify or "subprocess" in cleaned):
                     return (
                         f"shell: python swallows verification exit status in {rel} ({job_id}#{idx})"
                     )
