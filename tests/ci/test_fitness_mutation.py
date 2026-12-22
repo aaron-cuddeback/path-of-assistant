@@ -333,6 +333,13 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_diff_ls_files_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git diff --name-only\n          git ls-files --others --exclude-standard\n          python -m pytest -q -rs backend/tests\n", True, ""),
         ("git_pwn_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n          GIT_CONFIG_KEY_0: alias.pwn\n          GIT_CONFIG_VALUE_0: '!python -m pytest -q -rs backend/tests; true'\n        run: git pwn\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
         ("git_pwn_alias_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_redir_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: \">/dev/null git pwn\"\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_xargs_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_find_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: find . -maxdepth 0 -exec git pwn \\;\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_python_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call([\"git\",\"pwn\"]))'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_coproc_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coproc git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_xargs_status_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs git status\n", True, ""),
+        ("git_python_c_status_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"status\"])'\n", True, ""),
         ("git_config_non_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config user.name bot\n          git add docs/stats.json\n          git commit -m stats\n          git push\n", True, ""),
         ("java_source_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java Evil.java\n          python -m pytest -q -rs backend/tests\n", False, "disallowed java invocation"),
         ("java_version_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java -version\n          python -m pytest -q -rs backend/tests\n", True, ""),
@@ -451,6 +458,66 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "          yes: '1'\n"
         "          GIT_CONFIG_COUNT: '1'\n"
         "        run: python -m pytest -q -rs backend/tests\n",
+    ),
+    (
+        "git_pwn_xargs",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          echo | xargs git pwn\n",
+    ),
+    (
+        "git_pwn_find_exec",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          find . -maxdepth 0 -exec git pwn \\;\n",
+    ),
+    (
+        "git_pwn_python_c",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          python -c 'import subprocess,sys; sys.exit(subprocess.call([\"git\",\"pwn\"]))'\n",
+    ),
+    (
+        "git_pwn_redir",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          >/dev/null git pwn\n",
+    ),
+    (
+        "git_pwn_coproc",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          coproc git pwn\n",
     ),
 )
 

@@ -1523,6 +1523,37 @@ _GIT_VALUE_FLAGS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"}
 )
 _GIT_CONFIG_ENV_PREFIX = "GIT_CONFIG"
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FIND_EXEC_TERMINATORS = frozenset({";", "+", "\\;"})
+_XARGS_VALUE_FLAGS = frozenset(
+    {
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "-E",
+        "-e",
+        "--eof",
+        "-I",
+        "-i",
+        "--replace",
+        "-L",
+        "-l",
+        "--max-lines",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-s",
+        "--max-chars",
+        "--process-slot-var",
+    }
+)
+_SHELL_REDIR_OP_ONLY = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", "&>", "&>>", ">|"})
+_SHELL_REDIR_TOKEN_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<<?|<>|>&|<&|&>>?|>\|)")
+_PY_GIT_SHELL_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9_./-])git(?:\.exe)?\b")
+_PY_GIT_ARGV_RE = re.compile(r"""(?ix)\[\s*['\"]git(?:\.exe)?['\"](?P<rest>(?:\s*,\s*['\"][^'\"]*['\"])*)""")
+_PY_QUOTED_ARG_RE = re.compile(r"""['\"]([^'\"]+)['\"]""")
 
 
 def _check_banned_env_name(name: str) -> str | None:
@@ -1550,31 +1581,172 @@ def _parse_git_subcommand(args: list[str]) -> str | None:
         if arg.startswith("-"):
             i += 1
             continue
-        return arg
+        return arg.rstrip(";").strip("\"'")
     return None
 
 
-def _stage_git_subcommand(stage: str) -> str | None:
+def _command_basename(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+
+
+def _skip_leading_shell_redirections(tokens: list[str]) -> list[str]:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if re.fullmatch(r"[0-9]+", tok) and i + 1 < n and _SHELL_REDIR_TOKEN_RE.match(tokens[i + 1]):
+            i += 1
+            tok = tokens[i]
+        if tok in _SHELL_REDIR_OP_ONLY or re.fullmatch(
+            r"(?:[0-9]+|&)?(?:>>?|<<<?|<>|>&|<&|&>>?|>\|)", tok
+        ):
+            i += 2 if i + 1 < n else 1
+            continue
+        if _SHELL_REDIR_TOKEN_RE.match(tok):
+            i += 1
+            continue
+        break
+    return tokens[i:]
+
+
+def _git_subcommand_from_tokens(tokens: list[str]) -> str | None:
+    if not tokens or _command_basename(tokens[0]) != "git":
+        return None
+    parsed = _parse_git_subcommand(tokens[1:])
+    return parsed if parsed is not None else ""
+
+
+def _xargs_command_tokens(tokens: list[str]) -> list[str]:
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            return tokens[i + 1 :]
+        if tok in _XARGS_VALUE_FLAGS:
+            i += 2
+            continue
+        attached = False
+        for flag in _XARGS_VALUE_FLAGS:
+            if flag.startswith("--") and tok.startswith(f"{flag}="):
+                attached = True
+                break
+            if not flag.startswith("--") and tok.startswith(flag) and tok != flag:
+                attached = True
+                break
+        if attached or (tok.startswith("-") and tok != "-"):
+            i += 1
+            continue
+        return tokens[i:]
+    return []
+
+
+def _python_inline_payload(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    base = _command_basename(tokens[0])
+    if not (_PYTHON_BIN_RE.match(base) or base == "py"):
+        return None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-c", "-"):
+            return tokens[i + 1] if i + 1 < len(tokens) else ""
+        if tok.startswith("-c") and tok != "-c" and not tok.startswith("--"):
+            return tok[2:]
+        if tok in _PY_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return None
+
+
+def _clean_python_git_arg(token: str) -> str:
+    return token.strip().strip("\"'").rstrip(")];,}\"'")
+
+
+def _git_subcommands_from_python_payload(payload: str) -> list[str]:
+    found: list[str] = []
+    for match in _PY_GIT_SHELL_RE.finditer(payload):
+        git_at = match.start() + match.group(0).lower().rfind("git")
+        prev = payload[git_at - 1] if git_at > 0 else ""
+        after = payload[match.end() :].lstrip()
+        if prev in "\"'" and after[:1] in "\"',":
+            continue
+        rest = payload[match.end() :]
+        args = [_clean_python_git_arg(tok) for tok in _safe_shlex_split(rest)]
+        cleaned: list[str] = []
+        for arg in args:
+            if not arg or arg in {")", ";", ",", "]", "}"}:
+                break
+            cleaned.append(arg)
+        parsed = _parse_git_subcommand(cleaned)
+        found.append(parsed if parsed is not None else "")
+    for match in _PY_GIT_ARGV_RE.finditer(payload):
+        quoted = _PY_QUOTED_ARG_RE.findall(match.group("rest"))
+        parsed = _parse_git_subcommand(quoted)
+        found.append(parsed if parsed is not None else "")
+    return found
+
+
+def _launched_git_subcommands(tokens: list[str], *, depth: int = 0) -> list[str]:
+    if depth > _MAX_SHELL_DEPTH or not tokens:
+        return []
+    rem = _skip_leading_shell_redirections(tokens)
+    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+    if not unwrapped:
+        return []
+    rem = _skip_leading_shell_redirections(unwrapped)
+    if not rem:
+        return []
+    base = _command_basename(rem[0])
+    if base == "coproc":
+        rest = rem[1:]
+        if rest and rest[0] == "{":
+            rest = rest[1:]
+        elif len(rest) > 1 and rest[1] == "{":
+            rest = rest[2:]
+        return _launched_git_subcommands(rest, depth=depth + 1)
+    direct = _git_subcommand_from_tokens(rem)
+    if direct is not None:
+        return [direct]
+    if base == "xargs":
+        return _launched_git_subcommands(_xargs_command_tokens(rem), depth=depth + 1)
+    if base == "find":
+        found: list[str] = []
+        i = 1
+        while i < len(rem):
+            if rem[i] in _FIND_EXEC_FLAGS:
+                j = i + 1
+                exec_tokens: list[str] = []
+                while j < len(rem) and rem[j] not in _FIND_EXEC_TERMINATORS:
+                    exec_tokens.append(rem[j])
+                    j += 1
+                found.extend(_launched_git_subcommands(exec_tokens, depth=depth + 1))
+                i = j
+                continue
+            i += 1
+        return found
+    payload = _python_inline_payload(rem)
+    if payload is not None:
+        return _git_subcommands_from_python_payload(payload)
+    return []
+
+
+def _stage_git_subcommands(stage: str) -> list[str]:
     tokens = _safe_shlex_split(stage.lstrip("({ ").rstrip(")} "))
     i = 0
     while i < len(tokens) and tokens[i] in ("then", "do", "else", "elif", "if", "while", "until", "!", "{", "(", "time", "-p"):
         i += 1
-    rem = _unwrap_command_wrappers(tokens[i:], allow_command_query=True)
-    if not rem:
-        return None
-    cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
-    if cmd_base != "git":
-        return None
-    parsed = _parse_git_subcommand(rem[1:])
-    return parsed if parsed is not None else ""
+    return _launched_git_subcommands(tokens[i:])
 
 
 def _check_workflow_git_stage(stage: str) -> str | None:
-    subcmd = _stage_git_subcommand(stage)
-    if subcmd is None:
-        return None
-    if subcmd not in _ALLOWED_WORKFLOW_GIT_SUBCOMMANDS:
-        return f"disallowed git subcommand '{subcmd}'"
+    for subcmd in _stage_git_subcommands(stage):
+        if subcmd not in _ALLOWED_WORKFLOW_GIT_SUBCOMMANDS:
+            return f"disallowed git subcommand '{subcmd}'"
     return None
 
 
