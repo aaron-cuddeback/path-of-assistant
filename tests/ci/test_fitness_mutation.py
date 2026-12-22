@@ -326,6 +326,62 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("python_wonce_c_subprocess", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: python -Wonce -c "import subprocess; subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])"\n', False, "python -c"),
         ("bash_c_cmdsubst_leftover", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: bash -c "$(cat scripts/cmd.txt); echo done"\n', False, "unexpanded nested shell argument"),
         ("python_c_exec_var", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          CODE=$(cat scripts/code.txt)\n          python -c \"exec('''$CODE''')\"\n", False, "python -c"),
+        (
+            "windows_python_c_subprocess_call",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Python312\\python.exe" -c "import subprocess; subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])"\n',
+            False,
+            "python -c",
+        ),
+        (
+            "windows_unquoted_python_c_subprocess_call",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          C:\\Python312\\python.exe -c "import subprocess; subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])"\n',
+            False,
+            "python -c",
+        ),
+        (
+            "windows_shell_python_exe",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - shell: |\n          "C:\\Python312\\python.exe" {0}\n        run: |\n          import subprocess\n          subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])\n',
+            False,
+            "shell: python",
+        ),
+        (
+            "windows_bash_exe_c_set_plus_e",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Program Files\\Git\\bin\\bash.exe" -c "set +e; python -m pytest -q -rs backend/tests; echo done"\n',
+            False,
+            "errexit disabled",
+        ),
+        (
+            "windows_ionice_bash_exe_c_set_plus_e",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          ionice "C:\\Program Files\\Git\\bin\\bash.exe" -c "set +e; python -m pytest -q -rs backend/tests; echo done"\n',
+            False,
+            "errexit disabled",
+        ),
+        (
+            "windows_hash_exe_p_rebind_pytest",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Git\\usr\\bin\\hash.exe" -p /bin/true pytest\n          pytest -q -rs backend/tests\n',
+            False,
+            "hash -p",
+        ),
+        (
+            "windows_bash_exe_c_unexpanded_var",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          X=\'set +e; python -m pytest -q -rs backend/tests; echo done\'\n          "C:\\Program Files\\Git\\bin\\bash.exe" -c "$X"\n',
+            False,
+            "unexpanded nested shell argument",
+        ),
+        (
+            "windows_forward_slash_python_c",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          C:/Python312/python.exe -c "import subprocess; subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])"\n',
+            False,
+            "python -c",
+        ),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -581,6 +637,13 @@ def _write_f11_workflow(root: Path, body: str, sourced: dict[str, str] | None = 
             False,
             "python -c swallows verification exit status",
         ),
+        (
+            "windows_bash_exe_script_file_masking",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Program Files\\Git\\bin\\bash.exe" scripts/run_tests.sh\n',
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests || echo failed\n"},
+            False,
+            "verification command runs without errexit",
+        ),
     ],
 )
 def test_f11_source_follows_sourced_scripts(
@@ -652,6 +715,16 @@ def test_f11_source_follows_sourced_scripts(
         (
             "eval_set_plus_e_then_verify",
             "jobs:\n  t:\n    steps:\n      - run: |\n          eval 'set +e'\n          python -m pytest -q -rs backend/tests\n",
+            None,
+        ),
+        (
+            "windows_python_c_subprocess_call",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Python312\\python.exe" -c "import subprocess; subprocess.call([\'python\',\'-m\',\'pytest\',\'-q\',\'-rs\'])"\n',
+            None,
+        ),
+        (
+            "windows_bash_exe_c_set_plus_e",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Program Files\\Git\\bin\\bash.exe" -c "set +e; python -m pytest -q -rs backend/tests; echo done"\n',
             None,
         ),
     ],

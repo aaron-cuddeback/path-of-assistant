@@ -422,7 +422,7 @@ _PIPE_VERIFY_RE = re.compile(
     r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
-_PYTHON_BIN_RE = re.compile(r"^(?:.*/)?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$")
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:3(?:\.\d+)?)?|py)$", re.IGNORECASE)
 _PYTEST_VALUE_FLAGS = frozenset(
     {
         "-k",
@@ -558,11 +558,36 @@ def _blank_quotes(line: str) -> str:
     return "".join(out)
 
 
+_WIN_PATH_TOKEN_RE = re.compile(
+    r'(["\'])((?:[A-Za-z]:\\|\\\\)[^"\']*)\1'
+    r"|((?:[A-Za-z]:\\|\\\\)[^\s\"']+)"
+)
+
+
+def _cmd_basename(tok: str) -> str:
+    base = tok.replace("\\", "/").rsplit("/", 1)[-1]
+    if base.lower().endswith(".exe"):
+        return base[:-4]
+    return base
+
+
+def _is_python_bin(tok: str) -> bool:
+    return _PYTHON_BIN_RE.match(_cmd_basename(tok)) is not None
+
+
+def _normalize_windows_path_seps(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        return match.group(0).replace("\\", "/")
+
+    return _WIN_PATH_TOKEN_RE.sub(_repl, text)
+
+
 def _safe_shlex_split(text: str) -> list[str]:
+    normalized = _normalize_windows_path_seps(text)
     try:
-        return shlex.split(text)
+        return shlex.split(normalized)
     except ValueError:
-        return text.split()
+        return normalized.split()
 
 
 def _find_matching_paren(text: str, start: int) -> tuple[int, bool]:
@@ -820,7 +845,7 @@ def _unwrap_stage_tokens(stage: str) -> list[str]:
                 continue
             i += 1
             continue
-        base = tok.rsplit("/", 1)[-1]
+        base = _cmd_basename(tok).lower()
         if base == "env":
             j = i + 1
             expanded = False
@@ -889,21 +914,21 @@ def _tokens_from_launcher(stage: str) -> list[str]:
     rem = _unwrap_stage_tokens(stage)
     if not rem:
         return rem
-    base = rem[0].rsplit("/", 1)[-1].lower()
+    base = _cmd_basename(rem[0]).lower()
     if (
         base in _POSIX_SHELLS
         or base in _PWSH_SHELLS
         or base in {"eval", "source", ".", "hash", "coproc"}
-        or _PYTHON_BIN_RE.match(rem[0]) is not None
+        or _is_python_bin(rem[0])
     ):
         return rem
     for i, tok in enumerate(rem[1:], start=1):
-        nested = tok.rsplit("/", 1)[-1].lower()
+        nested = _cmd_basename(tok).lower()
         if (
             nested in _POSIX_SHELLS
             or nested in _PWSH_SHELLS
             or nested in {"eval", "source", "hash", "coproc"}
-            or _PYTHON_BIN_RE.match(tok) is not None
+            or _is_python_bin(tok)
         ):
             return rem[i:]
     return rem
@@ -958,7 +983,7 @@ def _python_short_cluster_has_c(tok: str) -> bool:
 
 def _python_c_code(stage: str) -> str | None:
     rem = _tokens_from_launcher(stage)
-    if not rem or _PYTHON_BIN_RE.match(rem[0]) is None:
+    if not rem or not _is_python_bin(rem[0]):
         return None
     j = 1
     while j < len(rem):
@@ -987,7 +1012,7 @@ def _python_c_code(stage: str) -> str | None:
 
 def _python_script_file_from_stage(stage: str) -> str | None:
     rem = _tokens_from_launcher(stage)
-    if not rem or _PYTHON_BIN_RE.match(rem[0]) is None:
+    if not rem or not _is_python_bin(rem[0]):
         return None
     j = 1
     while j < len(rem):
@@ -1013,7 +1038,7 @@ def _shell_is_python(shell_spec: object) -> bool:
     if not isinstance(shell_spec, str):
         return False
     tokens = _safe_shlex_split(shell_spec)
-    return bool(tokens) and _PYTHON_BIN_RE.match(tokens[0]) is not None
+    return bool(tokens) and _is_python_bin(tokens[0])
 
 
 def _sourced_path_from_stage(stage: str) -> str | None:
@@ -1041,7 +1066,7 @@ def _resolve_sourced_script(root: Path, cwd: Path, raw_path: str) -> Path | None
 
 def _hash_rebinds_command(stage: str) -> bool:
     rem = _tokens_from_launcher(stage)
-    if not rem or rem[0].rsplit("/", 1)[-1] != "hash":
+    if not rem or _cmd_basename(rem[0]).lower() != "hash":
         return False
     return "-p" in rem[1:]
 
@@ -1088,7 +1113,7 @@ def _inline_shell_args_are_dynamic(stage: str) -> bool:
     rem = _tokens_from_launcher(stage)
     if not rem:
         return False
-    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(rem[0]).lower()
     if cmd_base not in _POSIX_SHELLS and cmd_base not in _PWSH_SHELLS:
         return False
     for inner_script, _errexit in _extract_inline_shell_scripts(stage, True):
@@ -1105,7 +1130,7 @@ def _inline_shell_body_is_unexpanded(stage: str) -> bool:
     rem = _tokens_from_launcher(stage)
     if not rem:
         return False
-    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(rem[0]).lower()
     if cmd_base not in _POSIX_SHELLS and cmd_base not in _PWSH_SHELLS:
         return False
     scripts = _extract_inline_shell_scripts(stage, True)
@@ -1120,7 +1145,7 @@ def _shell_script_invocation(stage: str) -> tuple[str, bool] | None:
     rem = _tokens_from_launcher(stage)
     if not rem:
         return None
-    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(rem[0]).lower()
     if cmd_base not in _POSIX_SHELLS:
         return None
     flag_toks: list[str] = []
@@ -1159,8 +1184,8 @@ def _direct_shell_script_path(stage: str) -> str | None:
     if not rem:
         return None
     tok = rem[0]
-    base = tok.rsplit("/", 1)[-1].lower()
-    if base in _POSIX_SHELLS or base in _PWSH_SHELLS or _PYTHON_BIN_RE.match(tok) is not None:
+    base = _cmd_basename(tok).lower()
+    if base in _POSIX_SHELLS or base in _PWSH_SHELLS or _is_python_bin(tok):
         return None
     if tok.endswith(".sh"):
         return tok
@@ -1171,7 +1196,7 @@ def _stage_is_bare_shell(stage: str) -> bool:
     rem = _tokens_from_launcher(stage)
     if not rem:
         return False
-    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(rem[0]).lower()
     if cmd_base not in _POSIX_SHELLS:
         return False
     return _shell_script_invocation(stage) is None and not _extract_inline_shell_scripts(stage, True)
@@ -1179,7 +1204,7 @@ def _stage_is_bare_shell(stage: str) -> bool:
 
 def _cat_file_from_stage(stage: str) -> str | None:
     rem = _tokens_from_launcher(stage)
-    if len(rem) >= 2 and rem[0].rsplit("/", 1)[-1] == "cat":
+    if len(rem) >= 2 and _cmd_basename(rem[0]).lower() == "cat":
         return rem[1]
     return None
 
@@ -1289,7 +1314,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok):
             i += 1
             continue
-        base = tok.rsplit("/", 1)[-1]
+        base = _cmd_basename(tok).lower()
         if base == "env":
             j = i + 1
             expanded = False
@@ -1356,7 +1381,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         return invocations
 
     cmd = tokens[i]
-    cmd_base_lower = cmd.rsplit("/", 1)[-1].lower()
+    cmd_base_lower = _cmd_basename(cmd).lower()
     if cmd_base_lower in _POSIX_SHELLS:
         j = i + 1
         while j < len(tokens):
@@ -1395,11 +1420,11 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
             j += 1
         return invocations
 
-    if cmd == "pytest" or cmd.endswith("/pytest"):
+    if _cmd_basename(cmd).lower() == "pytest":
         invocations.append(tokens[i + 1 :])
         return invocations
 
-    if _PYTHON_BIN_RE.match(cmd):
+    if _is_python_bin(cmd):
         j = i + 1
         while j < len(tokens):
             tok = tokens[j]
@@ -1701,7 +1726,7 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
     rem = _tokens_from_launcher(stage)
     if not rem:
         return scripts
-    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(rem[0]).lower()
     if cmd_base in _POSIX_SHELLS:
         flag_toks: list[str] = []
         j = 1
@@ -1748,7 +1773,7 @@ def _shell_enables_errexit(shell_spec: object) -> bool:
     tokens = _safe_shlex_split(shell_spec)
     if not tokens:
         return True
-    cmd_base = tokens[0].rsplit("/", 1)[-1].lower()
+    cmd_base = _cmd_basename(tokens[0]).lower()
     if cmd_base not in _POSIX_SHELLS:
         return True
     before = tokens[1 : tokens.index("{0}")] if "{0}" in tokens else tokens[1:]
