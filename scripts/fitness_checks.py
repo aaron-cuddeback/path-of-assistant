@@ -1485,48 +1485,129 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
     return scripts
 
 
-_BANNED_VERIFY_ENV_VARS = frozenset(
+_ALLOWED_VERIFY_YAML_ENV_VARS: frozenset[str] = frozenset()
+_ALLOWED_VERIFY_SHELL_VARS = frozenset(
+    {"NEXT_PUBLIC_API_URL", "TLA2TOOLS", "JAVA", "CHANGED", "CHANGED_PATH", "P", "PY", "FOO"}
+)
+_ALLOWED_PYTEST_BOOL_FLAGS = frozenset(
     {
-        "PATH",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "BASH_ENV",
-        "ENV",
-        "PROMPT_COMMAND",
-        "PYTHONSTARTUP",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "RUBYOPT",
-        "CDPATH",
-        "GLOBIGNORE",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PYTEST_ADDOPTS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_NOSYSTEM",
-        "GIT_EXEC_PATH",
-        "GIT_PAGER",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH_COMMAND",
-        "GIT_SEQUENCE_EDITOR",
-        "GIT_EDITOR",
-        "PAGER",
-        "NPM_CONFIG_IGNORE_SCRIPTS",
-        "NPM_CONFIG_SCRIPT_SHELL",
-        "PIP_INDEX_URL",
-        "PIP_EXTRA_INDEX_URL",
-        "PIP_FIND_LINKS",
-        "PIP_CONFIG_FILE",
-        "PIP_REQUIRE_HASHES",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-vv",
+        "-s",
+        "-x",
+        "--exitfirst",
+        "--strict-markers",
+        "--strict-config",
+        "--no-header",
+        "--no-summary",
+        "--full-trace",
     }
 )
+_ALLOWED_PYTEST_VALUE_FLAGS = frozenset(
+    {"-r", "--reportchars", "-k", "--tb", "--maxfail", "--durations", "--color", "-W", "--filterwarnings"}
+)
+_PYTEST_SHORT_CLUSTER_RE = re.compile(r"^(?:-[qvxs]+(?:r[a-zA-Z]+)?|-r[a-zA-Z]+)$")
+_ALLOWED_PYTHON_BOOL_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO"})
+_ALLOWED_PYTHON_VALUE_FLAGS = frozenset({"-X", "-W"})
+_ALLOWED_NPM_CI_FLAGS = frozenset({"--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline", "--offline"})
+
+
+def _check_pytest_args(args: list[str]) -> str | None:
+    i = 0
+    opts_done = False
+    while i < len(args):
+        tok = args[i]
+        if not opts_done and tok == "--":
+            opts_done = True
+            i += 1
+            continue
+        if not opts_done and tok.startswith("-"):
+            if tok in _ALLOWED_PYTEST_BOOL_FLAGS or _PYTEST_SHORT_CLUSTER_RE.match(tok):
+                i += 1
+                continue
+            if tok in _ALLOWED_PYTEST_VALUE_FLAGS:
+                if i + 1 >= len(args):
+                    return f"disallowed pytest flag '{tok}' on verification step"
+                i += 2
+                continue
+            if "=" in tok:
+                flag = tok.split("=", 1)[0]
+                if flag in _ALLOWED_PYTEST_VALUE_FLAGS:
+                    i += 1
+                    continue
+            if (tok.startswith("-r") or tok.startswith("-W") or tok.startswith("-k")) and len(tok) > 2:
+                i += 1
+                continue
+            return f"disallowed pytest flag '{tok}' on verification step"
+        if tok in (".", "..") or tok.startswith(("/", "..", "~")):
+            return f"disallowed pytest target '{tok}' on verification step"
+        i += 1
+    return None
+
+
+def _check_verify_py_script_args(norm: str, script_args: list[str]) -> str | None:
+    if norm == "scripts/fitness_checks.py":
+        if script_args:
+            return f"disallowed fitness_checks.py argument '{script_args[0]}' on verification step"
+        return None
+    if norm == "scripts/gen_reference.py":
+        for arg in script_args:
+            if arg not in ("--check", "--check-frontend-out"):
+                return f"disallowed gen_reference.py argument '{arg}' on verification step"
+        if "--check" not in script_args:
+            return "gen_reference.py on verification step requires '--check'"
+        return None
+    if norm == "scripts/check_diagnostic_ratchet.py":
+        saw_check = False
+        i = 0
+        while i < len(script_args):
+            arg = script_args[i]
+            if arg == "--check":
+                saw_check = True
+                i += 1
+                continue
+            if arg == "--python":
+                i += 1
+                if i < len(script_args) and not script_args[i].startswith("-"):
+                    i += 1
+                continue
+            return f"disallowed check_diagnostic_ratchet.py argument '{arg}' on verification step"
+        if not saw_check:
+            return "check_diagnostic_ratchet.py on verification step requires '--check'"
+        return None
+    if norm == "scripts/verify_pob_tla_traces.py":
+        if script_args:
+            return f"disallowed verify_pob_tla_traces.py argument '{script_args[0]}' on verification step"
+        return None
+    if norm == "installer/build_release.py":
+        if len(script_args) == 2 and script_args[0] == "--verify-archive":
+            target = script_args[1]
+            if target and not target.startswith("-"):
+                return None
+        if len(script_args) == 1 and script_args[0].startswith("--verify-archive="):
+            target = script_args[0].split("=", 1)[1]
+            if target:
+                return None
+        if (
+            len(script_args) == 2
+            and script_args[0] == "--platform"
+            and script_args[1] in ("windows", "linux", "macos")
+        ):
+            return None
+        if (
+            len(script_args) == 3
+            and script_args[0] == "--platform"
+            and script_args[1] in ("windows", "linux", "macos")
+            and script_args[2] == "--require-inno"
+        ):
+            return None
+        return f"disallowed build_release.py arguments '{' '.join(script_args)}' on verification step"
+    return f"disallowed python script '{norm}' on verification step"
+
+
 _ALLOWED_VERIFY_COMMANDS = frozenset(
     {
         "set",
@@ -1716,17 +1797,19 @@ def _check_verify_output_redirections(stage: str) -> str | None:
     return None
 
 
-def _check_banned_env_name(name: str) -> str | None:
+def _check_verify_env_name(name: str, *, allow_shell_vars: bool = False) -> str | None:
     upper = name.upper()
-    if upper in _BANNED_VERIFY_ENV_VARS or upper.startswith("BASH_FUNC_"):
-        return f"disallowed env override '{name}' on verification step"
-    return None
+    if allow_shell_vars and upper in _ALLOWED_VERIFY_SHELL_VARS:
+        return None
+    if not allow_shell_vars and upper in _ALLOWED_VERIFY_YAML_ENV_VARS:
+        return None
+    return f"disallowed env override '{name}' on verification step"
 
 
 def _check_unmasked_verify_expansions(script: str) -> str | None:
     unsq = _strip_single_quoted(script)
     for m in _PARAM_EXP_ASSIGN_RE.finditer(unsq):
-        err = _check_banned_env_name(m.group(1))
+        err = _check_verify_env_name(m.group(1), allow_shell_vars=True)
         if err:
             return err
     pos = 0
@@ -1746,11 +1829,28 @@ def _check_unmasked_verify_expansions(script: str) -> str | None:
         for m in _ARITH_TARGET_RE.finditer(inner):
             target = m.group(1) or m.group(2)
             if target:
-                err = _check_banned_env_name(target)
+                err = _check_verify_env_name(target, allow_shell_vars=True)
                 if err:
                     return err
         pos = j if depth == 0 else start + 2
     return None
+
+
+def _check_shell_env_assignment(tok: str, *, next_tok: str | None) -> str | None:
+    lhs, val = tok.split("=", 1)
+    var_name = lhs.rstrip("+").split("[", 1)[0]
+    if var_name == "IFS" and val == "" and next_tok == "read":
+        return None
+    upper = var_name.upper()
+    if upper == "JAVA":
+        if val.strip() != "":
+            return f"disallowed env override '{var_name}' on verification step"
+        return None
+    if upper == "TLA2TOOLS":
+        if not val.strip().endswith(".jar"):
+            return f"disallowed env override '{var_name}' on verification step"
+        return None
+    return _check_verify_env_name(var_name, allow_shell_vars=True)
 
 
 def _unwrap_allowed_verify_wrappers(tokens: list[str]) -> tuple[list[str] | None, str | None]:
@@ -1759,8 +1859,8 @@ def _unwrap_allowed_verify_wrappers(tokens: list[str]) -> tuple[list[str] | None
     while i < len(tokens):
         tok = tokens[i]
         if _ENV_ASSIGN_RE.match(tok):
-            var_name = tok.split("=", 1)[0].rstrip("+").split("[", 1)[0]
-            err = _check_banned_env_name(var_name)
+            next_tok = tokens[i + 1] if i + 1 < len(tokens) else None
+            err = _check_shell_env_assignment(tok, next_tok=next_tok)
             if err:
                 return None, err
             i += 1
@@ -1806,20 +1906,20 @@ def _unwrap_allowed_verify_wrappers(tokens: list[str]) -> tuple[list[str] | None
                 ):
                     return None, f"disallowed env flag '{etok}' on verification step"
                 if etok.startswith("-u") and len(etok) > 2:
-                    err = _check_banned_env_name(etok[2:])
+                    err = _check_verify_env_name(etok[2:], allow_shell_vars=False)
                     if err:
                         return None, err
                     j += 1
                     continue
                 if etok.startswith("--unset="):
-                    err = _check_banned_env_name(etok.split("=", 1)[1])
+                    err = _check_verify_env_name(etok.split("=", 1)[1], allow_shell_vars=False)
                     if err:
                         return None, err
                     j += 1
                     continue
                 if etok in _ENV_VALUE_FLAGS:
                     if etok in ("-u", "--unset") and j + 1 < len(tokens):
-                        err = _check_banned_env_name(tokens[j + 1])
+                        err = _check_verify_env_name(tokens[j + 1], allow_shell_vars=False)
                         if err:
                             return None, err
                     j += 2
@@ -1843,7 +1943,8 @@ def _unwrap_allowed_verify_wrappers(tokens: list[str]) -> tuple[list[str] | None
                     expanded = True
                     break
                 if _ENV_ASSIGN_RE.match(etok):
-                    err = _check_banned_env_name(etok.split("=", 1)[0].rstrip("+").split("[", 1)[0])
+                    next_etok = tokens[j + 1] if j + 1 < len(tokens) else None
+                    err = _check_shell_env_assignment(etok, next_tok=next_etok)
                     if err:
                         return None, err
                     j += 1
@@ -1881,7 +1982,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
     if redir_err:
         return redir_err
     for m in _PWSH_ENV_ASSIGN_RE.finditer(_blank_quotes(stage)):
-        err = _check_banned_env_name(m.group(1))
+        err = _check_verify_env_name(m.group(1), allow_shell_vars=True)
         if err:
             return err
     raw_tokens = _safe_shlex_split(stage.lstrip("({ ").rstrip(")} "))
@@ -1930,7 +2031,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             name = arg.split("=", 1)[0].rstrip("+").split("[", 1)[0]
             if "$" in name:
                 return f"disallowed dynamic env override '{name}' on verification step"
-            err = _check_banned_env_name(name)
+            err = _check_verify_env_name(name, allow_shell_vars=False)
             if err:
                 return err
         return None
@@ -1948,7 +2049,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
                     name = rem[j + 1].split("[", 1)[0]
                     if "$" in name:
                         return f"disallowed dynamic env override '{name}' on verification step"
-                    err = _check_banned_env_name(name)
+                    err = _check_verify_env_name(name, allow_shell_vars=True)
                     if err:
                         return err
                 j += 2
@@ -1962,7 +2063,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             name = arg.split("[", 1)[0]
             if "$" in name:
                 return f"disallowed dynamic env override '{name}' on verification step"
-            err = _check_banned_env_name(name)
+            err = _check_verify_env_name(name, allow_shell_vars=True)
             if err:
                 return err
             j += 1
@@ -1972,7 +2073,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             name = rem[1].split("[", 1)[0]
             if "$" in name:
                 return f"disallowed dynamic env override '{name}' on verification step"
-            err = _check_banned_env_name(name)
+            err = _check_verify_env_name(name, allow_shell_vars=True)
             if err:
                 return err
         return None
@@ -2028,7 +2129,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             return None
         return "disallowed java invocation on verification step (only '-version'/'--version' allowed)"
     if cmd_base in ("pytest", "py.test"):
-        return None
+        return _check_pytest_args(rem[1:])
     if _PYTHON_BIN_RE.match(cmd_base) or cmd_base == "py":
         j = 1
         while j < len(rem):
@@ -2039,7 +2140,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             if parsed_m is not None:
                 mod_name, mod_args = parsed_m
                 if _is_pytest_module(mod_name):
-                    return None
+                    return _check_pytest_args(mod_args)
                 if mod_name.lower() == "pip":
                     if mod_args in (
                         ["install", "--require-hashes", "-r", "backend/requirements.lock.txt"],
@@ -2051,57 +2152,86 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
                         "(only hash-locked backend/requirements.lock.txt install allowed)"
                     )
                 return f"disallowed python module '{mod_name}' on verification step"
-            if tok in _PY_VALUE_FLAGS:
+            if tok in _ALLOWED_PYTHON_BOOL_FLAGS:
+                j += 1
+                continue
+            if tok in _ALLOWED_PYTHON_VALUE_FLAGS:
+                if j + 1 >= len(rem):
+                    return f"disallowed python flag '{tok}' on verification step"
                 j += 2
                 continue
             if tok.startswith("-"):
-                j += 1
-                continue
+                return f"disallowed python flag '{tok}' on verification step"
             norm = tok.replace("\\", "/").removeprefix("./")
             if norm in _ALLOWED_VERIFY_PY_SCRIPTS:
-                return None
+                return _check_verify_py_script_args(norm, rem[j + 1 :])
             return f"disallowed python script '{tok}' on verification step"
         return "disallowed bare python invocation on verification step"
     if cmd_base == "npm":
-        j = 1
-        while j < len(rem):
-            tok = rem[j]
-            if tok in _NPM_VALUE_FLAGS:
-                j += 2
-                continue
-            if tok.startswith("-"):
-                j += 1
-                continue
-            if tok == "ci":
-                if "--ignore-scripts" not in rem[j + 1 :]:
-                    return "disallowed 'npm ci' without '--ignore-scripts' on verification step"
-                return None
-            if tok == "test":
-                return None
-            if tok == "run" and j + 1 < len(rem) and rem[j + 1] in ("build", "test", "test:mutate", "lint"):
-                return None
-            return f"disallowed npm command '{' '.join(rem[j : j + 2])}' on verification step"
-        return "disallowed bare npm invocation on verification step"
+        if len(rem) < 2:
+            return "disallowed bare npm invocation on verification step"
+        subcmd = rem[1]
+        if subcmd.startswith("-"):
+            return f"disallowed npm flag '{subcmd}' on verification step"
+        if subcmd == "ci":
+            npm_args = rem[2:]
+            if "--ignore-scripts" not in npm_args:
+                return "disallowed 'npm ci' without '--ignore-scripts' on verification step"
+            for arg in npm_args:
+                if arg not in _ALLOWED_NPM_CI_FLAGS:
+                    return f"disallowed npm flag '{arg}' on verification step"
+            return None
+        if subcmd == "test":
+            if len(rem) != 2:
+                return f"disallowed npm flag '{rem[2]}' on verification step"
+            return None
+        if subcmd == "run":
+            if len(rem) < 3 or rem[2] not in ("build", "test", "test:mutate", "lint"):
+                return f"disallowed npm command '{' '.join(rem[1:3])}' on verification step"
+            if len(rem) != 3:
+                return f"disallowed npm flag '{rem[3]}' on verification step"
+            return None
+        return f"disallowed npm command '{' '.join(rem[1:3])}' on verification step"
     if cmd_base == "npx":
         for arg in rem[1:]:
             if arg == "--":
                 break
-            if arg in ("-p", "--package") or arg.startswith("--package="):
-                return f"disallowed npx flag '{arg}' on verification step"
             if not arg.startswith("-"):
                 break
+            if arg not in ("--no-install", "--no"):
+                return f"disallowed npx flag '{arg}' on verification step"
         sub = _unwrap_npx_target(rem)
         if sub:
             sub_base = _cmd_basename(sub[0])
-            if sub_base in ("pytest", "py.test", "tsc"):
+            if sub_base in ("pytest", "py.test"):
+                return _check_pytest_args(sub[1:])
+            if sub_base == "tsc":
+                tsc_args = sub[1:]
+                if "--noEmit" not in tsc_args:
+                    return "disallowed tsc argument '' on verification step"
+                k = 0
+                while k < len(tsc_args):
+                    targ = tsc_args[k]
+                    if targ == "--noEmit":
+                        k += 1
+                        continue
+                    if targ in ("-p", "--project") and k + 1 < len(tsc_args) and tsc_args[k + 1] in (
+                        "tsconfig.json",
+                        "tsconfig.test.json",
+                    ):
+                        k += 2
+                        continue
+                    return f"disallowed tsc argument '{targ}' on verification step"
                 return None
         return "disallowed npx target on verification step"
     if cmd_base == "coverage":
         sub = _unwrap_coverage_run(rem)
         if len(sub) >= 2 and sub[0] == "-m" and _is_pytest_module(sub[1]):
-            return None
-        if sub and sub[0].replace("\\", "/").removeprefix("./") in _ALLOWED_VERIFY_PY_SCRIPTS:
-            return None
+            return _check_pytest_args(sub[2:])
+        if sub:
+            norm = sub[0].replace("\\", "/").removeprefix("./")
+            if norm in _ALLOWED_VERIFY_PY_SCRIPTS:
+                return _check_verify_py_script_args(norm, sub[1:])
         return "disallowed coverage command on verification step"
     if cmd_base in _POSIX_SHELLS:
         has_c_or_n = False
@@ -2402,6 +2532,7 @@ def _check_f11_script_body(
     errexit_enabled_stack: list[bool] = [errexit_initial]
     cond_depth_stack: list[int] = [0]
     seen_verify_stack: list[bool] = [False]
+    completed_verify_stack: list[bool] = [False]
     scope_has_verify_stack: list[bool] = [False]
     buf_has_verify_stack: list[bool] = [False]
     scope_neg_stack: list[bool] = [False]
@@ -2475,7 +2606,7 @@ def _check_f11_script_body(
                     )
                 if (
                     is_pwsh
-                    and seen_verify_stack[-1]
+                    and completed_verify_stack[-1]
                     and prev_sep in ("\n", ";")
                     and stage.strip()
                     and not _pwsh_preserves_native_status(stage)
@@ -2555,6 +2686,8 @@ def _check_f11_script_body(
         if has_verify:
             seen_verify_stack[-1] = True
             scope_has_verify_stack[-1] = True
+            if next_sep in ("\n", ";", ")", "}"):
+                completed_verify_stack[-1] = True
         scope_all_text[-1].append(raw_pipe.replace("|", " "))
         return None
 
@@ -2579,12 +2712,14 @@ def _check_f11_script_body(
             else:
                 cond_depth_stack[:] = [0]
         inner_seen_verify = seen_verify_stack.pop()
+        inner_completed_verify = completed_verify_stack.pop()
         inner_has_verify = scope_has_verify_stack.pop()
         if len(prev_sep_stack) > 1:
             prev_sep_stack.pop()
         else:
             prev_sep_stack[:] = ["\n"]
         seen_verify_stack[-1] = seen_verify_stack[-1] or inner_seen_verify
+        completed_verify_stack[-1] = completed_verify_stack[-1] or inner_completed_verify
         if inner_has_verify:
             buf_has_verify_stack[-1] = True
         scope_bufs[-1] += f" {open_delim}{inner_all}{close_delim} "
@@ -2668,6 +2803,7 @@ def _check_f11_script_body(
                     scope_neg_stack.append(last_negated)
                     last_negated = False
                     seen_verify_stack.append(seen_verify_stack[-1])
+                    completed_verify_stack.append(completed_verify_stack[-1])
                     scope_has_verify_stack.append(False)
                     buf_has_verify_stack.append(False)
                     prev_sep_stack.append("\n")
@@ -2711,6 +2847,7 @@ def _check_f11_script_body(
                 cond_depth_stack.append(cond_depth_stack[-1] + (1 if last_pwsh_cond_kw else 0))
                 last_pwsh_cond_kw = False
                 seen_verify_stack.append(seen_verify_stack[-1])
+                completed_verify_stack.append(completed_verify_stack[-1])
                 scope_has_verify_stack.append(False)
                 buf_has_verify_stack.append(False)
                 prev_sep_stack.append("\n")
@@ -2813,6 +2950,8 @@ class WorkflowStep:
     shell: str | None
     continue_on_error: bool
     env_keys: tuple[str, ...] = ()
+    if_expr: object = None
+    working_directory: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2822,6 +2961,8 @@ class WorkflowJob:
     continue_on_error: bool
     steps: tuple[WorkflowStep, ...]
     env_keys: tuple[str, ...] = ()
+    if_expr: object = None
+    default_working_directory: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2829,6 +2970,7 @@ class WorkflowDoc:
     default_shell: str | None
     jobs: dict[str, WorkflowJob]
     env_keys: tuple[str, ...] = ()
+    default_working_directory: str | None = None
 
 
 def _extract_env_keys(container: dict[str, object]) -> tuple[str, ...]:
@@ -2847,6 +2989,54 @@ def _default_shell_from_container(obj: dict[str, object]) -> str | None:
         return None
     shell = run_cfg.get("shell")
     return shell if isinstance(shell, str) else None
+
+
+def _default_workdir_from_container(obj: dict[str, object]) -> str | None:
+    defaults = _as_str_dict(obj.get("defaults"))
+    if defaults is None:
+        return None
+    run_cfg = _as_str_dict(defaults.get("run"))
+    if run_cfg is None:
+        return None
+    wd = run_cfg.get("working-directory")
+    return wd if isinstance(wd, str) else None
+
+
+_PYTHON_VERIFY_IN_FRONTEND_RE = re.compile(
+    r"\b(?:pytest|py\.test|python\d*(?:\.\d+)?|py|coverage|fitness_checks\.py|"
+    r"gen_reference\.py|check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|build_release\.py)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_verify_if_expr(expr: object, rel: str, scope: str, job_id: str, step_index: int) -> str | None:
+    if expr is None:
+        return None
+    if scope == "step" and rel == ".github/workflows/sync-game-data.yml" and isinstance(expr, str):
+        unwrapped = expr.strip()
+        m = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", unwrapped)
+        if m:
+            unwrapped = m.group(1).strip()
+        if unwrapped == "inputs.dry_run != true":
+            return None
+    return f"disallowed conditional 'if' ({expr!r}) on verification {scope} in {rel} ({job_id}#{step_index})"
+
+
+def _check_verify_workdir(
+    wd: str | None, cleaned_script: str, rel: str, job_id: str, step_index: int
+) -> str | None:
+    if wd is None:
+        return None
+    norm = wd.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    while norm.endswith("/"):
+        norm = norm[:-1]
+    if norm in ("", "."):
+        return None
+    if norm == "frontend" and not _PYTHON_VERIFY_IN_FRONTEND_RE.search(cleaned_script):
+        return None
+    return f"disallowed working-directory '{wd}' on verification step in {rel} ({job_id}#{step_index})"
 
 
 def _shell_base_name(shell_spec: str) -> str:
@@ -2874,10 +3064,16 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
         else:
             raise ValueError(f"invalid workflow YAML in {rel}: non-string root key {k!r}")
     wf_shell = _default_shell_from_container(doc_dict)
+    wf_wd = _default_workdir_from_container(doc_dict)
     wf_env_keys = _extract_env_keys(doc_dict)
     raw_jobs = doc_dict.get("jobs")
     if not _is_obj_dict(raw_jobs):
-        return WorkflowDoc(default_shell=wf_shell, jobs={}, env_keys=wf_env_keys)
+        return WorkflowDoc(
+            default_shell=wf_shell,
+            jobs={},
+            env_keys=wf_env_keys,
+            default_working_directory=wf_wd,
+        )
     jobs: dict[str, WorkflowJob] = {}
     for raw_job_id, raw_job in raw_jobs.items():
         if isinstance(raw_job_id, str):
@@ -2892,6 +3088,9 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
         job_shell = _default_shell_from_container(job_dict)
         if job_shell is None:
             job_shell = wf_shell
+        job_wd = _default_workdir_from_container(job_dict)
+        if job_wd is None:
+            job_wd = wf_wd
         job_env_keys = _extract_env_keys(job_dict)
         raw_steps = job_dict.get("steps")
         steps: list[WorkflowStep] = []
@@ -2903,6 +3102,8 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
                 raw_run = step_dict.get("run")
                 raw_shell = step_dict.get("shell")
                 step_shell = raw_shell if isinstance(raw_shell, str) else job_shell
+                raw_wd = step_dict.get("working-directory")
+                step_wd = raw_wd if isinstance(raw_wd, str) else job_wd
                 steps.append(
                     WorkflowStep(
                         index=idx,
@@ -2910,6 +3111,8 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
                         shell=step_shell,
                         continue_on_error=_is_continue_on_error_enabled(step_dict.get("continue-on-error")),
                         env_keys=_extract_env_keys(step_dict),
+                        if_expr=step_dict.get("if"),
+                        working_directory=step_wd,
                     )
                 )
         jobs[job_id] = WorkflowJob(
@@ -2918,8 +3121,15 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
             continue_on_error=_is_continue_on_error_enabled(job_dict.get("continue-on-error")),
             steps=tuple(steps),
             env_keys=job_env_keys,
+            if_expr=job_dict.get("if"),
+            default_working_directory=job_wd,
         )
-    return WorkflowDoc(default_shell=wf_shell, jobs=jobs, env_keys=wf_env_keys)
+    return WorkflowDoc(
+        default_shell=wf_shell,
+        jobs=jobs,
+        env_keys=wf_env_keys,
+        default_working_directory=wf_wd,
+    )
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
@@ -2944,18 +3154,27 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 )
                 if has_verify_kw:
                     for env_key in (*doc.env_keys, *job.env_keys, *step.env_keys):
-                        env_err = _check_banned_env_name(env_key)
+                        env_err = _check_verify_env_name(env_key, allow_shell_vars=False)
                         if env_err:
                             return f"{env_err} in {rel} ({job_id}#{step.index})"
-                if (job.continue_on_error or step.continue_on_error) and has_verify_kw:
-                    scope = "job" if job.continue_on_error else "step"
-                    return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{step.index})"
-                if has_verify_kw and step.shell is not None:
-                    shell_base = _shell_base_name(step.shell)
-                    if shell_base not in (_POSIX_SHELLS | _PWSH_SHELLS):
-                        return (
-                            f"unsupported shell '{step.shell}' on verification step in {rel} ({job_id}#{step.index})"
-                        )
+                    job_if_err = _check_verify_if_expr(job.if_expr, rel, "job", job_id, step.index)
+                    if job_if_err:
+                        return job_if_err
+                    step_if_err = _check_verify_if_expr(step.if_expr, rel, "step", job_id, step.index)
+                    if step_if_err:
+                        return step_if_err
+                    wd_err = _check_verify_workdir(step.working_directory, cleaned, rel, job_id, step.index)
+                    if wd_err:
+                        return wd_err
+                    if job.continue_on_error or step.continue_on_error:
+                        scope = "job" if job.continue_on_error else "step"
+                        return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{step.index})"
+                    if step.shell is not None:
+                        shell_base = _shell_base_name(step.shell)
+                        if shell_base not in (_POSIX_SHELLS | _PWSH_SHELLS):
+                            return (
+                                f"unsupported shell '{step.shell}' on verification step in {rel} ({job_id}#{step.index})"
+                            )
                 for line in logical_lines:
                     unquoted_line = _blank_quotes(line)
                     if _MASK_EXIT_RE.search(line):
