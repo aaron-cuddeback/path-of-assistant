@@ -23,6 +23,12 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
 
+from app.security.http_guard import (
+    cleanup_server_token,
+    install_security_middleware,
+    require_auth,
+    write_server_token,
+)
 from app.agent import stream_poe2_chat
 from app.app_settings import apply_saved_cli_choices, router as app_settings_router
 from app.build_guide import MAX_UPLOAD_BYTES, build_level, guide_view, parse_guide, suggest_stage
@@ -66,7 +72,6 @@ from app.updater import (
     cancel_update_on_close,
     check_update_status,
     clear_restart_flag,
-    schedule_update_on_close,
     trigger_restart,
 )
 
@@ -85,12 +90,6 @@ async def _client_log_poll_loop() -> None:
         await asyncio.sleep(1.5)
 
 
-from app.security.http_guard import (
-    cleanup_server_token,
-    install_security_middleware,
-    require_auth,
-    write_server_token,
-)
 
 
 @asynccontextmanager
