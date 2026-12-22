@@ -230,25 +230,30 @@ class PobEngine:
     def _ensure_started(self) -> None:
         if self._proc and self._proc.poll() is None:
             return
+        if self._proc is not None or self._job_handle is not None or self._user_dir is not None:
+            self._kill()
+        if time.monotonic() < self._disabled_until:
+            raise PobEngineError(self.last_error or "PoB2 calc engine is paused after prior failure")
         install = find_pob2_install()
         if not install:
             raise PobEngineError("Path of Building 2 is not installed")
         self._lines = queue.Queue()
         self._loaded_key = None
         self._stderr_tail.clear()
-        install_resolved = install.resolve()
-        lib_path = find_luajit_library(install_resolved)
-        lib_resolved = str(Path(lib_path).resolve()) if lib_path else None
-        user_dir = Path(tempfile.mkdtemp(prefix="poa_pob2_")).resolve()
-        self._user_dir = user_dir
-        worker_args = [str(WORKER), str(install_resolved), "--user-dir", str(user_dir)]
-        if lib_resolved:
-            worker_args.extend(["--luajit-lib", lib_resolved])
-        if sys.platform.startswith("linux"):
-            worker_args.extend(build_linux_fs_args(install_resolved, luajit_lib=lib_resolved, user_dir=user_dir))
-        elif sys.platform == "win32":
-            worker_args.append("--windows-job-sandbox")
+        proc: subprocess.Popen[str] | None = None
         try:
+            install_resolved = install.resolve()
+            lib_path = find_luajit_library(install_resolved)
+            lib_resolved = str(Path(lib_path).resolve()) if lib_path else None
+            user_dir = Path(tempfile.mkdtemp(prefix="poa_pob2_")).resolve()
+            self._user_dir = user_dir
+            worker_args = [str(WORKER), str(install_resolved), "--user-dir", str(user_dir)]
+            if lib_resolved:
+                worker_args.extend(["--luajit-lib", lib_resolved])
+            if sys.platform.startswith("linux"):
+                worker_args.extend(build_linux_fs_args(install_resolved, luajit_lib=lib_resolved, user_dir=user_dir))
+            elif sys.platform == "win32":
+                worker_args.append("--windows-job-sandbox")
             spec = sandbox_spawn_spec(sys.executable, worker_args)
             proc = subprocess.Popen(
                 spec.cmd,
@@ -263,15 +268,29 @@ class PobEngine:
                 creationflags=spec.creationflags,
                 preexec_fn=spec.preexec_fn,
             )
-            try:
-                job_handle = attach_windows_job_object(proc)
-            except PobSandboxUnavailableError:
+            job_handle = attach_windows_job_object(proc)
+        except (PobSandboxUnavailableError, OSError) as exc:
+            if proc is not None and proc.poll() is None:
                 proc.kill()
-                raise
-        except PobSandboxUnavailableError as exc:
+                if hasattr(proc, "wait"):
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
             self._cleanup_user_dir()
+            self._fail("engine", exc)
             self._back_off(exc)
             raise PobEngineError(str(exc)) from exc
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                if hasattr(proc, "wait"):
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self._cleanup_user_dir()
+            raise
         self._proc = proc
         self._job_handle = job_handle
         threading.Thread(target=self._reader, args=(self._proc,), daemon=True).start()
@@ -296,6 +315,11 @@ class PobEngine:
     def _kill(self) -> None:
         if self._proc and self._proc.poll() is None:
             self._proc.kill()
+            if hasattr(self._proc, "wait"):
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
         close_windows_job_object(self._job_handle)
         self._job_handle = None
         self._proc = None
@@ -365,6 +389,8 @@ class PobEngine:
         key = hashlib.sha1(build_xml.encode("utf-8")).hexdigest()
         changes_build = payload.get("op") == "equip"
         with self._lock:
+            if time.monotonic() < self._disabled_until:
+                return None
             for attempt in range(2):
                 try:
                     self._ensure_started()
@@ -401,6 +427,8 @@ class PobEngine:
                         self._fail("not_installed", exc)
                         return None
                     self._fail("engine", exc)
+                    if time.monotonic() < self._disabled_until:
+                        return None
             self._back_off("PoB2 failed twice in a row")
             return None
 
@@ -430,6 +458,8 @@ class PobEngine:
         if not self.available():
             return None
         with self._lock:
+            if time.monotonic() < self._disabled_until:
+                return None
             try:
                 self._ensure_started()
                 result = self._request({"op": "gems"}, GEMS_TIMEOUT_S)
