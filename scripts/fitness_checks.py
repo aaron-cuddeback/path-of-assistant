@@ -1469,8 +1469,27 @@ def _value_has_windows_label(val: object) -> bool:
     return False
 
 
+def _value_has_expression(val: object) -> bool:
+    if isinstance(val, str):
+        return "${{" in val
+    if _is_obj_list(val):
+        return any(_value_has_expression(item) for item in val)
+    if _is_obj_dict(val):
+        return any(_value_has_expression(item) for item in val.values())
+    return False
+
+
+def _value_may_be_windows_runner(val: object) -> bool:
+    return _value_has_windows_label(val) or _value_has_expression(val)
+
+
 _MATRIX_REF_RE = re.compile(
     r"matrix(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*['\"]([^'\"]+)['\"]\s*\])",
+    re.IGNORECASE,
+)
+_EXPR_BLOCK_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_PURE_MATRIX_EXPR_RE = re.compile(
+    r"""^\s*matrix(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\s*['"][^'"]+['"]\s*\])\s*$""",
     re.IGNORECASE,
 )
 
@@ -1487,38 +1506,60 @@ def _matrix_keys_in_runs_on(labels: list[str]) -> set[str]:
     return keys
 
 
-def _matrix_keys_have_windows_label(job_dict: dict[str, object], keys: set[str]) -> bool:
+def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> bool:
     if not keys:
         return False
     strategy = _as_str_dict(job_dict.get("strategy"))
     if strategy is None:
-        return False
+        return True
     matrix = strategy.get("matrix")
     matrix_dict = _as_str_dict(matrix)
     if matrix_dict is None:
         return True
     for key in keys:
-        if _value_has_windows_label(matrix_dict.get(key)):
+        if key not in matrix_dict or _value_may_be_windows_runner(matrix_dict.get(key)):
             return True
     include = matrix_dict.get("include")
-    if _is_obj_list(include):
-        for item in include:
-            item_dict = _as_str_dict(item)
-            if item_dict is None:
-                continue
-            for key in keys:
-                if _value_has_windows_label(item_dict.get(key)):
-                    return True
+    if include is None:
+        return False
+    if not _is_obj_list(include):
+        return True
+    for item in include:
+        item_dict = _as_str_dict(item)
+        if item_dict is None:
+            return True
+        for key in keys:
+            if key in item_dict and _value_may_be_windows_runner(item_dict.get(key)):
+                return True
     return False
+
+
+def _runs_on_is_resolved_matrix_ref(labels: list[str]) -> bool:
+    saw_expr = False
+    for label in labels:
+        blocks = _EXPR_BLOCK_RE.findall(label)
+        if not blocks:
+            if "${{" in label:
+                return False
+            continue
+        saw_expr = True
+        if any(_PURE_MATRIX_EXPR_RE.fullmatch(block) is None for block in blocks):
+            return False
+    return saw_expr
 
 
 def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None) -> bool:
     labels = _runs_on_labels(runs_on)
     if any(_label_is_windows(label) for label in labels):
         return True
-    if job_dict is None:
+    if not any("${{" in label for label in labels):
         return False
-    return _matrix_keys_have_windows_label(job_dict, _matrix_keys_in_runs_on(labels))
+    if job_dict is None:
+        return True
+    keys = _matrix_keys_in_runs_on(labels)
+    if keys and _runs_on_is_resolved_matrix_ref(labels):
+        return _matrix_keys_may_be_windows(job_dict, keys)
+    return True
 
 
 def _step_is_pwsh(step_shell: object, runs_on_windows: bool) -> bool:
