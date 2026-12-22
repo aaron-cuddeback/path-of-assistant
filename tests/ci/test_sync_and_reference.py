@@ -9,6 +9,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import ModuleType
 
@@ -503,82 +504,12 @@ def test_sync_data_acquires_lock_blocks_peer_and_rechecks_dirty_tree(
 
 
 
-_LOCK_HOLDER = (
-    "import importlib.util, sys\n"
-    "from pathlib import Path\n"
-    "script, lock_s = sys.argv[1:]\n"
-    "spec = importlib.util.spec_from_file_location('lock_hold', script)\n"
-    "assert spec is not None and spec.loader is not None\n"
-    "mod = importlib.util.module_from_spec(spec)\n"
-    "spec.loader.exec_module(mod)\n"
-    "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
-    "    sys.stdout.write('LOCKED\\n')\n"
-    "    sys.stdout.flush()\n"
-    "    sys.stdin.readline()\n"
-)
-_LOCK_PROBE = (
-    "import importlib.util, sys\n"
-    "from pathlib import Path\n"
-    "script, lock_s, timeout_s = sys.argv[1:]\n"
-    "spec = importlib.util.spec_from_file_location('lock_probe', script)\n"
-    "assert spec is not None and spec.loader is not None\n"
-    "mod = importlib.util.module_from_spec(spec)\n"
-    "spec.loader.exec_module(mod)\n"
-    "try:\n"
-    "    with mod._exclusive_file_lock(Path(lock_s), timeout_s=float(timeout_s)):\n"
-    "        raise SystemExit('acquired')\n"
-    "except TimeoutError as exc:\n"
-    "    sys.stderr.write(str(exc))\n"
-    "    raise SystemExit(2)\n"
-)
-_SYNC_RUNNER = (
-    "import importlib.util, sys\n"
-    "from pathlib import Path\n"
-    "script, fork_s, up_s = sys.argv[1:]\n"
-    "spec = importlib.util.spec_from_file_location('sd_run', script)\n"
-    "assert spec is not None and spec.loader is not None\n"
-    "mod = importlib.util.module_from_spec(spec)\n"
-    "spec.loader.exec_module(mod)\n"
-    "try:\n"
-    "    mod.sync_data(\n"
-    "        Path(fork_s),\n"
-    "        upstream_url=up_s,\n"
-    "        source_ref='main',\n"
-    "        dry_run=False,\n"
-    "        allow_dirty=False,\n"
-    "        update_reference=False,\n"
-    "    )\n"
-    "except RuntimeError as exc:\n"
-    "    sys.stderr.write(str(exc))\n"
-    "    raise SystemExit(1)\n"
-)
-
-
-def _start_lock_holder(script: Path, lock_path: Path) -> subprocess.Popen[str]:
-    holder = subprocess.Popen(
-        [sys.executable, "-c", _LOCK_HOLDER, str(script), str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "LOCKED"
-    return holder
-
-
-def _release_lock_holder(holder: subprocess.Popen[str]) -> None:
-    if holder.stdin is not None:
-        holder.stdin.write("\n")
-        holder.stdin.flush()
-        holder.stdin.close()
-    assert holder.wait(timeout=5) == 0
-
-
 def test_sync_data_waits_for_lock_then_rechecks_dirty_tree(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
     install_updater_policy: Callable[[Path], None],
+    held_exclusive_lock: Callable[[Path, Path], AbstractContextManager[subprocess.Popen[str]]],
+    sync_lock_runner: str,
 ) -> None:
     upstream = tmp_path / "upstream"
     fork = tmp_path / "fork"
@@ -595,21 +526,17 @@ def test_sync_data_waits_for_lock_then_rechecks_dirty_tree(
     _git(fork, "commit", "-m", "fork base")
     sd = load_script("sync_game_data")
     lock_path = sd._sync_lock_path(fork)
-    holder = _start_lock_holder(SYNC_DATA, lock_path)
-    waiter: subprocess.Popen[str] | None = None
-    try:
+    with held_exclusive_lock(SYNC_DATA, lock_path):
         waiter = subprocess.Popen(
-            [sys.executable, "-c", _SYNC_RUNNER, str(SYNC_DATA), str(fork), str(upstream)],
+            [sys.executable, "-c", sync_lock_runner, str(SYNC_DATA), str(fork), str(upstream)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        with pytest.raises(subprocess.TimeoutExpired):
-            waiter.wait(timeout=0.3)
+        assert waiter.stdout is not None
+        assert waiter.stdout.readline().strip() == "LOCKING"
+        assert waiter.poll() is None
         (fork / "backend" / "data" / "items.json").write_text('{"dirty": true}\n', encoding="utf-8")
-    finally:
-        _release_lock_holder(holder)
-    assert waiter is not None
     waiter_out, waiter_err = waiter.communicate(timeout=10)
     assert waiter.returncode == 1
     assert waiter_out == ""
@@ -617,24 +544,19 @@ def test_sync_data_waits_for_lock_then_rechecks_dirty_tree(
     assert (fork / "backend" / "data" / "items.json").read_text(encoding="utf-8") == '{"dirty": true}\n'
 
 
-def test_sync_posix_lock_times_out_when_held_past_timeout_s(tmp_path: Path) -> None:
+def test_sync_posix_lock_times_out_when_held_past_timeout_s(
+    tmp_path: Path,
+    held_exclusive_lock: Callable[[Path, Path], AbstractContextManager[subprocess.Popen[str]]],
+    probe_exclusive_lock: Callable[[Path, Path, float, float], subprocess.CompletedProcess[str]],
+) -> None:
     lock_path = tmp_path / "poa-sync-game-data.lock"
-    holder = _start_lock_holder(SYNC_DATA, lock_path)
     timed_out = False
     probe: subprocess.CompletedProcess[str] | None = None
-    try:
+    with held_exclusive_lock(SYNC_DATA, lock_path):
         try:
-            probe = subprocess.run(
-                [sys.executable, "-c", _LOCK_PROBE, str(SYNC_DATA), str(lock_path), "0.15"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
+            probe = probe_exclusive_lock(SYNC_DATA, lock_path, 0.15, 2.0)
         except subprocess.TimeoutExpired:
             timed_out = True
-    finally:
-        _release_lock_holder(holder)
     assert timed_out is False
     assert probe is not None
     assert probe.returncode == 2

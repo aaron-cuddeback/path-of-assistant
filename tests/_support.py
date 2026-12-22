@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
@@ -64,3 +67,109 @@ def make_release_stage(
             dst.write_bytes(data)
     monkeypatch.setattr(br, "DIST_DIR", tmp_path / "dist")
     return stage, br
+
+
+LOCK_HOLDER = (
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "script, lock_s = sys.argv[1:]\n"
+    "spec = importlib.util.spec_from_file_location('lock_hold', script)\n"
+    "assert spec is not None and spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
+    "    sys.stdout.write('LOCKED\\n')\n"
+    "    sys.stdout.flush()\n"
+    "    sys.stdin.readline()\n"
+)
+LOCK_PROBE = (
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "script, lock_s, timeout_s = sys.argv[1:]\n"
+    "spec = importlib.util.spec_from_file_location('lock_probe', script)\n"
+    "assert spec is not None and spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "try:\n"
+    "    with mod._exclusive_file_lock(Path(lock_s), timeout_s=float(timeout_s)):\n"
+    "        raise SystemExit('acquired')\n"
+    "except TimeoutError as exc:\n"
+    "    sys.stderr.write(str(exc))\n"
+    "    raise SystemExit(2)\n"
+)
+SYNC_RUNNER = (
+    "import importlib.util, sys\n"
+    "from collections.abc import Iterator\n"
+    "from contextlib import contextmanager\n"
+    "from pathlib import Path\n"
+    "script, fork_s, up_s = sys.argv[1:]\n"
+    "spec = importlib.util.spec_from_file_location('sd_run', script)\n"
+    "assert spec is not None and spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "orig_lock = mod._exclusive_file_lock\n"
+    "@contextmanager\n"
+    "def _signaled_lock(lock_path: Path, timeout_s: float = 30.0) -> Iterator[None]:\n"
+    "    sys.stdout.write('LOCKING\\n')\n"
+    "    sys.stdout.flush()\n"
+    "    with orig_lock(lock_path, timeout_s=timeout_s):\n"
+    "        yield\n"
+    "mod._exclusive_file_lock = _signaled_lock\n"
+    "try:\n"
+    "    mod.sync_data(\n"
+    "        Path(fork_s),\n"
+    "        upstream_url=up_s,\n"
+    "        source_ref='main',\n"
+    "        dry_run=False,\n"
+    "        allow_dirty=False,\n"
+    "        update_reference=False,\n"
+    "    )\n"
+    "except RuntimeError as exc:\n"
+    "    sys.stderr.write(str(exc))\n"
+    "    raise SystemExit(1)\n"
+)
+
+
+def start_lock_holder(script: Path, lock_path: Path) -> subprocess.Popen[str]:
+    holder = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER, str(script), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "LOCKED"
+    return holder
+
+
+def release_lock_holder(holder: subprocess.Popen[str]) -> None:
+    if holder.stdin is not None:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.stdin.close()
+    assert holder.wait(timeout=5) == 0
+
+
+@contextmanager
+def held_exclusive_lock(script: Path, lock_path: Path) -> Iterator[subprocess.Popen[str]]:
+    holder = start_lock_holder(script, lock_path)
+    try:
+        yield holder
+    finally:
+        release_lock_holder(holder)
+
+
+def probe_exclusive_lock(
+    script: Path,
+    lock_path: Path,
+    timeout_s: float,
+    watchdog_s: float,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", LOCK_PROBE, str(script), str(lock_path), str(timeout_s)],
+        capture_output=True,
+        text=True,
+        timeout=watchdog_s,
+        check=False,
+    )

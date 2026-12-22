@@ -1,8 +1,10 @@
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import ModuleType
 
@@ -83,6 +85,21 @@ def load_installer() -> Callable[[str], ModuleType]:
 @pytest.fixture
 def install_updater_policy() -> Callable[[Path], None]:
     return _SUPPORT.install_updater_policy
+
+
+@pytest.fixture
+def held_exclusive_lock() -> Callable[[Path, Path], AbstractContextManager[subprocess.Popen[str]]]:
+    return _SUPPORT.held_exclusive_lock
+
+
+@pytest.fixture
+def probe_exclusive_lock() -> Callable[[Path, Path, float, float], subprocess.CompletedProcess[str]]:
+    return _SUPPORT.probe_exclusive_lock
+
+
+@pytest.fixture
+def sync_lock_runner() -> str:
+    return _SUPPORT.SYNC_RUNNER
 
 
 @pytest.fixture
