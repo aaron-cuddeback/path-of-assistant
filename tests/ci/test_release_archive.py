@@ -412,3 +412,39 @@ def test_verify_archive_rejects_zip_unicode_extra_field_mismatch(
     matching_info.extra = struct.pack("<HH", 0x7075, len(ok_payload)) + ok_payload
     matching_zip = _make_zip(tmp_path / "matching_upath.zip", _base_zip_entries(), extra_infos=[(matching_info, b"x = 1\n")])
     assert br.verify_archive(matching_zip) == 5
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar"])
+def test_create_archive_handles_four_concurrent_processes(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]],
+    kind: str,
+) -> None:
+    stage, br = release_stage_factory(launch_sh=b"#!/bin/sh\necho ok\n")
+    dist_dir = br.DIST_DIR
+    worker = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "script, stage_s, dist_s, kind = sys.argv[1:]\n"
+        "spec = importlib.util.spec_from_file_location('br_conc', script)\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod.DIST_DIR = Path(dist_s)\n"
+        "out = mod.create_zip(Path(stage_s)) if kind == 'zip' else mod.create_tar_gz(Path(stage_s))\n"
+        "assert mod.verify_archive(out) == 4\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker, str(BUILD_SCRIPT), str(stage), str(dist_dir), kind],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [(p.communicate(), p.returncode) for p in procs]
+    for (out, err), rc in results:
+        assert rc == 0, f"concurrent {kind} worker failed rc={rc}: stdout={out!r} stderr={err!r}"
+    archive_path = dist_dir / (br.ZIP_NAME if kind == "zip" else br.TAR_NAME)
+    assert br.verify_archive(archive_path) == 4
+
