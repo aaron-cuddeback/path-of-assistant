@@ -1,19 +1,12 @@
 """Path of Building 2 calc worker (Windows & Linux/macOS via LuaJIT).
 
-Runs in its own process so a Lua error can never take the API server down.
-It loads the user's installed PoB2 (via its bundled ``lua51.dll`` on Windows, or
-system ``libluajit-5.1`` on Linux/macOS) through ``headless.lua`` once, then
-answers JSON-line requests on stdin:
-
-    {"op": "load", "xml": "<PathOfBuilding2>...</PathOfBuilding2>"}
-    {"op": "compare", "item": "Item Class: Bows\\n..."}
-    {"op": "equip", "item": "Item Class: Bows\\n...", "slot": "Weapon 1"}
-
-Every request gets exactly one JSON line back on stdout.
+Runs in its own sandboxed process so a Lua error or hostile PoB2 XML/Lua cannot
+access the network, parent secrets, or files outside the PoB2 install folder.
 """
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import ctypes.util
 import json
@@ -23,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 HEADLESS_LUA = Path(__file__).resolve().parent / "headless.lua"
+CAPABILITY_JAIL_LUA = Path(__file__).resolve().parent / "capability_jail.lua"
 LUA_GLOBALSINDEX = -10002
 
 _POSIX_LUAJIT_PATHS = (
@@ -46,6 +40,8 @@ _POSIX_LUAJIT_SONAMES = (
     "libluajit-5.1.dylib",
 )
 
+_LUA_CFUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
 
 def find_luajit_library(install_dir: Path | None = None) -> str | None:
     """Locate the LuaJIT 5.1 shared library for the current platform."""
@@ -56,9 +52,10 @@ def find_luajit_library(install_dir: Path | None = None) -> str | None:
                 return str(dll)
         return None
 
-    custom = os.environ.get("POB2_LUAJIT_LIB", "").strip()
-    if custom and Path(custom).is_file():
-        return custom
+    for env_name in ("POB2_LUAJIT_LIB", "POA_LUAJIT_LIB"):
+        custom = os.environ.get(env_name, "").strip()
+        if custom and Path(custom).is_file():
+            return custom
 
     for name in ("luajit-5.1", "luajit"):
         found = ctypes.util.find_library(name)
@@ -80,12 +77,13 @@ def find_luajit_library(install_dir: Path | None = None) -> str | None:
 
 
 class LuaJit:
-    def __init__(self, install_dir: Path) -> None:
+    def __init__(self, install_dir: Path, *, luajit_lib: str | None = None) -> None:
+        self._callbacks: list[object] = []
         if sys.platform == "win32":
             os.add_dll_directory(str(install_dir))
             lib = ctypes.CDLL(str(install_dir / "lua51.dll"))
         else:
-            lib_path = find_luajit_library(install_dir)
+            lib_path = luajit_lib or find_luajit_library(install_dir)
             if not lib_path:
                 raise RuntimeError(
                     "LuaJIT shared library (libluajit-5.1) was not found. "
@@ -101,7 +99,10 @@ class LuaJit:
         lib.lua_tolstring.restype = ctypes.c_char_p
         lib.lua_settop.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.lua_getfield.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
+        lib.lua_setfield.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
         lib.lua_pushlstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        lib.lua_pushboolean.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.lua_pushcclosure.argtypes = [ctypes.c_void_p, _LUA_CFUNC, ctypes.c_int]
         self.lib = lib
         self.state = lib.luaL_newstate()
         lib.luaL_openlibs(self.state)
@@ -110,6 +111,31 @@ class LuaJit:
         err = self.lib.lua_tolstring(self.state, -1, None)
         self.lib.lua_settop(self.state, 0)
         return err.decode("utf-8", errors="replace") if err else "unknown Lua error"
+
+    def register_path_checker(self, install_dir: Path) -> None:
+        """Expose _poa_check_path(rel) verifying realpath containment inside install_dir."""
+        root = install_dir.resolve()
+
+        def _check(state: ctypes.c_void_p) -> int:
+            raw = self.lib.lua_tolstring(state, 1, None)
+            allowed = False
+            if raw:
+                try:
+                    rel = raw.decode("utf-8")
+                    if rel and "\x00" not in rel and ".." not in rel.replace("\\", "/").split("/"):
+                        norm = rel.replace("\\", "/")
+                        if not norm.startswith("/") and not (len(norm) >= 2 and norm[1] == ":"):
+                            resolved = (root / norm).resolve(strict=False)
+                            allowed = resolved == root or resolved.is_relative_to(root)
+                except (OSError, ValueError, UnicodeDecodeError):
+                    allowed = False
+            self.lib.lua_pushboolean(state, 1 if allowed else 0)
+            return 1
+
+        cb = _LUA_CFUNC(_check)
+        self._callbacks.append(cb)
+        self.lib.lua_pushcclosure(self.state, cb, 0)
+        self.lib.lua_setfield(self.state, LUA_GLOBALSINDEX, b"_poa_check_path")
 
     def run(self, code: str) -> None:
         data = code.encode("utf-8")
@@ -143,11 +169,11 @@ def _ascii_path(path: Path) -> str | None:
     return None
 
 
-def _user_path() -> str:
-    """A fixed scratch folder for PoB2's user files, so the real Settings.xml is never touched."""
-    folder = Path(tempfile.gettempdir()) / "path-of-assistant-pob2"
+def _user_path(explicit_dir: Path | None = None) -> str:
+    """A throwaway scratch folder for PoB2's user files, so real Settings.xml is never touched."""
+    folder = explicit_dir or (Path(tempfile.gettempdir()) / "path-of-assistant-pob2")
     try:
-        folder.mkdir(exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
     except OSError:
         return ""
     if sys.platform != "win32":
@@ -156,11 +182,11 @@ def _user_path() -> str:
     return (ascii_folder.replace("\\", "/") + "/") if ascii_folder else ""
 
 
-def boot(install_dir: Path) -> LuaJit:
-    # PoB2 loads Data/, Modules/ and its C modules relative to its own folder, so every
-    # path Lua sees is relative to the install (safe even with non-ASCII user names).
+def boot(install_dir: Path, *, luajit_lib: str | None = None, user_dir: Path | None = None) -> LuaJit:
     os.chdir(install_dir)
-    lua = LuaJit(install_dir)
+    lua = LuaJit(install_dir, luajit_lib=luajit_lib) if luajit_lib is not None else LuaJit(install_dir)
+    if hasattr(lua, "register_path_checker"):
+        lua.register_path_checker(install_dir)
     if sys.platform == "win32":
         cpath_prefix = "./?.dll;"
     else:
@@ -169,10 +195,10 @@ def boot(install_dir: Path) -> LuaJit:
         'package.path = "lua/?.lua;lua/?/init.lua;runtime/lua/?.lua;runtime/lua/?/init.lua;'
         '../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path\n'
         f'package.cpath = "{cpath_prefix}" .. package.cpath\n'
-        f"POA_USER_PATH = [[{_user_path()}]]\n"
+        f"POA_USER_PATH = [[{_user_path(user_dir)}]]\n"
     )
-    # Load our wrapper from memory instead of dofile(<absolute path>) for the same reason.
     lua.run(HEADLESS_LUA.read_text(encoding="utf-8"))
+    lua.run(CAPABILITY_JAIL_LUA.read_text(encoding="utf-8"))
     return lua
 
 
@@ -182,11 +208,14 @@ def _reply(payload: dict) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        _reply({"ok": False, "error": "usage: worker.py <PoB2 install dir>"})
-        return 2
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("install_dir")
+    parser.add_argument("--luajit-lib", default=None)
+    parser.add_argument("--user-dir", default=None)
+    args = parser.parse_args()
     try:
-        lua = boot(Path(sys.argv[1]))
+        user_dir = Path(args.user_dir) if args.user_dir else None
+        lua = boot(Path(args.install_dir), luajit_lib=args.luajit_lib, user_dir=user_dir)
     except Exception as exc:  # noqa: BLE001 - report any boot failure to the parent
         _reply({"ok": False, "ready": False, "error": f"PoB2 failed to start: {exc}"})
         return 1

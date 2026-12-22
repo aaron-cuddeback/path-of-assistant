@@ -155,32 +155,3 @@ def close_windows_job_object(job_handle: int | None) -> None:
     kernel32 = getattr(ctypes, "windll", None)
     if kernel32 is not None:
         kernel32.kernel32.CloseHandle(job_handle)
-
-
-def spawn_sandboxed_worker(
-    python_exe: str,
-    worker_args: Sequence[str],
-    *,
-    cwd: str,
-) -> tuple[subprocess.Popen[str], int | None]:
-    """Spawn worker.py under OS isolation and fail closed if sandbox setup fails."""
-    spec = sandbox_spawn_spec(python_exe, worker_args)
-    proc = subprocess.Popen(
-        spec.cmd,
-        cwd=cwd,
-        env=spec.env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=spec.creationflags,
-        preexec_fn=spec.preexec_fn,
-    )
-    try:
-        job_handle = attach_windows_job_object(proc)
-    except PobSandboxUnavailableError:
-        proc.kill()
-        raise
-    return proc, job_handle
