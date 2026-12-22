@@ -377,6 +377,12 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("python_paren_git_string_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'print((\"git\"))'\n", True, ""),
         ("git_config_set_user_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config set user.name bot\n", True, ""),
         ("git_config_file_user_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config --file .git/config user.name bot\n", True, ""),
+        ("git_config_get_flag_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config --get user.name\n", True, ""),
+        ("git_config_get_subcommand_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config get user.name\n", True, ""),
+        ("git_helper_unresolved_var_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash \"$SCRIPT\"\n", False, "disallowed helper script path"),
+        ("git_helper_glob_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash *.sh\n", False, "disallowed helper script path"),
+        ("git_helper_outside_repo_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash ../outside.sh\n", False, "disallowed helper script outside repository"),
+        ("git_helper_absolute_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash /tmp/f11_outside.sh\n", False, "disallowed helper script outside repository"),
         ("git_config_expanded_var_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          k=alias.pwn\n          git config \"$k\" '!true'\n", False, "disallowed git alias configuration"),
         ("git_config_expanded_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config $(printf alias.pwn) '!true'\n", False, "disallowed git alias configuration"),
         ("git_config_diff_external_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config diff.external ./mask-diff.sh\n", False, "disallowed git alias configuration"),
@@ -882,3 +888,31 @@ def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_
     assert rc == 1, f"{case_id} expected rc == 1, got {rc}\n{out}"
     assert "FAIL F11_ci_no_exit_masking" in out, f"{case_id} missing F11 failure:\n{out}"
     assert "FITNESS_PASSED" not in out
+
+
+def test_f11_unreadable_helper_script_fails_fitness(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - run: bash .github/secret.sh\n",
+        encoding="utf-8",
+    )
+    helper = tmp_path / ".github" / "secret.sh"
+    helper.write_text("git pwn\n", encoding="utf-8")
+    helper.chmod(0o000)
+    try:
+        helper.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    else:
+        helper.chmod(0o644)
+        raise AssertionError("helper remained readable after chmod 0")
+    try:
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    finally:
+        helper.chmod(0o644)
+    assert err is not None and "disallowed unreadable helper script" in err, err
