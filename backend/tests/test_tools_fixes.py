@@ -176,3 +176,94 @@ def test_cli_tree_search_rejects_an_unknown_class_origin(monkeypatch, capsys):
     assert "results" not in out
     ok = _run_cli(monkeypatch, capsys, "tree-search", "--query", "Chaos Inoculation", "--class-origin", "witch", "--limit", "1")
     assert "error" not in ok and ok["results"][0]["points_from_start"] > 0
+
+
+class _CacheHit:
+    def __init__(self, value):
+        self.value = value
+
+    def make_key(self, *parts):
+        return ":".join(str(part) for part in parts)
+
+    async def get(self, _key):
+        return self.value
+
+    async def set(self, _key, _value):
+        return None
+
+
+class _JsonClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def get(self, url, params=None):
+        self.calls += 1
+        request = httpx.Request("GET", url, params=params)
+        return httpx.Response(200, json=self.payload, request=request)
+
+
+def test_wiki_search_ignores_non_object_cache_hit(monkeypatch):
+    client = _JsonClient({"query": {"search": [{"title": "Spark", "snippet": "a skill"}]}})
+    monkeypatch.setattr(wiki, "cache", _CacheHit(["not-an-object"]))
+    monkeypatch.setattr(wiki.httpx, "AsyncClient", lambda *_args, **_kwargs: client)
+
+    result = asyncio.run(wiki.search_poe2_wiki("Spark"))
+
+    assert client.calls == 1
+    assert result["cached"] is False
+    assert result["query"] == "Spark"
+    assert result["results"][0]["title"] == "Spark"
+
+
+def test_wiki_page_ignores_non_object_cache_hit(monkeypatch):
+    client = _JsonClient({"parse": {"title": "Spark", "text": "<p>Spark</p>"}})
+    monkeypatch.setattr(wiki, "cache", _CacheHit("cached"))
+    monkeypatch.setattr(wiki.httpx, "AsyncClient", lambda *_args, **_kwargs: client)
+
+    result = asyncio.run(wiki.get_poe2_wiki_page("Spark"))
+
+    assert client.calls == 1
+    assert result["cached"] is False
+    assert result["title"] == "Spark"
+    assert "Spark" in result["content"]
+
+
+def test_cargo_cache_requires_list_of_objects(monkeypatch):
+    client = _JsonClient({"cargoquery": [{"title": {"title": "Spark"}}]})
+    monkeypatch.setattr(wiki.httpx, "AsyncClient", lambda *_args, **_kwargs: client)
+
+    monkeypatch.setattr(wiki, "cache", _CacheHit(["row"]))
+    fetched = asyncio.run(wiki._run_cargo_query("items", "name", "", cache_ns="cargo_items"))
+    assert client.calls == 1
+    assert fetched == [{"title": "Spark"}]
+
+    client.calls = 0
+    monkeypatch.setattr(wiki, "cache", _CacheHit([{"title": "Spark"}]))
+    cached = asyncio.run(wiki._run_cargo_query("items", "name", "", cache_ns="cargo_items"))
+    assert client.calls == 0
+    assert cached == [{"title": "Spark"}]
+
+
+def test_mobalytics_ignores_non_object_cache_hit(monkeypatch):
+    html = (
+        '<script>window.__PRELOADED_STATE__ = {"poe2State":{"apollo":{"graphqlV2":{"queries":[]}}}};</script>'
+    )
+    seen = _mobalytics_answers(monkeypatch, httpx.Response(200, text=html))
+    monkeypatch.setattr(mobalytics_parser, "cache", _CacheHit(["not-an-object"]))
+    monkeypatch.setattr(
+        mobalytics_parser,
+        "parse_mobalytics_html",
+        lambda _html, url: {"url": url, "name": "Fresh"},
+    )
+
+    result = asyncio.run(mobalytics_parser.fetch_and_parse_mobalytics_build(URL))
+
+    assert len(seen) == 1
+    assert result == {"url": URL, "name": "Fresh", "cached": False}

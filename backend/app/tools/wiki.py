@@ -7,9 +7,13 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from app.cache import cache
 from app.config import get_settings
+
+_JSON_OBJECT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+_JSON_ROWS_ADAPTER: TypeAdapter[list[dict[str, JsonValue]]] = TypeAdapter(list[dict[str, JsonValue]])
 
 WIKI_API_URL = "https://www.poe2wiki.net/w/api.php"
 WIKI_PAGE_BASE = "https://www.poe2wiki.net/wiki/"
@@ -132,9 +136,13 @@ async def search_poe2_wiki(query: str, limit: int = 5) -> dict[str, Any]:
     cache_key = cache.make_key("wiki_search", f"{clean_query.lower()}:{limit}")
     cached = await cache.get(cache_key)
     if isinstance(cached, dict):
-        hit: dict[str, Any] = {key: value for key, value in cached.items()}
-        hit["cached"] = True
-        return hit
+        try:
+            hit = _JSON_OBJECT_ADAPTER.validate_python(cached)
+        except ValidationError:
+            hit = None
+        if hit is not None:
+            hit["cached"] = True
+            return hit
 
     params = {
         "action": "query",
@@ -182,9 +190,13 @@ async def get_poe2_wiki_page(title: str) -> dict[str, Any]:
     cache_key = cache.make_key("wiki_page_v2", clean_title.lower())
     cached = await cache.get(cache_key)
     if isinstance(cached, dict):
-        hit: dict[str, Any] = {key: value for key, value in cached.items()}
-        hit["cached"] = True
-        return hit
+        try:
+            hit = _JSON_OBJECT_ADAPTER.validate_python(cached)
+        except ValidationError:
+            hit = None
+        if hit is not None:
+            hit["cached"] = True
+            return hit
 
     params = {
         "action": "parse",
@@ -261,16 +273,10 @@ async def _run_cargo_query(
     cache_key = cache.make_key(cache_ns, f"{tables}|{fields}|{where}|{limit}")
     cached = await cache.get(cache_key)
     if isinstance(cached, list):
-        rows: list[dict[str, Any]] = []
-        valid = True
-        for item in cached:
-            if not isinstance(item, dict):
-                valid = False
-                break
-            row: dict[str, Any] = {key: value for key, value in item.items()}
-            rows.append(row)
-        if valid:
-            return rows
+        try:
+            return _JSON_ROWS_ADAPTER.validate_python(cached)
+        except ValidationError:
+            pass
 
     params: dict[str, Any] = {
         "action": "cargoquery",

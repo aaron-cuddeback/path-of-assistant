@@ -62,12 +62,12 @@ Total tracked files `253`.
 | `buymeacoffee.com` | link-or-metadata | `frontend/src/lib/settings.ts:56` |
 | `generativelanguage.googleapis.com` | active-api | `backend/app/ai/mcp_chat.py:28` |
 | `github.com` | link-or-metadata | `backend/app/tools/trade.py:52`, `frontend/src/lib/settings.ts:55` |
-| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:55`, `frontend/src/components/MobalyticsPanel.tsx:117` |
+| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:58`, `frontend/src/components/MobalyticsPanel.tsx:117` |
 | `pastebin.com` | link-or-metadata | `backend/app/pob_parser.py:118` |
 | `pobb.in` | link-or-metadata | `backend/app/pob_parser.py:113` |
-| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:17` |
+| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:21` |
 | `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:935` |
-| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1767`, `backend/app/pob_parser.py:26`, `backend/app/tools/wiki.py:14`, `backend/app/tools/wiki.py:15` |
+| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1767`, `backend/app/pob_parser.py:26`, `backend/app/tools/wiki.py:18`, `backend/app/tools/wiki.py:19` |
 
 ## Release archive exclusions and protected paths
 

@@ -7,9 +7,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from app.cache import cache
 from app.passive_tree import get_passive_tree
+
+_JSON_OBJECT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 logger = logging.getLogger(__name__)
 
@@ -360,9 +363,13 @@ async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, Any]:
     cache_key = cache.make_key("moba_build_v1", validated_url)
     cached = await cache.get(cache_key)
     if isinstance(cached, dict):
-        hit: dict[str, Any] = {key: value for key, value in cached.items()}
-        hit["cached"] = True
-        return hit
+        try:
+            hit = _JSON_OBJECT_ADAPTER.validate_python(cached)
+        except ValidationError:
+            hit = None
+        if hit is not None:
+            hit["cached"] = True
+            return hit
 
     async with httpx.AsyncClient(
         timeout=30.0,

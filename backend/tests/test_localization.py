@@ -121,3 +121,67 @@ def test_item_text_loaders_reject_non_object_json(tmp_path: Path, monkeypatch: p
         load_reverse_table.cache_clear()
         _load_passive_text_file.cache_clear()
         _load_gem_text_file.cache_clear()
+
+
+def test_item_text_table_drops_invalid_nested_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import item_text_table as tables
+
+    (tmp_path / "item_text_turkish.json").write_text(
+        '{"language": 1, "stats": "nope", "item_classes": []}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tables, "DATA_DIR", tmp_path)
+    load_table.cache_clear()
+    try:
+        table = load_table("turkish")
+        assert table is not None
+        assert table.language == ""
+        assert table.templates == []
+        assert table.item_classes == {}
+    finally:
+        load_table.cache_clear()
+
+
+def test_passive_table_drops_invalid_nested_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import item_text_table as tables
+
+    (tmp_path / "passive_text.json").write_text(
+        '{"tr": {"names": [], "stats": "nope"}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tables, "DATA_DIR", tmp_path)
+    load_passive_table.cache_clear()
+    load_reverse_table.cache_clear()
+    _load_passive_text_file.cache_clear()
+    try:
+        table = load_passive_table("tr")
+        assert table is not None
+        assert table.names == {}
+        assert table.templates == []
+    finally:
+        load_passive_table.cache_clear()
+        load_reverse_table.cache_clear()
+        _load_passive_text_file.cache_clear()
+
+
+def test_gem_table_drops_invalid_nested_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import item_text_table as tables
+
+    (tmp_path / "gem_text.json").write_text(
+        '{"tr": {"names": [], "descriptions": "nope", "stats": {}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tables, "DATA_DIR", tmp_path)
+    load_gem_table.cache_clear()
+    load_reverse_table.cache_clear()
+    _load_gem_text_file.cache_clear()
+    try:
+        table = load_gem_table("tr")
+        assert table is not None
+        assert table.names == {}
+        assert table.descriptions == {}
+        assert table.templates == []
+    finally:
+        load_gem_table.cache_clear()
+        load_reverse_table.cache_clear()
+        _load_gem_text_file.cache_clear()
