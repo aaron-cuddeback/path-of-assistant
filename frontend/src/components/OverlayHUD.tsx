@@ -1,5 +1,7 @@
 "use client";
 
+import { connectOverlayEvents } from "@/lib/sse";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -383,9 +385,8 @@ export default function OverlayHUD() {
 
   // Live SSE subscription for clipboard item compares, Client.txt zone/level updates, and global hotkeys
   useEffect(() => {
-    const es = new EventSource(getOverlayEventsUrl());
-
-    es.onmessage = (ev) => {
+    const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
+      const ev = { data: rawData };
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "connected") {
@@ -433,7 +434,7 @@ export default function OverlayHUD() {
       } catch {
         // Ignore malformed keepalive frames
       }
-    };
+    });
 
     return () => {
       es.close();

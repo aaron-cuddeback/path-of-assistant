@@ -1,3 +1,4 @@
+import { authFetch } from "./auth";
 // Choices saved by the backend (backend/data/app_settings.json), so they survive restarts and
 // are seen by the CLI tool and the MCP server too.
 
@@ -40,7 +41,7 @@ async function readError(res: Response, fallback: string): Promise<string> {
 }
 
 export async function getAppSettings(): Promise<AppSettings> {
-  const res = await fetch(`${API_BASE}/api/settings`);
+  const res = await authFetch(`${API_BASE}/api/settings`);
   if (!res.ok) throw new Error(await readError(res, "Could not load settings."));
   return res.json();
 }
@@ -72,7 +73,7 @@ export interface UpdateResult {
 
 export async function checkForUpdates(force = false): Promise<UpdateStatus> {
   try {
-    const res = await fetch(`${API_BASE}/api/update/status${force ? "?force=true" : ""}`);
+    const res = await authFetch(`${API_BASE}/api/update/status${force ? "?force=true" : ""}`);
     if (!res.ok) throw new Error(await readError(res, "Could not check for updates."));
     return res.json();
   } catch (err) {
@@ -87,13 +88,13 @@ export async function checkForUpdates(force = false): Promise<UpdateStatus> {
 }
 
 export async function runAppUpdate(): Promise<UpdateResult> {
-  const res = await fetch(`${API_BASE}/api/update`, { method: "POST" });
+  const res = await authFetch(`${API_BASE}/api/update`, { method: "POST" });
   if (!res.ok) throw new Error(await readError(res, "Update failed."));
   return res.json();
 }
 
 export async function restartApp(): Promise<{ restarting: boolean; target_version: string | null }> {
-  const res = await fetch(`${API_BASE}/api/update/restart`, { method: "POST" });
+  const res = await authFetch(`${API_BASE}/api/update/restart`, { method: "POST" });
   if (!res.ok) throw new Error(await readError(res, "Could not restart Path of Assistant."));
   return res.json();
 }
@@ -135,7 +136,7 @@ export function notifyUpdateOnClose(): void {
     if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
       if (navigator.sendBeacon(url)) return;
     }
-    void fetch(url, { method: "POST", keepalive: true });
+    void authFetch(url, { method: "POST", keepalive: true });
   } catch {
     // Best-effort during page unload
   }
@@ -192,7 +193,7 @@ export async function waitForServerRestart(
   await new Promise((resolve) => setTimeout(resolve, 1500));
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${API_BASE}/api/health`, { cache: "no-store" });
+      const res = await authFetch(`${API_BASE}/api/health`, { cache: "no-store" });
       if (res.ok) {
         const body = (await res.json()) as { version?: string };
         const switchedVersion =
@@ -212,7 +213,7 @@ export async function waitForServerRestart(
 }
 
 async function saveSettings(patch: Record<string, unknown>): Promise<AppSettings> {
-  const res = await fetch(`${API_BASE}/api/settings`, {
+  const res = await authFetch(`${API_BASE}/api/settings`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),

@@ -1,3 +1,4 @@
+import { authFetch } from "./auth";
 export type ModelMode = "auto" | "fast" | "deep";
 export type SourcesMode = "wiki_only" | "full";
 
@@ -7,7 +8,7 @@ export interface ModelOption {
 }
 
 export async function fetchAvailableModels(cli: string): Promise<{ models: ModelOption[] }> {
-  const res = await fetch(`${API_BASE}/api/models?cli=${encodeURIComponent(cli)}`);
+  const res = await authFetch(`${API_BASE}/api/models?cli=${encodeURIComponent(cli)}`);
   if (!res.ok) {
     throw new Error(`Failed to fetch models (${res.status})`);
   }
@@ -286,7 +287,7 @@ const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "";
 
 export async function listSessions(): Promise<SessionSummary[]> {
-  const res = await fetch(`${API_BASE}/api/sessions`);
+  const res = await authFetch(`${API_BASE}/api/sessions`);
   if (!res.ok) throw new Error(`Failed to list sessions (${res.status})`);
   const data = await res.json();
   return data.sessions || [];
@@ -298,7 +299,7 @@ export async function createSession(
   env_key = "general",
   env_title = "General"
 ): Promise<SessionDetail> {
-  const res = await fetch(`${API_BASE}/api/sessions`, {
+  const res = await authFetch(`${API_BASE}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title, character_memory, env_key, env_title }),
@@ -308,7 +309,7 @@ export async function createSession(
 }
 
 export async function getSession(sessionId: string): Promise<SessionDetail> {
-  const res = await fetch(`${API_BASE}/api/sessions/${sessionId}`);
+  const res = await authFetch(`${API_BASE}/api/sessions/${sessionId}`);
   if (!res.ok) throw new Error(`Failed to load session (${res.status})`);
   return res.json();
 }
@@ -317,7 +318,7 @@ export async function updateSession(
   sessionId: string,
   patch: { title?: string; character_memory?: CharacterMemory }
 ): Promise<SessionDetail> {
-  const res = await fetch(`${API_BASE}/api/sessions/${sessionId}`, {
+  const res = await authFetch(`${API_BASE}/api/sessions/${sessionId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -327,14 +328,14 @@ export async function updateSession(
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/sessions/${sessionId}`, {
+  const res = await authFetch(`${API_BASE}/api/sessions/${sessionId}`, {
     method: "DELETE",
   });
   if (!res.ok) throw new Error(`Failed to delete session (${res.status})`);
 }
 
 export async function parsePoE2Items(rawText: string): Promise<ParsedPoEItem[]> {
-  const res = await fetch(`${API_BASE}/api/parse-item`, {
+  const res = await authFetch(`${API_BASE}/api/parse-item`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ raw_text: rawText }),
@@ -353,7 +354,7 @@ export async function getPassiveTreeLayout(
 ): Promise<TreeLayoutData> {
   const params = new URLSearchParams({ class_name: className, ascendancy });
   if (lang && lang !== "en") params.set("lang", lang);
-  const res = await fetch(`${API_BASE}/api/passive-tree/layout?${params}`);
+  const res = await authFetch(`${API_BASE}/api/passive-tree/layout?${params}`);
   if (!res.ok) throw new Error(`Failed to load passive tree layout (${res.status})`);
   return res.json();
 }
@@ -366,7 +367,7 @@ export async function localizeGameText(
   if (!lang || lang === "en" || (names.length === 0 && stats.length === 0)) {
     return { names: {}, stats: {} };
   }
-  const res = await fetch(`${API_BASE}/api/i18n/localize`, {
+  const res = await authFetch(`${API_BASE}/api/i18n/localize`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ lang, names, stats }),
@@ -380,7 +381,7 @@ export async function getGemDetails(
   lang = "en"
 ): Promise<Record<string, GemDetail>> {
   if (names.length === 0) return {};
-  const res = await fetch(`${API_BASE}/api/gems/details`, {
+  const res = await authFetch(`${API_BASE}/api/gems/details`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ names, lang }),
@@ -394,7 +395,7 @@ export async function syncLocalPoB2Build(
   sessionId?: string | null,
   filePath?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await fetch(`${API_BASE}/api/pob/sync-local`, {
+  const res = await authFetch(`${API_BASE}/api/pob/sync-local`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId || null, file_path: filePath || null }),
@@ -410,7 +411,7 @@ export async function importPoB2Build(
   codeOrUrl: string,
   sessionId?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await fetch(`${API_BASE}/api/pob/import`, {
+  const res = await authFetch(`${API_BASE}/api/pob/import`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code_or_url: codeOrUrl, session_id: sessionId || null }),
@@ -426,7 +427,7 @@ export async function parseMobalyticsBuild(
   url: string,
   sessionId?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await fetch(`${API_BASE}/api/mobalytics/parse`, {
+  const res = await authFetch(`${API_BASE}/api/mobalytics/parse`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url, session_id: sessionId || null }),
@@ -440,7 +441,7 @@ export async function parseMobalyticsBuild(
 
 /** End a turn on the server. Aborting the stream alone leaves it running so its reply is saved. */
 export async function stopChatTurn(turnId: string): Promise<void> {
-  await fetch(`${API_BASE}/api/chat/stop/${encodeURIComponent(turnId)}`, { method: "POST" }).catch(
+  await authFetch(`${API_BASE}/api/chat/stop/${encodeURIComponent(turnId)}`, { method: "POST" }).catch(
     () => {}
   );
 }
@@ -457,7 +458,7 @@ export async function streamChat(
   images?: string[],
   turnId?: string
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/chat`, {
+  const res = await authFetch(`${API_BASE}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -693,7 +694,7 @@ export async function getOverlayState(
   sessionId?: string | null
 ): Promise<OverlayStateResponse> {
   const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
-  const res = await fetch(`${API_BASE}/api/overlay/state${qs}`);
+  const res = await authFetch(`${API_BASE}/api/overlay/state${qs}`);
   if (!res.ok) throw new Error(`Failed to fetch overlay state (${res.status})`);
   return res.json();
 }
@@ -706,7 +707,7 @@ export async function compareOverlayItem(
     source?: "manual" | "clipboard" | "hotkey";
   }
 ): Promise<{ session_id: string | null; comparison: OverlayComparisonResult }> {
-  const res = await fetch(`${API_BASE}/api/overlay/compare-item`, {
+  const res = await authFetch(`${API_BASE}/api/overlay/compare-item`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -742,7 +743,7 @@ async function postLocalChange(
   body: Record<string, unknown>,
   fallback: string
 ): Promise<OverlayLocalChangeResponse> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await authFetch(`${API_BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -783,7 +784,7 @@ export async function undoOverlayLocalChanges(
 }
 
 export async function clearOverlayComparison(): Promise<void> {
-  await fetch(`${API_BASE}/api/overlay/clear-comparison`, { method: "POST" });
+  await authFetch(`${API_BASE}/api/overlay/clear-comparison`, { method: "POST" });
 }
 
 export async function updateOverlayConfig(patch: {
@@ -793,7 +794,7 @@ export async function updateOverlayConfig(patch: {
   opacity?: number;
   click_through?: boolean;
 }): Promise<{ preferences: OverlayPreferences; client_log: ClientLogState }> {
-  const res = await fetch(`${API_BASE}/api/overlay/config`, {
+  const res = await authFetch(`${API_BASE}/api/overlay/config`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -814,7 +815,7 @@ export async function sendOverlayCommand(
   command: "set_drawer_key" | "reset_drawer_key" | "quit",
   payload?: Record<string, unknown>
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/overlay/command`, {
+  const res = await authFetch(`${API_BASE}/api/overlay/command`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command, payload: payload ?? null }),
@@ -862,7 +863,7 @@ export async function launchInGameOverlay(): Promise<{
   already_running: boolean;
   message: string;
 }> {
-  const res = await fetch(`${API_BASE}/api/overlay/launch`, {
+  const res = await authFetch(`${API_BASE}/api/overlay/launch`, {
     method: "POST",
   });
   if (!res.ok) {
@@ -909,7 +910,7 @@ export interface ItemUpgrade {
 }
 
 async function postItemCheck(path: string, body: object) {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await authFetch(`${API_BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -934,7 +935,7 @@ export async function openTradeLink(e: { preventDefault: () => void }, url: stri
   if (!url?.startsWith("https://www.pathofexile.com/trade2/")) return;
   e.preventDefault();
   try {
-    const res = await fetch(`${API_BASE}/api/open-trade-link`, {
+    const res = await authFetch(`${API_BASE}/api/open-trade-link`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
@@ -980,7 +981,7 @@ export interface BuildGuide {
 }
 
 async function guideRequest(query: string, init?: RequestInit): Promise<BuildGuide | null> {
-  const res = await fetch(`${API_BASE}/api/build-guide${query}`, init);
+  const res = await authFetch(`${API_BASE}/api/build-guide${query}`, init);
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     throw new Error(typeof body?.detail === "string" ? body.detail : `Could not read the guide (${res.status})`);

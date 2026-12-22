@@ -1,5 +1,7 @@
 "use client";
 
+import { connectOverlayEvents } from "@/lib/sse";
+
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
@@ -537,8 +539,8 @@ export default function ChatInterface() {
   }, [activeSessionId]);
 
   useEffect(() => {
-    const es = new EventSource(getOverlayEventsUrl());
-    es.onmessage = (ev) => {
+    const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
+      const ev = { data: rawData };
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "client_log" && msg.payload) {
@@ -559,7 +561,7 @@ export default function ChatInterface() {
       } catch {
         // not JSON (keep-alive comment): ignore
       }
-    };
+    });
     return () => es.close();
   }, []);
 
