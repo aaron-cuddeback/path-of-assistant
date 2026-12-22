@@ -79,10 +79,14 @@ Total tracked files `248`.
 - `.github/`
 - `.playwright-mcp/`
 - `.quarantine/`
+- `backend/tests/`
 - `dist/`
 - `docs/`
 - `drafts/`
+- `policy/`
 - `promo/`
+- `scripts/`
+- `tests/`
 
 ### Protected updater paths (`backend/app/updater.py`)
 

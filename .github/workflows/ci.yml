@@ -56,14 +56,17 @@ jobs:
       - name: Enforce diagnostic baseline ratchet
         run: python scripts/check_diagnostic_ratchet.py --check --python "$(which python)"
 
-      - name: Allow unprivileged user namespaces for sandbox test on Ubuntu 24.04
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Verify fail-closed sandbox defaults under unmodified Ubuntu AppArmor
+        run: python -m pytest -v -rs backend/tests/test_pob_sandbox.py -k "fails_closed or portability or direct_unsandboxed"
+
+      - name: Enable unprivileged user namespaces for full sandbox test suite
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run backend test suite
-        run: python -m pytest -q backend/tests
+        run: python -m pytest -q -rs backend/tests
 
       - name: Run security, characterization, differential, and CI mutation suites
-        run: python -m pytest -v tests/security tests/characterization tests/differential tests/ci
+        run: python -m pytest -v -rs tests/security tests/characterization tests/differential tests/ci
 
   windows:
     runs-on: windows-latest
@@ -110,14 +113,14 @@ jobs:
 
       - name: Run backend tests on Windows
         shell: pwsh
-        run: python -m pytest -q backend/tests
+        run: python -m pytest -q -rs backend/tests
 
       - name: Run security and CI suites on Windows
         shell: pwsh
-        run: python -m pytest -v tests/security tests/ci
+        run: python -m pytest -v -rs tests/security tests/ci
 
-      - name: Smoke-test Windows zip bundle exclusions
+      - name: Smoke-test Windows zip bundle exclusions and allowlist
         shell: pwsh
         run: |
           python installer/build_release.py --platform windows
-          python -c "import zipfile; z=zipfile.ZipFile('dist/PathOfAssistant-win.zip'); names=z.namelist(); bad=[n for n in names if any(t in n for t in ('.quarantine/', '.agents/', '.claude/', 'CLAUDE.md', 'AGENTS.md', 'server_token'))]; assert not bad, bad; print('WIN_ZIP_EXCLUSIONS=OK', len(names))"
+          python -c "import sys, zipfile; sys.path.insert(0, 'scripts'); import fitness_checks as fc; z=zipfile.ZipFile('dist/PathOfAssistant-win.zip'); names=z.namelist(); bad_excl=[n for n in names if any(t in n for t in ('.quarantine/', '.agents/', '.claude/', 'CLAUDE.md', 'AGENTS.md', 'server_token', '/tests/', '/backend/tests/', '/scripts/', '/policy/', 'pyproject.toml', '.gitattributes'))]; assert not bad_excl, bad_excl; rels=[n.split('/', 1)[1] for n in names if '/' in n]; bad_allow=[r for r in rels if r not in fc.ALLOWED_RELEASE_EXACT and not any(r.startswith(p) for p in fc.ALLOWED_RELEASE_PREFIXES)]; assert not bad_allow, bad_allow; print('WIN_ZIP_ALLOWLIST=OK', len(names))"

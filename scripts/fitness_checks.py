@@ -221,12 +221,60 @@ def _check_f07_trojan_source_bidi(root: Path) -> str | None:
     return None
 
 
+ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (
+    "assets/",
+    "backend/app/",
+    "backend/data/",
+    "backend/evals/",
+    "backend/scripts/",
+    "frontend/",
+    "installer/",
+)
+ALLOWED_RELEASE_EXACT: frozenset[str] = frozenset(
+    {
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "LOCAL-AI-GUIDE.md",
+        "README.md",
+        "SECURITY.md",
+        "SETUP.md",
+        "backend/.env.example",
+        "backend/Dockerfile",
+        "backend/mcp_server.py",
+        "backend/overlay_app.py",
+        "backend/pytest.ini",
+        "backend/requirements.lock.txt",
+        "backend/requirements.txt",
+        "launch_app.ps1",
+        "launch_app.sh",
+        "launch_app.vbs",
+        "launch_overlay.ps1",
+        "launch_overlay.vbs",
+        "mcp-setup.md",
+        "stop_app.ps1",
+        "stop_app.sh",
+    }
+)
+
+
 def _check_f08_release_exclusions(root: Path) -> str | None:
     build_py = root / "installer" / "build_release.py"
     if not build_py.is_file():
         return "missing installer/build_release.py"
     src = _read(build_py)
-    for req in (".quarantine/", ".agents/", ".claude/", "CLAUDE.md", "AGENTS.md", "backend/data/server_token"):
+    for req in (
+        ".quarantine/",
+        ".agents/",
+        ".claude/",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "backend/data/server_token",
+        '"tests/"',
+        '"backend/tests/"',
+        '"scripts/"',
+        '"policy/"',
+    ):
         if req not in src:
             return f"installer/build_release.py missing exclusion entry {req!r}"
     # Dynamically verify _should_include_tracked on HEAD (when backend/app/updater.py is loadable).
@@ -253,10 +301,22 @@ def _check_f08_release_exclusions(root: Path) -> str | None:
             "backend/data/server_token",
             "backend/data/app_settings.json",
             "backend/.env",
+            "tests/security/test_exploits.py",
+            "backend/tests/test_pob_sandbox.py",
+            "scripts/fitness_checks.py",
+            "policy/diagnostic-baseline.json",
+            "backend/pyproject.toml",
+            ".gitattributes",
         )
         for sample in must_exclude:
             if fn(sample):
                 return f"_should_include_tracked allowed excluded path {sample!r}"
+        for rel in mod._list_repo_files():
+            if not fn(rel):
+                continue
+            if rel in ALLOWED_RELEASE_EXACT or any(rel.startswith(p) for p in ALLOWED_RELEASE_PREFIXES):
+                continue
+            return f"_should_include_tracked allowed non-allowlisted path {rel!r}"
     finally:
         sys.path[:] = saved_path
         for k in list(sys.modules):
@@ -364,6 +424,68 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     return None
 
 
+_MASK_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true|:)\b")
+_PIPE_VERIFY_RE = re.compile(
+    r"\b(?:pytest|npm\s+run\s+build|fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py)\b[^|\n]*\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
+)
+_PYTEST_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bpython(?:3(?:\.\d+)?)?\s+-m\s+)pytest\b([^\n;&|]*)")
+
+
+def _iter_workflow_run_blocks(yaml_text: str) -> list[str]:
+    lines = yaml_text.splitlines()
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)run:\s*(.*)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        indent = len(m.group(1))
+        inline = m.group(2).strip()
+        if inline in ("|", ">", "|-", ">-", "|+", ">+"):
+            buf: list[str] = []
+            i += 1
+            while i < len(lines):
+                if not lines[i].strip():
+                    buf.append("")
+                    i += 1
+                    continue
+                if len(lines[i]) - len(lines[i].lstrip(" ")) <= indent:
+                    break
+                buf.append(lines[i].strip())
+                i += 1
+            blocks.append("\n".join(buf))
+            continue
+        blocks.append(inline)
+        i += 1
+    return blocks
+
+
+def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
+    wf_dir = root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return None
+    for wf in sorted(wf_dir.glob("*.yml")):
+        rel = wf.relative_to(root).as_posix()
+        text = _read(wf)
+        for block in _iter_workflow_run_blocks(text):
+            for raw_line in block.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if _MASK_OR_TRUE_RE.search(line):
+                    return f"exit-code masking ('|| true' or '|| :') found in {rel}: {line}"
+            has_pipefail = "pipefail" in block
+            if not has_pipefail and _PIPE_VERIFY_RE.search(block):
+                return f"verification command piped without pipefail in {rel}"
+            if wf.name == "ci.yml":
+                for m in _PYTEST_CMD_RE.finditer(block):
+                    args_str = m.group(1)
+                    if not re.search(r"(?:^|\s)-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+s)\b|--reportchars=", args_str):
+                        return f"pytest call missing -rs skip summary in {rel}: pytest{args_str}"
+    return None
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -375,6 +497,7 @@ RULES = (
     ("F08_release_exclusions", _check_f08_release_exclusions),
     ("F09_acyclic_security_ai", _check_f09_acyclic_security_ai),
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
+    ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
 )
 
 

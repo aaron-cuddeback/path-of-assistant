@@ -51,15 +51,21 @@ EXCLUDED_PREFIXES = (
     ".quarantine/",
     ".playwright-mcp/",
     "dist/",
+    "tests/",
+    "backend/tests/",
+    "scripts/",
+    "policy/",
 )
 EXCLUDED_EXACT = frozenset(
     {
         ".gitignore",
+        ".gitattributes",
         "AGENTS.md",
         "CLAUDE.md",
         "Dockerfile",
         "docker-compose.yml",
         "glama.json",
+        "backend/pyproject.toml",
         "backend/data/server_token",
         "assets/demo-thumbnail.jpg",
         "assets/overlay-demo-thumbnail.jpg",
