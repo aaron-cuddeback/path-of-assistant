@@ -19,6 +19,7 @@ import pytest
 import app.agent as agent
 import app.main as main_mod
 from app.config import Settings
+from app.security.http_guard import get_server_token
 from app.sessions import SessionStore
 
 
@@ -35,7 +36,7 @@ async def _post_chat_and_leave_after_first_token(body: bytes) -> None:
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
         "method": "POST", "scheme": "http", "path": "/api/chat", "raw_path": b"/api/chat",
         "query_string": b"", "root_path": "",
-        "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1:8765")],
+        "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1:8765"), (b"x-poa-token", get_server_token().encode("ascii"))],
         "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 5000),
     }
     got_token = asyncio.Event()
@@ -167,7 +168,7 @@ async def _post_chat(body: bytes) -> list[dict]:
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
         "method": "POST", "scheme": "http", "path": "/api/chat", "raw_path": b"/api/chat",
         "query_string": b"", "root_path": "",
-        "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1:8765")],
+        "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1:8765"), (b"x-poa-token", get_server_token().encode("ascii"))],
         "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 5000),
     }
     chunks: list[bytes] = []

@@ -384,9 +384,26 @@ if IS_WINDOWS:
     _kernel32.GlobalUnlock.restype = wt.BOOL
 
 
-def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
+def _read_server_token() -> str:
+    env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_file = os.environ.get("POA_TOKEN_FILE", "").strip()
+    path = Path(tok_file) if tok_file else (Path(__file__).resolve().parent / "data" / "server_token")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
+    headers: dict[str, str] = {}
+    token = _read_server_token()
+    if token:
+        headers["X-POA-Token"] = token
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8"))
     except Exception:
@@ -396,10 +413,14 @@ def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
 
 def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 5.0) -> dict[str, Any] | None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = _read_server_token()
+    if token:
+        headers["X-POA-Token"] = token
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -1168,6 +1189,9 @@ def main() -> None:
 
     x, y, w, h = controller._anchor_geometry(args.mode)
     overlay_url = f"http://127.0.0.1:{port}/overlay?native=1"
+    overlay_tok = _read_server_token()
+    if overlay_tok:
+        overlay_url = f"{overlay_url}#token={overlay_tok}"
 
     window = webview.create_window(
         title=OVERLAY_TITLE,

@@ -83,21 +83,10 @@ if ($NoBrowser) { Start-Sleep -Milliseconds 800 }
 
 $RunningPort = Find-RunningPort
 
-# An in-app update leaves this file: the running server still has the old code, so stop it first.
-# "pip" means the Python packages changed too; they can only be replaced while the server is stopped.
+# Auto-updates are disabled on this hardened fork; remove any stale flag without running pip.
 $UpdateFlag = Join-Path $DataDir "update_pending.txt"
 if (Test-Path $UpdateFlag) {
-    if ($RunningPort) {
-        & (Join-Path $RootDir "stop_app.ps1") | Out-Null
-        for ($i = 0; ($i -lt 25) -and (Test-ServerReady -CheckPort $RunningPort); $i++) { Start-Sleep -Milliseconds 200 }
-        $RunningPort = $null
-    }
-    if ((Get-Content -Path $UpdateFlag -Raw).Trim() -eq "pip") {
-        & $PythonExe -m pip install -r (Join-Path $BackendDir "requirements.txt") | Out-Null
-        if ($LASTEXITCODE -eq 0) { Remove-Item -Path $UpdateFlag -Force }
-    } else {
-        Remove-Item -Path $UpdateFlag -Force
-    }
+    Remove-Item -Path $UpdateFlag -Force
 }
 
 if ($RunningPort) {
@@ -119,6 +108,13 @@ if ($RunningPort) {
 }
 
 $Url = "http://127.0.0.1:$Port"
+$TokenFile = Join-Path $DataDir "server_token"
+if (Test-Path $TokenFile) {
+    $ServerToken = (Get-Content -Path $TokenFile -Raw).Trim()
+    if ($ServerToken) {
+        $Url = "$Url/#token=$ServerToken"
+    }
+}
 
 if (-not $NoBrowser) {
     # Respect the "Open in standalone window" choice from backend/data/app_settings.json (default on)

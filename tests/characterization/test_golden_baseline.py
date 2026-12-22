@@ -36,7 +36,8 @@ def _free_port() -> int:
 def live_server(tmp_path_factory: pytest.TempPathFactory):
     tmp = tmp_path_factory.mktemp("poa_char_srv")
     port = _free_port()
-    env = {**os.environ, "TMPDIR": str(tmp), "PYTHONUNBUFFERED": "1"}
+    token_file = tmp / "server_token"
+    env = {**os.environ, "TMPDIR": str(tmp), "POA_TOKEN_FILE": str(token_file), "PYTHONUNBUFFERED": "1"}
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(BACKEND),
@@ -55,7 +56,9 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
                 time.sleep(0.1)
         else:
             raise RuntimeError("uvicorn failed to reach /api/health 200")
-        yield base
+        token = token_file.read_text(encoding="utf-8").strip()
+        assert token and (token_file.stat().st_mode & 0o777) == 0o600
+        yield base, {"X-POA-Token": token}
     finally:
         proc.terminate()
         try:
@@ -115,30 +118,34 @@ def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[d
             proc.kill()
 
 
-def test_http_health(live_server: str) -> None:
+def test_http_health(live_server: tuple[str, dict[str, str]]) -> None:
+    base, _ = live_server
     expected = json.loads((GOLDEN / "http_health.json").read_text())
-    actual = httpx.get(f"{live_server}/api/health", timeout=5.0).json()
+    actual = httpx.get(f"{base}/api/health", timeout=5.0).json()
     assert actual == expected
 
 
-def test_http_passive_tree_layout(live_server: str) -> None:
+def test_http_passive_tree_layout(live_server: tuple[str, dict[str, str]]) -> None:
+    base, headers = live_server
     expected = json.loads((GOLDEN / "http_passive_tree_summary.json").read_text())
-    tree = httpx.get(f"{live_server}/api/passive-tree/layout", timeout=10.0).json()
+    tree = httpx.get(f"{base}/api/passive-tree/layout", headers=headers, timeout=10.0).json()
     assert tree.get("version") == expected["version"]
     assert len(tree.get("nodes", [])) == expected["node_count"] == 4481
     assert sorted(tree.keys()) == expected["keys"]
 
 
-def test_http_parse_item_bow(live_server: str) -> None:
+def test_http_parse_item_bow(live_server: tuple[str, dict[str, str]]) -> None:
+    base, headers = live_server
     expected = json.loads((GOLDEN / "http_parse_item_bow.json").read_text())
-    resp = httpx.post(f"{live_server}/api/parse-item", json={"raw_text": BOW_TEXT}, timeout=5.0)
+    resp = httpx.post(f"{base}/api/parse-item", headers=headers, json={"raw_text": BOW_TEXT}, timeout=5.0)
     assert resp.status_code == expected["status"] == 200
     assert resp.json() == expected["body"]
 
 
-def test_sse_overlay_events_connected(live_server: str) -> None:
+def test_sse_overlay_events_connected(live_server: tuple[str, dict[str, str]]) -> None:
+    base, headers = live_server
     expected = json.loads((GOLDEN / "sse_connected_frame.json").read_text())
-    with httpx.stream("GET", f"{live_server}/api/overlay/events", timeout=5.0) as resp:
+    with httpx.stream("GET", f"{base}/api/overlay/events", headers=headers, timeout=5.0) as resp:
         assert resp.status_code == 200
         frame = ""
         for line in resp.iter_lines():
@@ -148,12 +155,13 @@ def test_sse_overlay_events_connected(live_server: str) -> None:
     assert json.loads(frame) == expected
 
 
-def test_static_ui_routes(live_server: str) -> None:
+def test_static_ui_routes(live_server: tuple[str, dict[str, str]]) -> None:
+    base, _ = live_server
     if not (REPO / "frontend" / "out" / "index.html").is_file():
         pytest.skip("frontend/out static export not built")
     expected = json.loads((GOLDEN / "ui_routes_summary.json").read_text())
     for route, spec in expected.items():
-        r = httpx.get(f"{live_server}{route}", timeout=5.0)
+        r = httpx.get(f"{base}{route}", timeout=5.0)
         assert r.status_code == spec["status"] == 200
         assert ("<html" in r.text.lower()) is spec["has_html"]
 

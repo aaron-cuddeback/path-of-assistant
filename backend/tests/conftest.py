@@ -3,6 +3,8 @@ import tempfile
 
 import pytest
 
+TEST_SERVER_TOKEN = "poa-pytest-token-00000000000000000000"
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
@@ -17,10 +19,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def _isolate_tmpdir(tmp_path_factory: pytest.TempPathFactory):
     """Force TMPDIR/TEMP/TMP and tempfile.tempdir into pytest's isolated temp root."""
     isolated = str(tmp_path_factory.mktemp("poa_tmp"))
-    old_env = {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")}
+    old_env = {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP", "POA_ALLOW_TESTCLIENT", "POA_SERVER_TOKEN", "POA_TOKEN_FILE")}
     old_tempdir = tempfile.tempdir
     for k in ("TMPDIR", "TEMP", "TMP"):
         os.environ[k] = isolated
+    os.environ["POA_ALLOW_TESTCLIENT"] = "1"
+    os.environ["POA_SERVER_TOKEN"] = TEST_SERVER_TOKEN
+    os.environ["POA_TOKEN_FILE"] = os.path.join(isolated, "server_token")
     tempfile.tempdir = isolated
     try:
         yield isolated
@@ -31,6 +36,22 @@ def _isolate_tmpdir(tmp_path_factory: pytest.TempPathFactory):
             else:
                 os.environ[k] = v
         tempfile.tempdir = old_tempdir
+
+
+@pytest.fixture(autouse=True)
+def _testclient_default_auth(monkeypatch: pytest.MonkeyPatch):
+    """Inject X-POA-Token for existing unit tests using FastAPI TestClient."""
+    from starlette.testclient import TestClient
+
+    orig_init = TestClient.__init__
+
+    def patched_init(self, app, *args, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        headers.setdefault("X-POA-Token", os.environ.get("POA_SERVER_TOKEN", TEST_SERVER_TOKEN))
+        kwargs["headers"] = headers
+        return orig_init(self, app, *args, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", patched_init)
 
 
 @pytest.fixture(autouse=True)

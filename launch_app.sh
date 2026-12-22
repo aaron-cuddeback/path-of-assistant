@@ -102,24 +102,9 @@ fi
 
 RUNNING_PORT="$(find_running_port || true)"
 
-# Handle pending in-app update: restart server and install updated requirements if flagged.
+# Auto-updates are disabled on this hardened fork; remove any stale flag without running pip.
 if [ -f "$UPDATE_FLAG" ]; then
-    if [ -n "$RUNNING_PORT" ]; then
-        "${ROOT_DIR}/stop_app.sh" >/dev/null 2>&1 || true
-        for _ in $(seq 1 25); do
-            is_server_ready "$RUNNING_PORT" || break
-            sleep 0.2
-        done
-        RUNNING_PORT=""
-    fi
-    FLAG_CONTENT="$(tr -d '[:space:]' < "$UPDATE_FLAG" 2>/dev/null || true)"
-    if [ "$FLAG_CONTENT" = "pip" ]; then
-        if "$PYTHON_BIN" -m pip install -r "${BACKEND_DIR}/requirements.txt" >>"$LOG_FILE" 2>&1; then
-            rm -f "$UPDATE_FLAG"
-        fi
-    else
-        rm -f "$UPDATE_FLAG"
-    fi
+    rm -f "$UPDATE_FLAG"
 fi
 
 if [ -n "$RUNNING_PORT" ]; then
@@ -143,6 +128,13 @@ else
 fi
 
 URL="http://127.0.0.1:${PORT}"
+TOKEN_FILE="${DATA_DIR}/server_token"
+if [ -f "$TOKEN_FILE" ]; then
+    SERVER_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null || true)"
+    if [ -n "$SERVER_TOKEN" ]; then
+        URL="${URL}/#token=${SERVER_TOKEN}"
+    fi
+fi
 
 if [ "$NO_BROWSER" -eq 1 ]; then
     exit 0
