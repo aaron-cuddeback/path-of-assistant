@@ -345,13 +345,17 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
             names: list[str] = []
             exec_modes: dict[str, int] = {}
             for info in zf.infolist():
+                raw_val: object = getattr(info, "orig_filename", info.filename)
+                raw_name = raw_val if isinstance(raw_val, str) else info.filename
+                if "\x00" in raw_name:
+                    raise ValueError(f"Release zip entry contains null byte: {raw_name!r}")
                 mode = (info.external_attr >> 16) & 0o177777
                 if stat.S_ISLNK(mode):
-                    raise ValueError(f"Release archive contains forbidden symlink: {info.filename!r}")
-                rel, is_dir = _normalize_archive_rel(info.filename, prefix)
+                    raise ValueError(f"Release archive contains forbidden symlink: {raw_name!r}")
+                rel, is_dir = _normalize_archive_rel(raw_name, prefix)
                 if info.is_dir() or is_dir:
                     if info.file_size != 0:
-                        raise ValueError(f"Release zip directory entry must be empty: {info.filename!r}")
+                        raise ValueError(f"Release zip directory entry must be empty: {raw_name!r}")
                     if rel:
                         names.append(f"{prefix}{rel}/")
                     continue
@@ -360,14 +364,14 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
                         f"Release zip entry must use Unix create_system=3 (got {info.create_system}): {rel!r}"
                     )
                 if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
-                    raise ValueError(f"Release zip contains non-regular member: {info.filename!r}")
+                    raise ValueError(f"Release zip contains non-regular member: {raw_name!r}")
                 if mode & 0o7000:
                     raise ValueError(f"Release zip entry has forbidden setuid/setgid/sticky bits: {rel!r}")
                 if rel.lower().endswith(".sh"):
                     if not (mode & 0o111):
                         raise ValueError(f"Release zip .sh entry is missing executable mode bits: {rel!r}")
                 exec_modes[rel] = mode & 0o7777
-                names.append(info.filename)
+                names.append(raw_name)
             return verify_archive_entries(
                 names,
                 require_frontend_index=require_frontend_index,

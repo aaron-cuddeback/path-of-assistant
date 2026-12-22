@@ -200,6 +200,14 @@ def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="backslash"):
         br.verify_archive_entries([*_base_zip_entries(), "PathOfAssistant/backend\\app\\main.py"])
 
+    nb_info = zipfile.ZipInfo("placeholder")
+    nb_info.filename = "PathOfAssistant/backend/app/main.py\x00.txt"
+    nb_info.create_system = 3
+    nb_info.external_attr = (0o100644 & 0xFFFF) << 16
+    null_zip = _make_zip(tmp_path / "null.zip", _base_zip_entries(), extra_infos=[(nb_info, b"ok")])
+    with pytest.raises(ValueError, match="null byte"):
+        br.verify_archive(null_zip)
+
     dup = _make_zip(
         tmp_path / "dup.zip",
         [*_base_zip_entries(), "PathOfAssistant/backend/app/main.py", "PathOfAssistant/backend/app/main.py"],
