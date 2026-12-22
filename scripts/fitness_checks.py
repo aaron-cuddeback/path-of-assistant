@@ -416,13 +416,19 @@ _MASK_EXIT_RE = re.compile(
 _SEMI_EXIT_ZERO_RE = re.compile(r";\s*exit\s+[\"']?0+[\"']?\s*;?\s*$")
 _VERIFY_KW_RE = re.compile(
     r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
-    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
+    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b",
+    re.IGNORECASE,
 )
 _PIPE_VERIFY_RE = re.compile(
     r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
-    r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
+    r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b",
+    re.IGNORECASE,
 )
+
+
+def _is_pytest_module(name: str) -> bool:
+    return name.lower() in ("pytest", "py.test")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
 _PYTHON_BIN_RE = re.compile(r"^(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
 _PYTEST_VALUE_FLAGS = frozenset(
@@ -1019,7 +1025,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         return invocations
     if cmd_base_lower == "coverage":
         sub = _unwrap_coverage_run(tokens)
-        if len(sub) >= 2 and sub[0] == "-m" and sub[1] in ("pytest", "py.test"):
+        if len(sub) >= 2 and sub[0] == "-m" and _is_pytest_module(sub[1]):
             invocations.append(sub[2:])
         return invocations
     if cmd_base_lower in _POSIX_SHELLS:
@@ -1067,7 +1073,7 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         while j < len(tokens):
             tok = tokens[j]
             if tok == "-m":
-                if j + 1 < len(tokens) and tokens[j + 1] in ("pytest", "py.test"):
+                if j + 1 < len(tokens) and _is_pytest_module(tokens[j + 1]):
                     invocations.append(tokens[j + 2 :])
                 return invocations
             if tok in _PY_VALUE_FLAGS:
@@ -1693,7 +1699,9 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             if tok in ("-c", "-"):
                 return "disallowed inline python ('-c'/'-') on verification step"
             if tok == "-m":
-                if j + 1 < len(rem) and rem[j + 1] in ("pytest", "py.test", "pip"):
+                if j + 1 < len(rem) and (
+                    _is_pytest_module(rem[j + 1]) or rem[j + 1].lower() == "pip"
+                ):
                     return None
                 return f"disallowed python module '{rem[j + 1] if j + 1 < len(rem) else ''}' on verification step"
             if tok in _PY_VALUE_FLAGS:
@@ -1731,7 +1739,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
         return "disallowed npx target on verification step"
     if cmd_base == "coverage":
         sub = _unwrap_coverage_run(rem)
-        if len(sub) >= 2 and sub[0] == "-m" and sub[1] in ("pytest", "py.test"):
+        if len(sub) >= 2 and sub[0] == "-m" and _is_pytest_module(sub[1]):
             return None
         if sub and sub[0].lower().endswith(".py"):
             return None
@@ -1792,7 +1800,7 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
         return False
     if cmd_base == "coverage":
         sub = _unwrap_coverage_run(rem)
-        if len(sub) >= 2 and sub[0] == "-m" and sub[1] in ("pytest", "py.test"):
+        if len(sub) >= 2 and sub[0] == "-m" and _is_pytest_module(sub[1]):
             return True
         if sub:
             arg_base = sub[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -1805,7 +1813,7 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
         while j < len(rem):
             tok = rem[j]
             if tok == "-m":
-                return j + 1 < len(rem) and rem[j + 1] in ("pytest", "py.test")
+                return j + 1 < len(rem) and _is_pytest_module(rem[j + 1])
             if tok in _PY_VALUE_FLAGS:
                 j += 2
                 continue
