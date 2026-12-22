@@ -398,6 +398,7 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_setsid_env_config_write_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid env bash -c 'printf \"[alias]\\n\\tpwn = !true\\n\" >> .git/config'\n", False, "disallowed git config file write"),
         ("git_printf_setsid_env_bash_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: printf 'git pwn\\n' | setsid env bash\n", False, "disallowed git subcommand 'pwn'"),
         ("git_yes_bash_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: yes 'git pwn' | bash\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_printf_bash_s_operand_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: printf 'git pwn\\n' | bash -s -- name\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_perl_mencode_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -MEncode -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_perl_0e_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -0e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_perl_0we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -0we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
@@ -1074,6 +1075,38 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "    steps:\n"
         "      - run: setsid env bash -c 'printf \"[alias]\\n\\tpwn = !true\\n\" >> .git/config'\n",
     ),
+    (
+        "git_cat_bash_s_operand",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: cat payload.sh | bash -s -- name\n",
+    ),
+    (
+        "git_helper_cd_scripts",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          cd scripts\n"
+        "          bash f11_payload.sh\n",
+    ),
+    (
+        "git_helper_env_chdir",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: env -C scripts bash f11_payload.sh\n",
+    ),
 )
 
 
@@ -1088,8 +1121,10 @@ def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_
             "git pwn\n",
             encoding="utf-8",
         )
-    if case_id.startswith("git_helper_script_workdir"):
+    if case_id.startswith("git_helper_script_workdir") or case_id in {"git_helper_cd_scripts", "git_helper_env_chdir"}:
         (snap / "scripts" / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    if case_id == "git_cat_bash_s_operand":
+        (snap / "payload.sh").write_text("git pwn\n", encoding="utf-8")
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, f"{case_id} expected rc == 1, got {rc}\n{out}"
     assert "FAIL F11_ci_no_exit_masking" in out, f"{case_id} missing F11 failure:\n{out}"
@@ -1168,3 +1203,45 @@ def test_f11_helper_script_resolves_against_working_directory(
         (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
         err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
         assert err is not None and "disallowed helper script outside repository" in err, err
+
+
+def test_f11_helper_and_stdin_follow_directory_and_shell_operands(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (tmp_path / "payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (scripts_dir / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    stdin_cases = (
+        "jobs:\n  t:\n    steps:\n      - run: cat payload.sh | bash -s -- name\n",
+        "jobs:\n  t:\n    steps:\n      - run: cat payload.sh | bash -s name\n",
+        "jobs:\n  t:\n    steps:\n      - run: printf 'git pwn\\n' | bash -s -- name\n",
+    )
+    for body in stdin_cases:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    (scripts_dir / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    cwd_cases = (
+        "jobs:\n  t:\n    steps:\n      - run: |\n          cd scripts\n          bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: env -C scripts bash f11_payload.sh\n",
+        "jobs:\n  t:\n    steps:\n      - run: |\n          pushd scripts\n          bash f11_payload.sh\n",
+    )
+    for body in cwd_cases:
+        (wf_dir / "ci.yml").write_text(body, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+        assert err is not None and "disallowed git subcommand 'pwn'" in err, err
+    (scripts_dir / "f11_payload.sh").write_text("echo benign\n", encoding="utf-8")
+    (tmp_path / "f11_payload.sh").write_text("git pwn\n", encoding="utf-8")
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - working-directory: scripts\n        run: |\n          cd ..\n          bash f11_payload.sh\n",
+        encoding="utf-8",
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
+    assert err is not None and "disallowed git subcommand 'pwn'" in err, err
