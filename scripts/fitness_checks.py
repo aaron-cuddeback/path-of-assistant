@@ -567,7 +567,7 @@ def _blank_quotes(line: str) -> str:
 
 
 _WIN_PATH_TOKEN_RE = re.compile(
-    r'(["\'])((?:[A-Za-z]:\\|\\\\|\.{1,2}\\|[^\\/\s"\']+\\)[^"\']*)\1'
+    r'(["\'])((?:[A-Za-z]:\\|\\\\)[^"\']*)\1'
     r"|((?:[A-Za-z]:\\|\\\\)[^\s\"']+)"
     r"|((?:\.{1,2}\\|[^\\/\s\"']+\\)[^\s\"']+)"
 )
@@ -1385,9 +1385,7 @@ def _is_pwsh_shell(shell_spec: object) -> bool:
     tokens = _safe_shlex_split(shell_spec)
     if not tokens:
         return False
-    base = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    base = base.removesuffix(".exe")
-    return base in _PWSH_SHELLS
+    return _cmd_basename(tokens[0]) in _PWSH_SHELLS
 
 
 def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tuple[str, bool, bool]]:
@@ -1395,7 +1393,7 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
     rem = _unwrap_command_wrappers(_safe_shlex_split(stage.lstrip("({ ")), allow_command_query=True)
     if not rem:
         return scripts
-    cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    cmd_base = _cmd_basename(rem[0])
     if cmd_base == "eval" and len(rem) > 1:
         scripts.append((" ".join(rem[1:]), current_errexit, False))
         return scripts
@@ -1958,8 +1956,7 @@ def _shell_enables_errexit(shell_spec: object) -> bool:
     tokens = _safe_shlex_split(shell_spec)
     if not tokens:
         return True
-    cmd_base = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    cmd_base = cmd_base.removesuffix(".exe")
+    cmd_base = _cmd_basename(tokens[0])
     if cmd_base not in _POSIX_SHELLS:
         return True
     before = tokens[1 : tokens.index("{0}")] if "{0}" in tokens else tokens[1:]
@@ -2479,7 +2476,7 @@ def _shell_base_name(shell_spec: str) -> str:
     tokens = _safe_shlex_split(shell_spec)
     if not tokens:
         return ""
-    return tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    return _cmd_basename(tokens[0])
 
 
 def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
