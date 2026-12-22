@@ -1405,7 +1405,7 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
     elif cmd_base in _PWSH_SHELLS:
         j = 1
         while j < len(rem):
-            if rem[j].lower() in ("-c", "-command") and j + 1 < len(rem):
+            if _pwsh_command_flag(rem[j]) and j + 1 < len(rem):
                 scripts.append((rem[j + 1], True, True))
                 break
             j += 1
@@ -1547,15 +1547,28 @@ _XARGS_VALUE_FLAGS = frozenset(
     }
 )
 _XARGS_OPTIONAL_VALUE_FLAGS = frozenset({"-e", "--eof", "-i", "--replace", "-l", "--max-lines"})
-_SETSID_VALUE_FLAGS = frozenset({"-C", "--ctty"})
+_SETSID_VALUE_FLAGS: frozenset[str] = frozenset()
+_GIT_CONFIG_SUBCOMMANDS = frozenset({"get", "set", "unset", "rename-section", "remove-section", "list", "edit"})
+_AWK_VALUE_FLAGS = frozenset({"-v", "-F", "--assign", "--field-separator"})
 _SHELL_REDIR_OP_ONLY = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", "&>", "&>>", ">|"})
 _SHELL_REDIR_TOKEN_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<<?|<>|>&|<&|&>>?|>\|)")
-_PY_GIT_SHELL_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9_.-])(?:[^\s'\"]*/)?git(?:\.exe)?\b")
+_PY_GIT_SHELL_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9_.-])(?:[^\s'\"]*[\\/])?git(?:\.exe)?\b")
 _PY_GIT_ARGV_RE = re.compile(
-    r"""(?ix)[\[\(]\s*['\"](?:[^'\"]*/)?git(?:\.exe)?['\"](?P<rest>(?:\s*,\s*['\"][^'\"]*['\"])*)"""
+    r"""(?ix)[\[\(]\s*(?:[rRbBuU]{1,2})?['\"](?:[^'\"]*[\\/])?git(?:\.exe)?['\"](?P<rest>(?:\s*,\s*(?:[rRbBuU]{1,2})?['\"][^'\"]*['\"])+)\s*[\])]"""
 )
-_PY_QUOTED_ARG_RE = re.compile(r"""['\"]([^'\"]+)['\"]""")
+_PY_QUOTED_ARG_RE = re.compile(r"""(?:[rRbBuU]{1,2})?['\"]([^'\"]+)['\"]""")
+_PY_GIT_CALL_RE = re.compile(
+    r"""(?ix)(?:[rRbBuU]{1,2})?['\"](?:[^'\"]*[\\/])?git(?:\.exe)?['\"]\s*,\s*(?:\[|\()? (?P<rest>(?:(?:[rRbBuU]{1,2})?['\"][^'\"]*['\"]\s*,?\s*)+)"""
+)
 _GIT_ALIAS_KEY_RE = re.compile(r"(?i)^alias(?:\.|$)")
+_GIT_INCLUDE_KEY_RE = re.compile(r"(?i)^include(?:if\..+)?\.path$")
+_GIT_CONFIG_VALUE_FLAGS = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"})
+_GIT_CONFIG_WRITE_CMDS = frozenset(
+    {"tee", "cp", "mv", "install", "dd", "sponge", "set-content", "add-content", "out-file"}
+)
+_GIT_CONFIG_ENV_ASSIGN_RE = re.compile(r"(?i)\b(GIT_CONFIG[A-Z0-9_]*)\s*=")
+_GIT_ALIAS_SECTION_RE = re.compile(r"(?i)\[alias\]")
+_SHELL_HEREDOC_OR_STRING_OPS = frozenset({"<<<", "<<"})
 _INLINE_INTERP_EVAL_FLAGS = {
     "perl": frozenset({"-e", "-E"}),
     "ruby": frozenset({"-e"}),
@@ -1699,6 +1712,10 @@ def _git_subcommands_from_python_payload(payload: str) -> list[str]:
         quoted = _PY_QUOTED_ARG_RE.findall(match.group("rest"))
         parsed = _parse_git_subcommand(quoted)
         found.append(parsed if parsed is not None else "")
+    for match in _PY_GIT_CALL_RE.finditer(payload):
+        quoted = _PY_QUOTED_ARG_RE.findall(match.group("rest"))
+        parsed = _parse_git_subcommand(quoted)
+        found.append(parsed if parsed is not None else "")
     return found
 
 
@@ -1726,9 +1743,25 @@ def _skip_setsid_or_cmd(tokens: list[str]) -> list[str]:
             flag = tokens[i].lower()
             i += 1
             if flag in {"/c", "/k"}:
-                return tokens[i:]
-        return tokens[i:]
+                payload = tokens[i:]
+                if len(payload) == 1 and any(ch.isspace() for ch in payload[0]):
+                    return _safe_shlex_split(payload[0])
+                return payload
+        rest = tokens[i:]
+        if len(rest) == 1 and any(ch.isspace() for ch in rest[0]):
+            return _safe_shlex_split(rest[0])
+        return rest
     return tokens
+
+
+def _pwsh_command_flag(tok: str) -> bool:
+    lowered = tok.lower()
+    if lowered in {"-c", "/c", "-command", "/command"}:
+        return True
+    if lowered.startswith(("-", "/")) and not lowered.startswith("--"):
+        name = lowered[1:]
+        return len(name) >= 2 and "command".startswith(name)
+    return False
 
 
 def _shell_inline_payload(tokens: list[str]) -> str | None:
@@ -1740,8 +1773,7 @@ def _shell_inline_payload(tokens: list[str]) -> str | None:
     i = 1
     while i < len(tokens):
         tok = tokens[i]
-        lowered = tok.lower()
-        if base in _PWSH_SHELLS and lowered in {"-c", "-command"}:
+        if base in _PWSH_SHELLS and _pwsh_command_flag(tok):
             return tokens[i + 1] if i + 1 < len(tokens) else ""
         if tok == "--command" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
             return tokens[i + 1] if i + 1 < len(tokens) else ""
@@ -1766,6 +1798,11 @@ def _inline_interp_payload(tokens: list[str]) -> str | None:
             tok = tokens[i]
             if tok in flags:
                 return tokens[i + 1] if i + 1 < len(tokens) else ""
+            for flag in flags:
+                if flag.startswith("--") and tok.startswith(f"{flag}="):
+                    return tok.split("=", 1)[1]
+                if not flag.startswith("--") and tok.startswith(flag) and tok != flag:
+                    return tok[len(flag) :]
             if tok.startswith("-"):
                 i += 1
                 continue
@@ -1777,10 +1814,36 @@ def _inline_interp_payload(tokens: list[str]) -> str | None:
             tok = tokens[i]
             if tok in {"-f", "--file"}:
                 return None
+            if tok in _AWK_VALUE_FLAGS:
+                i += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in _AWK_VALUE_FLAGS if flag.startswith("--")):
+                i += 1
+                continue
+            if tok.startswith(("-v", "-F")) and tok not in {"-v", "-F"}:
+                i += 1
+                continue
             if tok.startswith("-"):
                 i += 1
                 continue
             return tok
+    return None
+
+
+def _git_config_key_is_restricted(key: str) -> bool:
+    return bool(_GIT_ALIAS_KEY_RE.match(key) or _GIT_INCLUDE_KEY_RE.match(key))
+
+
+def _skip_git_config_flag(args: list[str], i: int) -> int | None:
+    arg = args[i]
+    if arg in _GIT_CONFIG_VALUE_FLAGS:
+        return i + 2 if i + 1 < len(args) else i + 1
+    if any(arg.startswith(f"{flag}=") for flag in _GIT_CONFIG_VALUE_FLAGS if flag.startswith("--")):
+        return i + 1
+    if arg.startswith("-f") and arg != "-f" and not arg.startswith("--"):
+        return i + 1
+    if arg.startswith("-"):
+        return i + 1
     return None
 
 
@@ -1790,20 +1853,23 @@ def _git_args_configure_alias(args: list[str]) -> bool:
     while i < len(args):
         arg = args[i]
         if arg in {"-c", "--config-env"} and i + 1 < len(args):
-            if _GIT_ALIAS_KEY_RE.match(args[i + 1].split("=", 1)[0]):
+            if _git_config_key_is_restricted(args[i + 1].split("=", 1)[0]):
                 return True
             i += 2
             continue
         if arg.startswith("-c") and arg != "-c" and not arg.startswith("--"):
-            if "alias." in arg.lower() or arg.lower().startswith("-calias"):
+            attached = arg[2:]
+            if _git_config_key_is_restricted(attached.split("=", 1)[0]) or "alias." in arg.lower():
                 return True
             i += 1
             continue
-        if arg.startswith("--config-env=") and "alias." in arg.lower():
+        if arg.startswith("--config-env=") and (
+            "alias." in arg.lower() or "include.path" in arg.lower() or "includeif." in arg.lower()
+        ):
             return True
         if arg == "--":
             i += 1
-            break
+            continue
         if arg in _GIT_VALUE_FLAGS:
             i += 2
             continue
@@ -1819,20 +1885,22 @@ def _git_args_configure_alias(args: list[str]) -> bool:
         if arg == "config":
             saw_config = True
             i += 1
-            continue
         break
     if not saw_config:
         return False
     while i < len(args):
-        arg = args[i]
-        if arg == "--":
+        skipped = _skip_git_config_flag(args, i)
+        if skipped is not None:
+            i = skipped
+            continue
+        if args[i] == "--":
             i += 1
             continue
-        if arg.startswith("-"):
+        key = args[i].split("=", 1)[0]
+        if key in _GIT_CONFIG_SUBCOMMANDS:
             i += 1
             continue
-        key = arg.split("=", 1)[0]
-        return bool(_GIT_ALIAS_KEY_RE.match(key))
+        return _git_config_key_is_restricted(key)
     return False
 
 
@@ -1841,14 +1909,182 @@ def _payload_configures_git_alias(payload: str) -> bool:
     return "alias." in lowered and ("git" in lowered) and ("config" in lowered or "-c" in lowered)
 
 
+def _normalize_git_path(token: str) -> str:
+    return token.strip().strip("\"'").replace("\\", "/").rstrip("/")
+
+
+def _is_git_config_path(token: str) -> bool:
+    path = _normalize_git_path(token).lower()
+    if not path:
+        return False
+    if path in {".git/config", ".git/config.worktree", ".gitconfig", "/etc/gitconfig"}:
+        return True
+    if path.endswith(("/.git/config", "/.git/config.worktree", "/etc/gitconfig")):
+        return True
+    return path.rsplit("/", 1)[-1] == ".gitconfig"
+
+
+def _stage_tokens(stage: str) -> list[str]:
+    return _safe_shlex_split(stage.lstrip("({ ").rstrip(")} "))
+
+
+def _redirection_targets(tokens: list[str]) -> list[str]:
+    targets: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _SHELL_REDIR_OP_ONLY or re.fullmatch(r"(?:[0-9]+|&)?(?:>>?|<<<?|<>|>&|<&|&>>?|>\|)", tok):
+            if i + 1 < len(tokens):
+                targets.append(tokens[i + 1])
+                i += 2
+                continue
+        match = _SHELL_REDIR_TOKEN_RE.match(tok)
+        if match and match.end() < len(tok) and tok[match.end() :] not in {"", "&"}:
+            targets.append(tok[match.end() :])
+        i += 1
+    return targets
+
+
+def _stage_writes_git_config(stage: str) -> bool:
+    tokens = _stage_tokens(stage)
+    if any(_is_git_config_path(target) for target in _redirection_targets(tokens)):
+        return True
+    rem = _skip_leading_shell_redirections(tokens)
+    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+    if unwrapped:
+        rem = unwrapped
+    if not rem:
+        return False
+    base = _command_basename(rem[0])
+    if base in _GIT_CONFIG_WRITE_CMDS and any(_is_git_config_path(tok) for tok in rem[1:]):
+        return True
+    if base == "dd" and any(tok.lower().startswith("of=") and _is_git_config_path(tok.split("=", 1)[1]) for tok in rem[1:]):
+        return True
+    payload = _python_inline_payload(rem)
+    if payload is None:
+        payload = _inline_interp_payload(rem)
+    if payload is not None:
+        normalized = payload.replace("\\", "/").lower()
+        if ".git/config" in normalized or ".gitconfig" in normalized:
+            return True
+    if _GIT_ALIAS_SECTION_RE.search(stage) and (
+        _redirection_targets(tokens) or base in _GIT_CONFIG_WRITE_CMDS or (payload is not None)
+    ):
+        return True
+    return False
+
+
+def _check_stage_git_config_env(stage: str) -> str | None:
+    match = _GIT_CONFIG_ENV_ASSIGN_RE.search(stage)
+    if match:
+        return f"disallowed env override '{match.group(1)}'"
+    tokens = _stage_tokens(stage)
+    rem = _skip_leading_shell_redirections(tokens)
+    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+    if unwrapped:
+        rem = unwrapped
+    if rem and _command_basename(rem[0]) in _VAR_DECL_CMDS:
+        for arg in rem[1:]:
+            if arg.startswith("-"):
+                continue
+            name = arg.split("=", 1)[0].rstrip("+")
+            if name.upper().startswith(_GIT_CONFIG_ENV_PREFIX):
+                return f"disallowed env override '{name}'"
+    for pwsh_match in _PWSH_ENV_ASSIGN_RE.finditer(stage):
+        name = pwsh_match.group(1)
+        if name.upper().startswith(_GIT_CONFIG_ENV_PREFIX):
+            return f"disallowed env override '{name}'"
+    return None
+
+
+def _shell_stdin_script(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    base = _command_basename(tokens[0])
+    if base not in _POSIX_SHELLS:
+        return None
+    if _shell_inline_payload(tokens) is not None:
+        return None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "<<<" and i + 1 < len(tokens):
+            return tokens[i + 1]
+        if tok.startswith("<<<") and tok != "<<<":
+            return tok[3:]
+        i += 1
+    return None
+
+
+def _stage_is_stdin_shell(stage: str) -> bool:
+    tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
+    unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
+    if unwrapped:
+        tokens = _skip_leading_shell_redirections(unwrapped)
+    tokens = _skip_setsid_or_cmd(tokens)
+    if not tokens:
+        return False
+    base = _command_basename(tokens[0])
+    if base not in _POSIX_SHELLS:
+        return False
+    if _shell_inline_payload(tokens) is not None:
+        return False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _SHELL_HEREDOC_OR_STRING_OPS or tok.startswith(("<<<", "<<")):
+            return True
+        if tok in _POSIX_SHELL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith(("-", "+")):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _producer_git_subcommands(stage: str, *, depth: int) -> list[str]:
+    found = _stage_git_subcommands(stage, depth=depth)
+    tokens = _stage_tokens(stage)
+    rem = _skip_leading_shell_redirections(tokens)
+    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+    if unwrapped:
+        rem = unwrapped
+    if rem and _command_basename(rem[0]) in {"echo", "printf"}:
+        payload = " ".join(rem[1:])
+        if payload:
+            found.extend(_git_subcommands_from_script(payload, depth=depth + 1))
+    for i, tok in enumerate(tokens):
+        if _command_basename(tok) == "git":
+            parsed = _parse_git_subcommand(tokens[i + 1 :])
+            found.append(parsed if parsed is not None else "")
+            if _git_args_configure_alias(tokens[i + 1 :]):
+                found.append("config-alias")
+    return found
+
+
+def _pipe_stdin_shell_git_subcommands(stages: list[str], *, depth: int = 0) -> list[str]:
+    if len(stages) < 2:
+        return []
+    found: list[str] = []
+    for idx, stage in enumerate(stages[1:], start=1):
+        if _stage_is_stdin_shell(stage):
+            for producer in stages[:idx]:
+                found.extend(_producer_git_subcommands(producer, depth=depth + 1))
+    return found
+
+
 def _git_subcommands_from_script(script: str, *, depth: int) -> list[str]:
     found: list[str] = []
     masked, extracted = _extract_and_mask_substitutions(script, depth)
     for sub in extracted:
         found.extend(_git_subcommands_from_script(sub, depth=depth + 1))
     for cmd in _split_shell_commands(masked):
-        for stage in _split_pipe_stages(cmd):
+        stages = _split_pipe_stages(cmd)
+        for stage in stages:
             found.extend(_stage_git_subcommands(stage, depth=depth + 1))
+        found.extend(_pipe_stdin_shell_git_subcommands(stages, depth=depth + 1))
     return found
 
 
@@ -1860,12 +2096,16 @@ def _launched_git_subcommands(tokens: list[str], *, depth: int = 0) -> list[str]
     if not unwrapped:
         return []
     rem = _skip_leading_shell_redirections(unwrapped)
-    rem = _skip_setsid_or_cmd(rem)
-    if rem:
-        rem = _skip_leading_shell_redirections(rem)
+    for _ in range(8):
+        nxt = _skip_setsid_or_cmd(rem)
+        if nxt == rem:
+            break
+        rem = _skip_leading_shell_redirections(nxt)
         unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
         if unwrapped:
             rem = _skip_leading_shell_redirections(unwrapped)
+        if not rem:
+            return []
     if not rem:
         return []
     if rem[0] == "&":
@@ -1878,6 +2118,18 @@ def _launched_git_subcommands(tokens: list[str], *, depth: int = 0) -> list[str]
         elif len(rest) > 1 and rest[1] == "{":
             rest = rest[2:]
         return _launched_git_subcommands(rest, depth=depth + 1)
+    if base == "trap":
+        j = 1
+        while j < len(rem) and rem[j] in {"-p", "-l", "--"}:
+            if rem[j] in {"-p", "-l"}:
+                return []
+            j += 1
+        if j < len(rem) and rem[j] != "-":
+            return _git_subcommands_from_script(rem[j], depth=depth + 1)
+        return []
+    stdin_script = _shell_stdin_script(rem)
+    if stdin_script is not None:
+        return _git_subcommands_from_script(stdin_script, depth=depth + 1)
     direct = _git_subcommand_from_tokens(rem)
     if direct is not None:
         found = [direct]
@@ -1937,12 +2189,32 @@ def _stage_git_subcommands(stage: str, *, depth: int = 0) -> list[str]:
     return _launched_git_subcommands(tokens[i:], depth=depth)
 
 
+def _git_subcommand_error(subcmd: str) -> str | None:
+    if subcmd == "config-alias":
+        return "disallowed git alias configuration"
+    if subcmd not in _ALLOWED_WORKFLOW_GIT_SUBCOMMANDS:
+        return f"disallowed git subcommand '{subcmd}'"
+    return None
+
+
 def _check_workflow_git_stage(stage: str) -> str | None:
+    env_err = _check_stage_git_config_env(stage)
+    if env_err:
+        return env_err
+    if _stage_writes_git_config(stage):
+        return "disallowed git config file write"
     for subcmd in _stage_git_subcommands(stage):
-        if subcmd == "config-alias":
-            return "disallowed git alias configuration"
-        if subcmd not in _ALLOWED_WORKFLOW_GIT_SUBCOMMANDS:
-            return f"disallowed git subcommand '{subcmd}'"
+        err = _git_subcommand_error(subcmd)
+        if err:
+            return err
+    return None
+
+
+def _check_workflow_git_pipe(stages: list[str]) -> str | None:
+    for subcmd in _pipe_stdin_shell_git_subcommands(stages):
+        err = _git_subcommand_error(subcmd)
+        if err:
+            return err
     return None
 
 
@@ -1955,12 +2227,18 @@ def _scan_script_for_disallowed_git(script: str) -> str | None:
         masked, extracted = _extract_and_mask_substitutions(current, 0)
         pending.extend(extracted)
         for cmd in _split_shell_commands(masked):
-            for stage in _split_pipe_stages(cmd):
+            stages = _split_pipe_stages(cmd)
+            err = _check_workflow_git_pipe(stages)
+            if err:
+                return err
+            for stage in stages:
                 err = _check_workflow_git_stage(stage)
                 if err:
                     return err
                 for inner_script, _, _ in _extract_inline_shell_scripts(stage, True):
                     pending.append(inner_script)
+    if pending:
+        return "disallowed git scan limit exceeded"
     return None
 
 
@@ -2534,6 +2812,9 @@ def _check_f11_script_body(
                     f"{raw_pipe} (keep errexit enabled so failures stop the job)"
                 )
         stage_has_verify = False
+        git_pipe_err = _check_workflow_git_pipe(stages)
+        if git_pipe_err:
+            return f"{git_pipe_err} in {rel} ({job_id}#{idx}): {raw_pipe}"
         for stage in stages:
             git_err = _check_workflow_git_stage(stage)
             if git_err:
