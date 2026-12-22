@@ -224,7 +224,10 @@ class PobEngine:
                 raise PobEngineError("PoB2 worker exited" + (f": {tail}" if tail else ""))
             line = line.strip()
             if line.startswith("{"):
-                return json.loads(line)
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise PobEngineError(f"PoB2 worker emitted invalid JSON: {exc}") from exc
 
     def _ensure_started(self) -> None:
         if self._proc and self._proc.poll() is None:
@@ -269,26 +272,20 @@ class PobEngine:
                 preexec_fn=spec.preexec_fn,
             )
             job_handle = attach_windows_job_object(proc)
+            self._proc = proc
+            self._job_handle = job_handle
+            threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._stderr_reader, args=(proc,), daemon=True).start()
+            ready = self._read_json(BOOT_TIMEOUT_S)
         except BaseException as exc:
-            self._terminate_proc(proc)
-            close_windows_job_object(job_handle)
-            self._cleanup_user_dir()
-            self._fail("engine", exc)
-            self._back_off(exc)
+            if isinstance(exc, Exception):
+                self._fail("engine", exc)
+                self._back_off(exc)
+            self._cleanup_resources(proc, job_handle)
             if isinstance(exc, PobEngineError):
                 raise
             if isinstance(exc, Exception):
                 raise PobEngineError(str(exc)) from exc
-            raise
-        self._proc = proc
-        self._job_handle = job_handle
-        threading.Thread(target=self._reader, args=(self._proc,), daemon=True).start()
-        threading.Thread(target=self._stderr_reader, args=(self._proc,), daemon=True).start()
-        try:
-            ready = self._read_json(BOOT_TIMEOUT_S)
-        except PobEngineError as exc:
-            self._kill()
-            self._back_off(exc)
             raise
         if not ready.get("ready"):
             self._kill()
@@ -311,13 +308,26 @@ class PobEngine:
             shutil.rmtree(self._user_dir, ignore_errors=True)
             self._user_dir = None
 
-    def _kill(self) -> None:
-        self._terminate_proc(self._proc)
-        close_windows_job_object(self._job_handle)
-        self._job_handle = None
+    def _cleanup_resources(self, proc: subprocess.Popen[str] | None, job_handle: int | None) -> None:
         self._proc = None
+        self._job_handle = None
         self._loaded_key = None
-        self._cleanup_user_dir()
+        try:
+            try:
+                try:
+                    self._terminate_proc(proc)
+                except OSError as exc:
+                    logger.warning("Failed to terminate PoB2 worker: %s", exc)
+            finally:
+                try:
+                    close_windows_job_object(job_handle)
+                except OSError as exc:
+                    logger.warning("Failed to close PoB2 worker job handle: %s", exc)
+        finally:
+            self._cleanup_user_dir()
+
+    def _kill(self) -> None:
+        self._cleanup_resources(self._proc, self._job_handle)
 
     def _request(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         assert self._proc and self._proc.stdin
