@@ -425,7 +425,6 @@ _PIPE_VERIFY_RE = re.compile(
     r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b",
     re.IGNORECASE,
 )
-_PIPE_CONSUMER_RE = re.compile(r"\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b", re.IGNORECASE)
 
 
 def _is_pytest_module(name: str) -> bool:
@@ -2150,7 +2149,7 @@ def _check_f11_script_body(
                 )
         pipe_check_text = re.sub(r"\|&", "|", unquoted_pipe)
         piped_verify = bool(_PIPE_VERIFY_RE.search(pipe_check_text)) or (
-            has_verify and bool(_PIPE_CONSUMER_RE.search(pipe_check_text))
+            has_verify and len(stages) > 1
         )
         if not pipefail_stack[-1] and piped_verify:
             return (
