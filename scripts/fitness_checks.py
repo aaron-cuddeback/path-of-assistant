@@ -885,6 +885,30 @@ def _unwrap_stage_tokens(stage: str) -> list[str]:
     return tokens[i:]
 
 
+def _tokens_from_launcher(stage: str) -> list[str]:
+    rem = _unwrap_stage_tokens(stage)
+    if not rem:
+        return rem
+    base = rem[0].rsplit("/", 1)[-1].lower()
+    if (
+        base in _POSIX_SHELLS
+        or base in _PWSH_SHELLS
+        or base in {"eval", "source", ".", "hash", "coproc"}
+        or _PYTHON_BIN_RE.match(rem[0]) is not None
+    ):
+        return rem
+    for i, tok in enumerate(rem[1:], start=1):
+        nested = tok.rsplit("/", 1)[-1].lower()
+        if (
+            nested in _POSIX_SHELLS
+            or nested in _PWSH_SHELLS
+            or nested in {"eval", "source", ".", "hash", "coproc"}
+            or _PYTHON_BIN_RE.match(tok) is not None
+        ):
+            return rem[i:]
+    return rem
+
+
 def _command_is_negated(unquoted_words: list[str]) -> bool:
     saw_bang = False
     i = 0
@@ -922,7 +946,7 @@ def _is_brace_group_close(text: str, i: int) -> bool:
 
 
 def _python_c_code(stage: str) -> str | None:
-    rem = _unwrap_stage_tokens(stage)
+    rem = _tokens_from_launcher(stage)
     if not rem or _PYTHON_BIN_RE.match(rem[0]) is None:
         return None
     j = 1
@@ -948,7 +972,7 @@ def _shell_is_python(shell_spec: object) -> bool:
 
 
 def _sourced_path_from_stage(stage: str) -> str | None:
-    rem = _unwrap_stage_tokens(stage)
+    rem = _tokens_from_launcher(stage)
     if len(rem) >= 2 and rem[0] in ("source", "."):
         return rem[1]
     if rem and rem[0] in ("source", "."):
@@ -956,10 +980,11 @@ def _sourced_path_from_stage(stage: str) -> str | None:
     return None
 
 
-def _resolve_sourced_script(root: Path, raw_path: str) -> Path | None:
+def _resolve_sourced_script(root: Path, cwd: Path, raw_path: str) -> Path | None:
     if not raw_path or raw_path.startswith("$") or any(ch in raw_path for ch in "*?[]"):
         return None
-    candidate = (root / raw_path).resolve()
+    raw = Path(raw_path)
+    candidate = raw.resolve() if raw.is_absolute() else (cwd / raw_path).resolve()
     try:
         candidate.relative_to(root.resolve())
     except ValueError:
@@ -970,15 +995,35 @@ def _resolve_sourced_script(root: Path, raw_path: str) -> Path | None:
 
 
 def _hash_rebinds_command(stage: str) -> bool:
-    rem = _unwrap_stage_tokens(stage)
+    rem = _tokens_from_launcher(stage)
     if not rem or rem[0].rsplit("/", 1)[-1] != "hash":
         return False
     return "-p" in rem[1:]
 
 
 def _stage_is_coproc(stage: str) -> bool:
-    rem = _unwrap_stage_tokens(stage)
+    rem = _tokens_from_launcher(stage)
     return bool(rem) and rem[0] == "coproc"
+
+
+def _eval_args_are_dynamic(stage: str) -> bool:
+    rem = _tokens_from_launcher(stage)
+    if not rem or rem[0] != "eval":
+        return False
+    if len(rem) == 1:
+        return True
+    return any("$" in arg or "`" in arg for arg in rem[1:])
+
+
+def _script_has_dynamic_eval(script: str) -> bool:
+    for raw_cmd in _split_shell_commands(script):
+        if _eval_args_are_dynamic(raw_cmd):
+            return True
+        if "eval" in raw_cmd and ("$" in raw_cmd or "`" in raw_cmd):
+            rem = _tokens_from_launcher(raw_cmd)
+            if rem and rem[0] == "eval":
+                return True
+    return False
 
 
 def _buffer_is_coproc_prefix(buf: str) -> bool:
@@ -1416,7 +1461,7 @@ def _posix_flags_enable_errexit(flags: list[str]) -> bool:
 
 def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tuple[str, bool]]:
     scripts: list[tuple[str, bool]] = []
-    rem = _unwrap_stage_tokens(stage)
+    rem = _tokens_from_launcher(stage)
     if not rem:
         return scripts
     cmd_base = rem[0].rsplit("/", 1)[-1].lower()
@@ -1498,6 +1543,7 @@ def _check_f11_script_body(
     idx: int,
     *,
     root: Path,
+    cwd: Path,
     depth: int = 0,
     outer_verify: bool = False,
     errexit_initial: bool = True,
@@ -1505,6 +1551,22 @@ def _check_f11_script_body(
     if depth > _MAX_SHELL_DEPTH:
         return None
     is_verify_block = outer_verify or bool(_VERIFY_KW_RE.search(script))
+    if not is_verify_block:
+        for raw_cmd in _split_shell_commands(script):
+            sourced = _sourced_path_from_stage(raw_cmd)
+            if sourced is None:
+                continue
+            resolved = _resolve_sourced_script(root, cwd, sourced)
+            if resolved is None:
+                continue
+            sourced_body = resolved.read_text(encoding="utf-8", errors="ignore")
+            if _VERIFY_KW_RE.search(sourced_body):
+                is_verify_block = True
+                break
+    if is_verify_block and _script_has_dynamic_eval(script):
+        return (
+            f"eval of unexpanded arguments on verification step in {rel} ({job_id}#{idx})"
+        )
     if depth == 0:
         for pytest_args in _scan_shell_script_for_pytest(script, 0):
             if not _has_pytest_rs_flag(pytest_args):
@@ -1533,6 +1595,7 @@ def _check_f11_script_body(
             job_id,
             idx,
             root=root,
+            cwd=cwd,
             depth=depth + 1,
             outer_verify=False,
             errexit_initial=False,
@@ -1553,6 +1616,7 @@ def _check_f11_script_body(
             job_id,
             idx,
             root=root,
+            cwd=cwd,
             depth=depth + 1,
             outer_verify=False,
             errexit_initial=False,
@@ -1620,8 +1684,14 @@ def _check_f11_script_body(
                         f"exit-code masking (unconditional 'exit 0' after verification command) in {rel} ({job_id}#{idx}): "
                         f"{stage} (remove the forced exit 0 so failures stop the job)"
                     )
-            rem = _unwrap_stage_tokens(stage)
-            if rem and rem[0] == "eval" and len(rem) > 1:
+            rem = _tokens_from_launcher(stage)
+            if rem and rem[0] == "eval" and _eval_args_are_dynamic(stage):
+                if is_verify_block:
+                    return (
+                        f"eval of unexpanded arguments on verification step in {rel} ({job_id}#{idx}): "
+                        f"{stage}"
+                    )
+            elif rem and rem[0] == "eval" and len(rem) > 1:
                 inner_script = " ".join(rem[1:])
                 if _VERIFY_KW_RE.search(inner_script):
                     nested_verify = True
@@ -1631,6 +1701,7 @@ def _check_f11_script_body(
                     job_id,
                     idx,
                     root=root,
+                    cwd=cwd,
                     depth=depth + 1,
                     outer_verify=is_verify_block,
                     errexit_initial=errexit_enabled_stack[-1],
@@ -1651,13 +1722,12 @@ def _check_f11_script_body(
                     )
             sourced = _sourced_path_from_stage(stage)
             if sourced is not None:
-                resolved = _resolve_sourced_script(root, sourced)
+                resolved = _resolve_sourced_script(root, cwd, sourced)
                 if resolved is None:
-                    if is_verify_block:
-                        return (
-                            f"source/. of unresolved script on verification step in {rel} ({job_id}#{idx}): "
-                            f"{stage}"
-                        )
+                    return (
+                        f"source/. of unresolved script on verification step in {rel} ({job_id}#{idx}): "
+                        f"{stage}"
+                    )
                 else:
                     sourced_body = resolved.read_text(encoding="utf-8", errors="ignore")
                     sourced_clean = "\n".join(
@@ -1671,6 +1741,7 @@ def _check_f11_script_body(
                         job_id,
                         idx,
                         root=root,
+                        cwd=cwd,
                         depth=depth + 1,
                         outer_verify=is_verify_block or bool(_VERIFY_KW_RE.search(sourced_clean)),
                         errexit_initial=errexit_enabled_stack[-1],
@@ -1698,6 +1769,7 @@ def _check_f11_script_body(
                     job_id,
                     idx,
                     root=root,
+                    cwd=cwd,
                     depth=depth + 1,
                     outer_verify=False,
                     errexit_initial=inner_errexit,
@@ -1991,6 +2063,27 @@ def _default_shell_from_container(obj: dict[object, object]) -> object:
     return None
 
 
+def _default_working_directory_from_container(obj: dict[object, object]) -> object:
+    defaults = obj.get("defaults")
+    if isinstance(defaults, dict):
+        run_cfg = defaults.get("run")
+        if isinstance(run_cfg, dict):
+            return run_cfg.get("working-directory")
+    return None
+
+
+def _resolve_step_cwd(root: Path, working_directory: object) -> Path:
+    if not isinstance(working_directory, str) or not working_directory.strip():
+        return root
+    raw = Path(working_directory)
+    candidate = raw.resolve() if raw.is_absolute() else (root / working_directory).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
+        return root
+    return candidate
+
+
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
@@ -2005,6 +2098,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
         if not isinstance(doc, dict):
             continue
         wf_shell: object = _default_shell_from_container(doc)
+        wf_wd: object = _default_working_directory_from_container(doc)
         jobs: object = doc.get("jobs")
         if not isinstance(jobs, dict):
             continue
@@ -2014,6 +2108,9 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
             job_shell: object = _default_shell_from_container(job)
             if job_shell is None:
                 job_shell = wf_shell
+            job_wd: object = _default_working_directory_from_container(job)
+            if job_wd is None:
+                job_wd = wf_wd
             steps: object = job.get("steps")
             if not isinstance(steps, list):
                 continue
@@ -2027,6 +2124,10 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 step_shell: object = step.get("shell")
                 if step_shell is None:
                     step_shell = job_shell
+                step_wd: object = step.get("working-directory")
+                if step_wd is None:
+                    step_wd = job_wd
+                step_cwd = _resolve_step_cwd(root, step_wd)
                 logical_lines = _join_line_continuations(_strip_shell_comments(raw_run))
                 cleaned = "\n".join(logical_lines)
                 step_coe = _is_continue_on_error_enabled(step.get("continue-on-error"))
@@ -2056,6 +2157,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                     job_id,
                     idx,
                     root=root,
+                    cwd=step_cwd,
                     errexit_initial=_shell_enables_errexit(step_shell),
                 )
                 if err:

@@ -310,6 +310,9 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("eval_set_plus_e_then_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          eval 'set +e'\n          python -m pytest -q -rs backend/tests\n", False, "errexit disabled"),
         ("eval_dq_set_plus_e_then_verify", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: |\n          eval "set +e"\n          python -m pytest -q -rs backend/tests\n', False, "errexit disabled"),
         ("eval_verify_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: eval 'python -m pytest -q -rs backend/tests || echo failed'\n", False, "exit-code masking"),
+        ("eval_var_set_plus_e", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          X='set +e'\n          eval \"$X\"\n          python -m pytest -q -rs backend/tests\n          echo done\n", False, "eval of unexpanded arguments"),
+        ("eval_cmdsubst_set_plus_e", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          eval \"$(printf 'set +e')\"\n          python -m pytest -q -rs backend/tests\n          echo done\n", False, "eval of unexpanded arguments"),
+        ("ionice_bash_c_set_plus_e", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: ionice bash -c "set +e; python -m pytest -q -rs backend/tests; echo done"\n', False, "errexit disabled"),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -423,6 +426,33 @@ def _write_f11_workflow(root: Path, body: str, sourced: dict[str, str] | None = 
             {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\n"},
             True,
             "",
+        ),
+        (
+            "source_working_directory_set_plus_e",
+            "jobs:\n  t:\n    steps:\n      - working-directory: scripts\n        run: |\n          source disable_errexit.sh\n          source run_tests.sh\n",
+            {
+                "scripts/disable_errexit.sh": "set +e\n",
+                "scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\necho done\n",
+            },
+            False,
+            "errexit disabled",
+        ),
+        (
+            "source_unresolved_then_sourced_verify",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          source \"$GITHUB_WORKSPACE/scripts/disable_errexit.sh\"\n          source scripts/run_tests.sh\n",
+            {
+                "scripts/disable_errexit.sh": "set +e\n",
+                "scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\necho done\n",
+            },
+            False,
+            "source/. of unresolved script on verification step",
+        ),
+        (
+            "source_missing_late_then_sourced_verify",
+            "jobs:\n  t:\n    steps:\n      - run: |\n          source scripts/late.sh\n          source scripts/run_tests.sh\n",
+            {"scripts/run_tests.sh": "python -m pytest -q -rs backend/tests\necho done\n"},
+            False,
+            "source/. of unresolved script on verification step",
         ),
     ],
 )
