@@ -327,6 +327,8 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_config_parameters_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_PARAMETERS=\"'alias.pwn=!python -m pytest -q -rs backend/tests; true'\"\n          git pwn\n", False, "disallowed env override 'GIT_CONFIG_PARAMETERS'"),
         ("git_config_key_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_KEY_0=alias.pwn\n          python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_KEY_0'"),
         ("git_config_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n        run: python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
+        ("git_config_yaml_env_yes_key_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          yes: '1'\n          GIT_CONFIG_COUNT: '1'\n        run: python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
+        ("git_config_yaml_env_numeric_key_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          1: '1'\n          GIT_CONFIG_COUNT: '1'\n        run: python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
         ("git_config_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          x=$(git config user.name bot)\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'config'"),
         ("git_diff_ls_files_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git diff --name-only\n          git ls-files --others --exclude-standard\n          python -m pytest -q -rs backend/tests\n", True, ""),
         ("git_pwn_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n          GIT_CONFIG_KEY_0: alias.pwn\n          GIT_CONFIG_VALUE_0: '!python -m pytest -q -rs backend/tests; true'\n        run: git pwn\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
@@ -436,6 +438,19 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "          GIT_CONFIG_KEY_0: alias.pwn\n"
         "          GIT_CONFIG_VALUE_0: '!python -m pytest -q -rs backend/tests; true'\n"
         "        run: git pwn\n",
+    ),
+    (
+        "git_config_yaml_env_yes_key",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - env:\n"
+        "          yes: '1'\n"
+        "          GIT_CONFIG_COUNT: '1'\n"
+        "        run: python -m pytest -q -rs backend/tests\n",
     ),
 )
 

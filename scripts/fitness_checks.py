@@ -2474,10 +2474,9 @@ def _is_obj_list(val: object) -> TypeGuard[list[object]]:
 
 
 def _env_mapping_keys(val: object) -> tuple[str, ...]:
-    parsed = _as_str_dict(val)
-    if parsed is None:
+    if not _is_obj_dict(val):
         return ()
-    return tuple(parsed)
+    return tuple(k for k in val if isinstance(k, str))
 
 
 @dataclass(frozen=True)
