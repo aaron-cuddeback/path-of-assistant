@@ -490,3 +490,70 @@ def test_build_release_exclusive_lock_times_out_when_held_by_peer(
         assert holder.wait(timeout=5) == 0
 
 
+
+_LOCK_HOLDER = (
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "script, lock_s = sys.argv[1:]\n"
+    "spec = importlib.util.spec_from_file_location('lock_hold', script)\n"
+    "assert spec is not None and spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
+    "    sys.stdout.write('LOCKED\\n')\n"
+    "    sys.stdout.flush()\n"
+    "    sys.stdin.readline()\n"
+)
+_LOCK_PROBE = (
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "script, lock_s, timeout_s = sys.argv[1:]\n"
+    "spec = importlib.util.spec_from_file_location('lock_probe', script)\n"
+    "assert spec is not None and spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "try:\n"
+    "    with mod._exclusive_file_lock(Path(lock_s), timeout_s=float(timeout_s)):\n"
+    "        raise SystemExit('acquired')\n"
+    "except TimeoutError as exc:\n"
+    "    sys.stderr.write(str(exc))\n"
+    "    raise SystemExit(2)\n"
+)
+
+
+def test_build_release_posix_lock_times_out_when_held_past_timeout_s(tmp_path: Path) -> None:
+    lock_path = tmp_path / "dist.lock"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER, str(BUILD_SCRIPT), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    timed_out = False
+    probe: subprocess.CompletedProcess[str] | None = None
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+        try:
+            probe = subprocess.run(
+                [sys.executable, "-c", _LOCK_PROBE, str(BUILD_SCRIPT), str(lock_path), "0.15"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.stdin.close()
+        assert holder.wait(timeout=5) == 0
+    assert timed_out is False
+    assert probe is not None
+    assert probe.returncode == 2
+    assert probe.stdout == ""
+    assert probe.stderr == f"Timed out waiting for lock: {lock_path}"
+
