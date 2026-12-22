@@ -585,7 +585,14 @@ def _blank_quotes(line: str) -> str:
 _WIN_PATH_TOKEN_RE = re.compile(
     r'(["\'])((?:[A-Za-z]:\\|\\\\[^\\/\s"\']+\\)[^"\']*)\1'
     r"|((?:[A-Za-z]:\\|\\\\[^\\/\s\"']+\\)[^\s\"']+)"
-    r"|((?:\.{1,2}\\[^\\/\s\"']+|[^\\/\s\"']+\\[^\\/\s\"']+)[^\s\"']*)"
+    r"|((?:"
+    r"\.{1,2}\\[^\s\"']+"
+    r"|(?:[^\\/\s\"']+\\){2,}[^\s\"']+"
+    r"|[^\\/\s\"']+\\[^\\/\s\"']+\.(?:exe|cmd|bat)"
+    r"|[^\\/\s\"']+\\(?:pytest|py\.test|python(?:3(?:\.\d+)?)?|py|bash|sh|dash|zsh|ksh|"
+    r"pwsh|powershell|coverage|npm)(?:\.(?:exe|cmd|bat))?"
+    r")[^\s\"']*)",
+    re.IGNORECASE,
 )
 
 
@@ -2779,7 +2786,9 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                     continue
                 logical_lines = _join_line_continuations(_strip_shell_comments(step.run))
                 cleaned = "\n".join(logical_lines)
-                has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned))
+                has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned)) or _script_has_verify(
+                    cleaned, is_pwsh=_is_pwsh_shell(step.shell)
+                )
                 if (job.continue_on_error or step.continue_on_error) and has_verify_kw:
                     scope = "job" if job.continue_on_error else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{step.index})"
