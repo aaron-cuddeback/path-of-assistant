@@ -21,3 +21,4 @@ This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in 
 | Keep `backend/data/*.json` unchanged outside explicit manual game-data syncs | Operator review and `git diff upstream-base -- backend/data/` | 4 Prose |
 | Land pull requests manually with zero auto-merge or unapproved releases | Operator authority (single-maintainer branch protection on `main`) | 4 Prose |
 | Report untested target-OS gaps (such as Windows desktop overlay) and CI skip reasons | Operator review and mandatory `-rs` output | 4 Prose |
+| When Repowise MCP is connected, query it first for pushed `main` orientation (`get_answer`, `search_codebase`, `get_context`, `get_why`, `get_risk`); verify local edits, unpushed branches, worktrees, diffs, and tests on disk | Operator review (unavailable offline or when unindexed) | 4 Prose |
