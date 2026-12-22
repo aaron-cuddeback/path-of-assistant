@@ -1502,8 +1502,13 @@ def _matrix_keys_in_runs_on(labels: list[str]) -> set[str]:
         for match in _MATRIX_REF_RE.finditer(label):
             key = match.group(1) or match.group(2)
             if key:
-                keys.add(key)
+                keys.add(key.lower())
     return keys
+
+
+def _dict_values_for_key_ci(mapping: dict[str, object], key: str) -> list[object]:
+    wanted = key.lower()
+    return [value for item_key, value in mapping.items() if item_key.lower() == wanted]
 
 
 def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> bool:
@@ -1517,7 +1522,8 @@ def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> 
     if matrix_dict is None:
         return True
     for key in keys:
-        if key not in matrix_dict or _value_may_be_windows_runner(matrix_dict.get(key)):
+        values = _dict_values_for_key_ci(matrix_dict, key)
+        if not values or any(_value_may_be_windows_runner(value) for value in values):
             return True
     include = matrix_dict.get("include")
     if include is None:
@@ -1529,7 +1535,7 @@ def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> 
         if item_dict is None:
             return True
         for key in keys:
-            if key in item_dict and _value_may_be_windows_runner(item_dict.get(key)):
+            if any(_value_may_be_windows_runner(value) for value in _dict_values_for_key_ci(item_dict, key)):
                 return True
     return False
 
@@ -1537,13 +1543,16 @@ def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> 
 def _runs_on_is_resolved_matrix_ref(labels: list[str]) -> bool:
     saw_expr = False
     for label in labels:
-        blocks = _EXPR_BLOCK_RE.findall(label)
+        stripped = label.strip()
+        blocks = _EXPR_BLOCK_RE.findall(stripped)
         if not blocks:
-            if "${{" in label:
+            if "${{" in stripped:
                 return False
             continue
         saw_expr = True
-        if any(_PURE_MATRIX_EXPR_RE.fullmatch(block) is None for block in blocks):
+        if len(blocks) != 1 or _PURE_MATRIX_EXPR_RE.fullmatch(blocks[0]) is None:
+            return False
+        if _EXPR_BLOCK_RE.sub("", stripped).strip():
             return False
     return saw_expr
 
