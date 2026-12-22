@@ -1961,26 +1961,21 @@ async def update_status_endpoint(force: bool = False):
 async def apply_update_endpoint():
     cancel_update_on_close()
     result = await apply_update(app.version)
-    if result["status"] == "busy":
-        raise HTTPException(status_code=409, detail=result["message"])
-    return result
+    raise HTTPException(status_code=410, detail=result["message"])
 
 
 @app.post("/api/update/restart", dependencies=[Depends(_same_site_request)])
 async def restart_after_update_endpoint():
     cancel_update_on_close()
     result = trigger_restart()
-    status = result["status"]
-    if status != "restarting":
-        code = 409 if status in ("busy", "not_pending") else (400 if status == "unsupported" else 500)
-        raise HTTPException(status_code=code, detail=result["message"])
-    return {"restarting": True, "target_version": result["target_version"]}
+    raise HTTPException(status_code=410, detail=result["message"])
 
 
 @app.post("/api/update/on-close", dependencies=[Depends(_same_site_request)])
 async def update_on_close_endpoint():
-    scheduled = schedule_update_on_close(app.version)
-    return {"scheduled": scheduled}
+    cancel_update_on_close()
+    result = await apply_update(app.version)
+    raise HTTPException(status_code=410, detail=result["message"])
 
 
 # Serve static exported Next.js frontend when running as a single-server desktop app
