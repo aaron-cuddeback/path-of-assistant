@@ -23,6 +23,7 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -337,6 +338,29 @@ def verify_archive_entries(
     return len(rels)
 
 
+def _check_zip_unicode_extra(raw_name: str, extra: bytes) -> None:
+    pos = 0
+    n = len(extra)
+    while pos + 4 <= n:
+        header_id, data_size = struct.unpack_from("<HH", extra, pos)
+        pos += 4
+        if pos + data_size > n:
+            if header_id == 0x7075:
+                raise ValueError(f"Release zip has truncated 0x7075 extra field: {raw_name!r}")
+            return
+        if header_id == 0x7075:
+            payload = extra[pos : pos + data_size]
+            if len(payload) < 5 or payload[0] != 1:
+                raise ValueError(f"Release zip has malformed 0x7075 extra field: {raw_name!r}")
+            try:
+                upath = payload[5:].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Release zip has invalid UTF-8 0x7075 extra field: {raw_name!r}") from exc
+            if upath != raw_name:
+                raise ValueError(f"Release zip 0x7075 extra field mismatch (orig={raw_name!r}, extra={upath!r})")
+        pos += data_size
+
+
 def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -> int:
     """Verify a .zip or .tar.gz release archive using the single-source rules."""
     if not archive_path.is_file():
@@ -350,15 +374,23 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
             for info in zf.infolist():
                 raw_val: object = getattr(info, "orig_filename", info.filename)
                 raw_name = raw_val if isinstance(raw_val, str) else info.filename
-                if "\x00" in raw_name:
+                extract_name = info.filename
+                if "\x00" in raw_name or "\x00" in extract_name:
                     raise ValueError(f"Release zip entry contains null byte: {raw_name!r}")
+                if "\\" in raw_name or "\\" in extract_name:
+                    raise ValueError(f"Release archive entry contains backslash: {raw_name!r}")
+                if extract_name != raw_name:
+                    raise ValueError(
+                        f"Release zip entry filename mismatch (orig={raw_name!r}, extract={extract_name!r})"
+                    )
+                _check_zip_unicode_extra(raw_name, info.extra)
                 mode = (info.external_attr >> 16) & 0o177777
                 if stat.S_ISLNK(mode):
-                    raise ValueError(f"Release archive contains forbidden symlink: {raw_name!r}")
-                rel, is_dir = _normalize_archive_rel(raw_name, prefix)
+                    raise ValueError(f"Release archive contains forbidden symlink: {extract_name!r}")
+                rel, is_dir = _normalize_archive_rel(extract_name, prefix)
                 if info.is_dir() or is_dir:
                     if info.file_size != 0:
-                        raise ValueError(f"Release zip directory entry must be empty: {raw_name!r}")
+                        raise ValueError(f"Release zip directory entry must be empty: {extract_name!r}")
                     if rel:
                         names.append(f"{prefix}{rel}/")
                     continue
@@ -367,14 +399,14 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
                         f"Release zip entry must use Unix create_system=3 (got {info.create_system}): {rel!r}"
                     )
                 if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
-                    raise ValueError(f"Release zip contains non-regular member: {raw_name!r}")
+                    raise ValueError(f"Release zip contains non-regular member: {extract_name!r}")
                 if mode & 0o7000:
                     raise ValueError(f"Release zip entry has forbidden setuid/setgid/sticky bits: {rel!r}")
                 if rel.lower().endswith(".sh"):
                     if not (mode & 0o111):
                         raise ValueError(f"Release zip .sh entry is missing executable mode bits: {rel!r}")
                 exec_modes[rel] = mode & 0o7777
-                names.append(raw_name)
+                names.append(extract_name)
             return verify_archive_entries(
                 names,
                 require_frontend_index=require_frontend_index,

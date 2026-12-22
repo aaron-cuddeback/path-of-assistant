@@ -372,3 +372,42 @@ def test_should_include_and_verify_archive_reject_case_variant_frontend_exclusio
             )
 
     assert br._should_include_tracked("backend/Dockerfile") is True
+
+
+def test_verify_archive_rejects_zip_unicode_extra_field_mismatch(tmp_path: Path) -> None:
+    import struct
+    import zlib
+
+    br = _load_build_release()
+    safe_name = "PathOfAssistant/backend/app/ok.py"
+    evil_target = b"PathOfAssistant/backend/data/server_token"
+    traversal_target = b"PathOfAssistant/../evil.py"
+
+    def _build_spoofed_zip(path: Path, target: bytes, *, valid_crc: bool) -> Path:
+        info = zipfile.ZipInfo(safe_name)
+        info.create_system = 3
+        info.external_attr = (0o100644 & 0xFFFF) << 16
+        crc = zlib.crc32(safe_name.encode("utf-8")) if valid_crc else 0xDEADBEEF
+        payload = struct.pack("<BI", 1, crc) + target
+        info.extra = struct.pack("<HH", 0x7075, len(payload)) + payload
+        return _make_zip(path, _base_zip_entries(), extra_infos=[(info, b"x = 1\n")])
+
+    spoof_valid_crc = _build_spoofed_zip(tmp_path / "spoof_crc.zip", evil_target, valid_crc=True)
+    with pytest.raises(ValueError, match="filename mismatch"):
+        br.verify_archive(spoof_valid_crc)
+
+    spoof_traversal = _build_spoofed_zip(tmp_path / "spoof_trav.zip", traversal_target, valid_crc=True)
+    with pytest.raises(ValueError, match="filename mismatch"):
+        br.verify_archive(spoof_traversal)
+
+    spoof_bad_crc = _build_spoofed_zip(tmp_path / "spoof_badcrc.zip", evil_target, valid_crc=False)
+    with pytest.raises(ValueError, match="0x7075"):
+        br.verify_archive(spoof_bad_crc)
+
+    matching_info = zipfile.ZipInfo(safe_name)
+    matching_info.create_system = 3
+    matching_info.external_attr = (0o100644 & 0xFFFF) << 16
+    ok_payload = struct.pack("<BI", 1, zlib.crc32(safe_name.encode("utf-8"))) + safe_name.encode("utf-8")
+    matching_info.extra = struct.pack("<HH", 0x7075, len(ok_payload)) + ok_payload
+    matching_zip = _make_zip(tmp_path / "matching_upath.zip", _base_zip_entries(), extra_infos=[(matching_info, b"x = 1\n")])
+    assert br.verify_archive(matching_zip) == 5
