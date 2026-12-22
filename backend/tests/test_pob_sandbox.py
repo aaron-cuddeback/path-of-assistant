@@ -374,3 +374,165 @@ def test_sandboxed_pob_engine_dps_parity_env_and_poa_equip_no_disk_writes(monkey
         assert after_files == before_files, f"poa_equip wrote files to install_dir: {after_files - before_files}"
     finally:
         engine.shutdown()
+
+
+def _fake_worker_proc(responses: list[dict[str, object]]):
+    import io
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in responses))
+            self.stderr = io.StringIO("")
+            self.stdin = io.StringIO()
+            self._alive = True
+            self.pid = 4242
+
+        def poll(self) -> int | None:
+            return None if self._alive else 1
+
+        def kill(self) -> None:
+            self._alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    return _FakeProc()
+
+
+def test_idle_worker_crash_cleans_prior_user_dir_and_job_handle_before_restart(monkeypatch, tmp_path: Path):
+    import app.pob_engine as pe
+    from app.security.pob_sandbox import SandboxSpawnSpec
+
+    created_dirs: list[Path] = []
+    closed_handles: list[int] = []
+    procs: list[object] = []
+    next_handle = {"n": 100}
+
+    def fake_attach(_proc: object) -> int:
+        next_handle["n"] += 1
+        return next_handle["n"]
+
+    def fake_close(handle: int | None) -> None:
+        if handle is not None:
+            closed_handles.append(handle)
+
+    def fake_popen(*_args: object, **_kwargs: object):
+        p = _fake_worker_proc([{"ok": True, "ready": True}, {"ok": True}, {"ok": True, "base": {"CombinedDPS": 1}}])
+        procs.append(p)
+        return p
+
+    orig_mkdtemp = pe.tempfile.mkdtemp
+
+    def track_mkdtemp(prefix: str = "") -> str:
+        d = orig_mkdtemp(prefix=prefix, dir=str(tmp_path))
+        created_dirs.append(Path(d))
+        return d
+
+    spec = SandboxSpawnSpec(cmd=["fake-python", "worker.py"], env={"PATH": "/usr/bin", "LANG": "C.UTF-8"}, creationflags=0, preexec_fn=None)
+    monkeypatch.setattr(pe, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pe, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pe, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(pe, "sandbox_spawn_spec", lambda *_a, **_k: spec)
+    monkeypatch.setattr(pe, "attach_windows_job_object", fake_attach)
+    monkeypatch.setattr(pe, "close_windows_job_object", fake_close)
+    monkeypatch.setattr(pe.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(pe.tempfile, "mkdtemp", track_mkdtemp)
+
+    eng = pe.PobEngine()
+    try:
+        r1 = eng.compare_item("<PathOfBuilding2/>", SAMPLE_RING)
+        assert r1 is not None and r1.get("ok") is True
+        user_dir_1 = created_dirs[0]
+        assert user_dir_1.exists()
+
+        setattr(procs[0], "_alive", False)
+        r2 = eng.compare_item("<PathOfBuilding2/>", SAMPLE_RING)
+        assert r2 is not None and r2.get("ok") is True
+        assert not user_dir_1.exists(), "prior user_dir leaked after idle worker crash"
+        assert 101 in closed_handles, "prior Windows Job Object handle leaked after idle worker crash"
+    finally:
+        eng.shutdown()
+
+
+def test_popen_oserror_cleans_user_dir_and_backs_off(monkeypatch, tmp_path: Path):
+    import app.pob_engine as pe
+    from app.security.pob_sandbox import SandboxSpawnSpec
+
+    created_dirs: list[Path] = []
+    popen_calls = {"n": 0}
+    orig_mkdtemp = pe.tempfile.mkdtemp
+
+    def track_mkdtemp(prefix: str = "") -> str:
+        d = orig_mkdtemp(prefix=prefix, dir=str(tmp_path))
+        created_dirs.append(Path(d))
+        return d
+
+    def fail_popen(*_args: object, **_kwargs: object):
+        popen_calls["n"] += 1
+        raise OSError("simulated fork/exec failure")
+
+    spec = SandboxSpawnSpec(cmd=["fake-python", "worker.py"], env={"PATH": "/usr/bin", "LANG": "C.UTF-8"}, creationflags=0, preexec_fn=None)
+    monkeypatch.setattr(pe, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pe, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pe, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(pe, "sandbox_spawn_spec", lambda *_a, **_k: spec)
+    monkeypatch.setattr(pe.subprocess, "Popen", fail_popen)
+    monkeypatch.setattr(pe.tempfile, "mkdtemp", track_mkdtemp)
+
+    eng = pe.PobEngine()
+    assert eng.compare_item("<PathOfBuilding2/>", SAMPLE_RING) is None
+    assert popen_calls["n"] == 1
+    assert len(created_dirs) == 1 and not created_dirs[0].exists()
+    assert eng._user_dir is None
+    assert eng.available() is False
+
+
+def test_sandbox_failure_backs_off_without_second_spawn_attempt(monkeypatch, tmp_path: Path):
+    import app.pob_engine as pe
+    from app.security.pob_sandbox import PobSandboxUnavailableError
+
+    sandbox_calls = {"n": 0}
+    popen_calls = {"n": 0}
+
+    def fail_sandbox(*_a: object, **_k: object):
+        sandbox_calls["n"] += 1
+        raise PobSandboxUnavailableError("AppArmor blocked userns")
+
+    def count_popen(*_a: object, **_k: object):
+        popen_calls["n"] += 1
+        raise AssertionError("Popen must never run when sandbox fails")
+
+    monkeypatch.setattr(pe, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pe, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pe, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(pe, "sandbox_spawn_spec", fail_sandbox)
+    monkeypatch.setattr(pe.subprocess, "Popen", count_popen)
+
+    eng = pe.PobEngine()
+    assert eng.compare_item("<PathOfBuilding2/>", SAMPLE_RING) is None
+    assert popen_calls["n"] == 0
+    assert sandbox_calls["n"] == 1
+    why = eng.unavailable_reason()
+    assert why is not None and why["code"] == "engine_paused"
+
+
+def test_warmup_backoff_blocks_queued_item_op_under_lock(monkeypatch, tmp_path: Path):
+    import app.pob_engine as pe
+
+    sandbox_calls = {"n": 0}
+
+    def count_sandbox(*_a: object, **_k: object):
+        sandbox_calls["n"] += 1
+        raise AssertionError("sandbox_spawn_spec must not run while backed off")
+
+    monkeypatch.setattr(pe, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pe, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pe, "sandbox_spawn_spec", count_sandbox)
+
+    eng = pe.PobEngine()
+    assert eng.available() is True
+    eng._back_off("warm_up sandbox failure")
+    assert eng._run_item_op("<PathOfBuilding2/>", {"op": "compare", "item": SAMPLE_RING}, 5.0, "compare") is None
+    assert sandbox_calls["n"] == 0
+
