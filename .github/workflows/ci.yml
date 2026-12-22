@@ -25,7 +25,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Build static frontend
+      - name: Build static frontend offline (no lifecycle scripts, no retries)
         working-directory: frontend
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -39,13 +39,19 @@ jobs:
           cache: "pip"
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install hash-locked runtime dependencies and dev checks
+      - name: Install hash-locked runtime dependencies and pinned dev checks
         run: |
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
       - name: Check shell script syntax
         run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-linux.sh
+
+      - name: Run fast CI fitness checks
+        run: python scripts/fitness_checks.py
+
+      - name: Check drift-free reference documentation and built frontend output
+        run: python scripts/gen_reference.py --check --check-frontend-out
 
       - name: Enforce diagnostic baseline ratchet
         run: python scripts/check_diagnostic_ratchet.py --check --python "$(which python)"
@@ -56,8 +62,8 @@ jobs:
       - name: Run backend test suite
         run: python -m pytest -q backend/tests
 
-      - name: Run security, characterization, and differential suites
-        run: python -m pytest -v tests/security tests/characterization tests/differential
+      - name: Run security, characterization, differential, and CI mutation suites
+        run: python -m pytest -v tests/security tests/characterization tests/differential tests/ci
 
   windows:
     runs-on: windows-latest
@@ -74,7 +80,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Build static frontend
+      - name: Build static frontend offline
         working-directory: frontend
         shell: pwsh
         run: |
@@ -94,13 +100,21 @@ jobs:
         shell: pwsh
         run: python -m pip install --require-hashes -r backend/requirements.lock.txt
 
+      - name: Run fast CI fitness checks
+        shell: pwsh
+        run: python scripts/fitness_checks.py
+
+      - name: Check drift-free reference documentation and built frontend output
+        shell: pwsh
+        run: python scripts/gen_reference.py --check --check-frontend-out
+
       - name: Run backend tests on Windows
         shell: pwsh
         run: python -m pytest -q backend/tests
 
-      - name: Run security tests on Windows
+      - name: Run security and CI suites on Windows
         shell: pwsh
-        run: python -m pytest -v tests/security
+        run: python -m pytest -v tests/security tests/ci
 
       - name: Smoke-test Windows zip bundle exclusions
         shell: pwsh
