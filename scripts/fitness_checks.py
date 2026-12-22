@@ -1445,18 +1445,35 @@ def _label_is_windows(label: str) -> bool:
     return token == "windows" or token.startswith("windows-")
 
 
+def _label_proves_non_windows(label: str) -> bool:
+    token = label.strip().lower()
+    return token in {"ubuntu", "macos", "linux"} or token.startswith(("ubuntu-", "macos-"))
+
+
+def _runs_on_mapping_value(runs_on: dict[object, object], key: str) -> object:
+    wanted = key.lower()
+    for item_key, value in runs_on.items():
+        if isinstance(item_key, str) and item_key.lower() == wanted:
+            return value
+    return None
+
+
 def _runs_on_labels(runs_on: object) -> list[str]:
     if isinstance(runs_on, str):
         return [runs_on]
     if _is_obj_list(runs_on):
         return [item for item in runs_on if isinstance(item, str)]
     if _is_obj_dict(runs_on):
-        raw_labels = runs_on.get("labels")
+        raw_labels = _runs_on_mapping_value(runs_on, "labels")
         if isinstance(raw_labels, str):
             return [raw_labels]
         if _is_obj_list(raw_labels):
             return [item for item in raw_labels if isinstance(item, str)]
     return []
+
+
+def _runs_on_has_group(runs_on: object) -> bool:
+    return _is_obj_dict(runs_on) and _runs_on_mapping_value(runs_on, "group") is not None
 
 
 def _value_has_windows_label(val: object) -> bool:
@@ -1562,7 +1579,7 @@ def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None)
     if any(_label_is_windows(label) for label in labels):
         return True
     if not any("${{" in label for label in labels):
-        return False
+        return _runs_on_has_group(runs_on) and not any(_label_proves_non_windows(label) for label in labels)
     if job_dict is None:
         return True
     keys = _matrix_keys_in_runs_on(labels)
@@ -2744,7 +2761,7 @@ def _check_f11_script_body(
                 if (
                     is_pwsh
                     and completed_verify_stack[-1]
-                    and prev_sep in ("\n", ";")
+                    and prev_sep in ("\n", ";", "&")
                     and stage.strip()
                     and not _pwsh_preserves_native_status(stage)
                 ):
