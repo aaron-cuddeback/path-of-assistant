@@ -266,18 +266,40 @@ def verify_archive_entries(
     prefix = f"{BUNDLE_TOP_DIR}/"
     rels: list[str] = []
     seen_exact: set[str] = set()
-    seen_lower: dict[str, str] = {}
+    seen_files_cf: dict[str, str] = {}
+    seen_dirs_cf: dict[str, str] = {}
+
+    def _register_parents(rel_path: str, label: str) -> None:
+        parts = rel_path.split("/")
+        for i in range(1, len(parts)):
+            parent = "/".join(parts[:i])
+            parent_cf = parent.casefold()
+            if parent_cf in seen_files_cf:
+                raise ValueError(
+                    f"File/directory collision in release archive: {seen_files_cf[parent_cf]!r} vs {label!r}"
+                )
+            seen_dirs_cf.setdefault(parent_cf, label)
+
     for name in names:
         rel, is_dir = _normalize_archive_rel(name, prefix)
+        if not rel:
+            continue
+        rel_cf = rel.casefold()
         if is_dir:
+            if rel_cf in seen_files_cf:
+                raise ValueError(f"File/directory collision in release archive: {seen_files_cf[rel_cf]!r} vs {rel + '/'!r}")
+            _register_parents(rel, f"{rel}/")
+            seen_dirs_cf.setdefault(rel_cf, f"{rel}/")
             continue
         if rel in seen_exact:
             raise ValueError(f"Duplicate release archive entry: {rel!r}")
-        low = rel.lower()
-        if low in seen_lower:
-            raise ValueError(f"Case-insensitive collision in release archive: {rel!r} vs {seen_lower[low]!r}")
+        if rel_cf in seen_files_cf:
+            raise ValueError(f"Case-insensitive collision in release archive: {rel!r} vs {seen_files_cf[rel_cf]!r}")
+        if rel_cf in seen_dirs_cf:
+            raise ValueError(f"File/directory collision in release archive: {rel!r} vs {seen_dirs_cf[rel_cf]!r}")
+        _register_parents(rel, rel)
         seen_exact.add(rel)
-        seen_lower[low] = rel
+        seen_files_cf[rel_cf] = rel
         rels.append(rel)
     bad_excl = [r for r in rels if not _should_include_tracked(r)]
     if bad_excl:
@@ -328,15 +350,23 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
                     raise ValueError(f"Release archive contains forbidden symlink: {info.filename!r}")
                 rel, is_dir = _normalize_archive_rel(info.filename, prefix)
                 if info.is_dir() or is_dir:
+                    if info.file_size != 0:
+                        raise ValueError(f"Release zip directory entry must be empty: {info.filename!r}")
+                    if rel:
+                        names.append(f"{prefix}{rel}/")
                     continue
-                if rel.endswith(".sh"):
-                    if info.create_system != 3:
-                        raise ValueError(
-                            f"Release zip .sh entry must use Unix create_system=3 (got {info.create_system}): {rel!r}"
-                        )
+                if info.create_system != 3:
+                    raise ValueError(
+                        f"Release zip entry must use Unix create_system=3 (got {info.create_system}): {rel!r}"
+                    )
+                if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                    raise ValueError(f"Release zip contains non-regular member: {info.filename!r}")
+                if mode & 0o7000:
+                    raise ValueError(f"Release zip entry has forbidden setuid/setgid/sticky bits: {rel!r}")
+                if rel.lower().endswith(".sh"):
                     if not (mode & 0o111):
                         raise ValueError(f"Release zip .sh entry is missing executable mode bits: {rel!r}")
-                    exec_modes[rel] = mode & 0o7777
+                exec_modes[rel] = mode & 0o7777
                 names.append(info.filename)
             return verify_archive_entries(
                 names,
@@ -350,8 +380,12 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
             for member in tf.getmembers():
                 if member.issym() or member.islnk():
                     raise ValueError(f"Release archive contains forbidden link member: {member.name!r}")
+                if member.type == tarfile.GNUTYPE_SPARSE:
+                    raise ValueError(f"Release archive contains forbidden sparse tar member: {member.name!r}")
                 if member.isdir():
-                    _normalize_archive_rel(member.name, prefix)
+                    rel, _ = _normalize_archive_rel(member.name, prefix)
+                    if rel:
+                        names.append(f"{prefix}{rel}/")
                     continue
                 if not member.isreg():
                     raise ValueError(f"Release archive contains non-regular tar member: {member.name!r}")
@@ -385,7 +419,7 @@ def create_zip(stage_dir: Path) -> Path:
             info = zipfile.ZipInfo(arcname)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
-            mode = 0o100755 if f.suffix == ".sh" else 0o100644
+            mode = 0o100755 if f.suffix.lower() == ".sh" else 0o100644
             info.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(info, _file_bytes_for_archive(f))
     verify_archive(zip_path)
@@ -410,7 +444,7 @@ def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
             info = tarfile.TarInfo(name=arcname)
             info.size = len(data)
             info.mtime = int(f.stat().st_mtime)
-            info.mode = 0o755 if f.suffix == ".sh" else 0o644
+            info.mode = 0o755 if f.suffix.lower() == ".sh" else 0o644
             info.uid = 0
             info.gid = 0
             info.uname = ""

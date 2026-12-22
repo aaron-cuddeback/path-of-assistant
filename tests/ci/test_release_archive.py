@@ -28,19 +28,22 @@ def _make_zip(
     path: Path,
     entries: list[str],
     *,
+    create_system: int = 3,
     sh_create_system: int = 3,
     sh_mode: int = 0o100755,
     extra_infos: list[tuple[zipfile.ZipInfo, bytes]] | None = None,
 ) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
         for name in entries:
-            if name.endswith(".sh"):
-                info = zipfile.ZipInfo(name)
+            info = zipfile.ZipInfo(name)
+            if name.lower().endswith(".sh"):
                 info.create_system = sh_create_system
                 info.external_attr = (sh_mode & 0xFFFF) << 16
                 zf.writestr(info, b"#!/bin/sh\n")
             else:
-                zf.writestr(name, b"ok")
+                info.create_system = create_system
+                info.external_attr = (0o100644 & 0xFFFF) << 16
+                zf.writestr(info, b"ok")
         for info, data in extra_infos or ():
             zf.writestr(info, data)
     return path
@@ -127,9 +130,45 @@ def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="create_system=3"):
         br.verify_archive(cs0)
 
+    non_sh_cs0 = _make_zip(
+        tmp_path / "non_sh_cs0.zip",
+        [*_base_zip_entries(), "PathOfAssistant/backend/app/win.py"],
+        create_system=0,
+    )
+    with pytest.raises(ValueError, match="create_system=3"):
+        br.verify_archive(non_sh_cs0)
+
     no_exec = _make_zip(tmp_path / "no_exec.zip", _base_zip_entries(), sh_mode=0o100644)
     with pytest.raises(ValueError, match="executable mode bits"):
         br.verify_archive(no_exec)
+
+    upper_sh_cs0 = zipfile.ZipInfo("PathOfAssistant/installer/EVIL.SH")
+    upper_sh_cs0.create_system = 0
+    upper_sh_cs0.external_attr = (0o100644 & 0xFFFF) << 16
+    with pytest.raises(ValueError, match="create_system=3"):
+        br.verify_archive(_make_zip(tmp_path / "upper_sh_cs0.zip", _base_zip_entries(), extra_infos=[(upper_sh_cs0, b"#!/bin/sh\n")]))
+
+    upper_sh_noexec = zipfile.ZipInfo("PathOfAssistant/installer/EVIL.SH")
+    upper_sh_noexec.create_system = 3
+    upper_sh_noexec.external_attr = (0o100644 & 0xFFFF) << 16
+    with pytest.raises(ValueError, match="executable mode bits"):
+        br.verify_archive(_make_zip(tmp_path / "upper_sh_noexec.zip", _base_zip_entries(), extra_infos=[(upper_sh_noexec, b"#!/bin/sh\n")]))
+
+    setuid_sh = _make_zip(tmp_path / "setuid.zip", _base_zip_entries(), sh_mode=0o104755)
+    with pytest.raises(ValueError, match="setuid"):
+        br.verify_archive(setuid_sh)
+
+    fifo_info = zipfile.ZipInfo("PathOfAssistant/backend/pipe")
+    fifo_info.create_system = 3
+    fifo_info.external_attr = (0o010644 & 0xFFFF) << 16
+    with pytest.raises(ValueError, match="non-regular"):
+        br.verify_archive(_make_zip(tmp_path / "fifo.zip", _base_zip_entries(), extra_infos=[(fifo_info, b"")]))
+
+    dir_payload = zipfile.ZipInfo("PathOfAssistant/backend/app/")
+    dir_payload.create_system = 3
+    dir_payload.external_attr = (0o040755 & 0xFFFF) << 16
+    with pytest.raises(ValueError, match="directory entry must be empty"):
+        br.verify_archive(_make_zip(tmp_path / "dir_payload.zip", _base_zip_entries(), extra_infos=[(dir_payload, b"sneaky")]))
 
     missing_sh = _make_zip(
         tmp_path / "missing_sh.zip",
@@ -150,9 +189,16 @@ def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="must start with"):
         br.verify_archive(leading_slash)
 
-    backslash = _make_zip(tmp_path / "bs.zip", [*_base_zip_entries(), "PathOfAssistant/backend\\app\\main.py"])
+    # Bypass ZipInfo.__init__, which normalizes '\' to '/' when os.sep == '\\' on Windows.
+    bs_info = zipfile.ZipInfo("placeholder")
+    bs_info.filename = "PathOfAssistant/backend\\app\\main.py"
+    bs_info.create_system = 3
+    bs_info.external_attr = (0o100644 & 0xFFFF) << 16
+    backslash = _make_zip(tmp_path / "bs.zip", _base_zip_entries(), extra_infos=[(bs_info, b"ok")])
     with pytest.raises(ValueError, match="backslash"):
         br.verify_archive(backslash)
+    with pytest.raises(ValueError, match="backslash"):
+        br.verify_archive_entries([*_base_zip_entries(), "PathOfAssistant/backend\\app\\main.py"])
 
     dup = _make_zip(
         tmp_path / "dup.zip",
@@ -167,6 +213,20 @@ def test_verify_archive_rejects_bad_zip_metadata_and_paths(tmp_path: Path) -> No
     )
     with pytest.raises(ValueError, match="Case-insensitive collision"):
         br.verify_archive(case_coll)
+
+    unicode_coll = _make_zip(
+        tmp_path / "unicode_case.zip",
+        [*_base_zip_entries(), "PathOfAssistant/backend/app/straße.py", "PathOfAssistant/backend/app/STRASSE.py"],
+    )
+    with pytest.raises(ValueError, match="Case-insensitive collision"):
+        br.verify_archive(unicode_coll)
+
+    file_dir_coll = _make_zip(
+        tmp_path / "file_dir.zip",
+        [*_base_zip_entries(), "PathOfAssistant/backend/app/x", "PathOfAssistant/backend/app/x/y.py"],
+    )
+    with pytest.raises(ValueError, match="File/directory collision"):
+        br.verify_archive(file_dir_coll)
 
     sym_info = zipfile.ZipInfo("PathOfAssistant/backend/evil")
     sym_info.create_system = 3
@@ -210,6 +270,11 @@ def test_verify_archive_rejects_tar_links_and_non_regular_members(tmp_path: Path
     fifo.type = tarfile.FIFOTYPE
     with pytest.raises(ValueError, match="non-regular"):
         br.verify_archive(_make_tar(tmp_path / "fifo.tar.gz", _base_tar_entries(), extra_members=[fifo]))
+
+    sparse = tarfile.TarInfo("PathOfAssistant/backend/sparse")
+    sparse.type = tarfile.GNUTYPE_SPARSE
+    with pytest.raises(ValueError, match="sparse"):
+        br.verify_archive(_make_tar(tmp_path / "sparse.tar.gz", _base_tar_entries(), extra_members=[sparse]))
 
 
 def test_verify_archive_accepts_valid_tar_with_exec_scripts(tmp_path: Path) -> None:
