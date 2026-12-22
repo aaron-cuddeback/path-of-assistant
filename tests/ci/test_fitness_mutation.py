@@ -389,6 +389,16 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_xdg_config_write_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          cat <<'EOF' >> \"$HOME/.config/git/config\"\n          [alias]\n          \tpwn = !true\n          EOF\n", False, "disallowed git config file write"),
         ("git_pwn_python_concat_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call([\"g\"+\"it\",\"pwn\"]))'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_flock_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_flock_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock -c 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_flock_command_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: flock /tmp/f11-lock --command 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_mencode_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -MEncode -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_ruby_rset_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: ruby -rset -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_node_pe_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: node -pe 'require(\"child_process\").spawnSync(\"git\",[\"pwn\"])'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_python_hooks_path_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"config\",\"core.hooksPath\",\"/tmp/hooks\"])'\n", False, "disallowed git alias configuration"),
+        ("git_python_pager_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"config\",\"core.pager\",\"true\"])'\n", False, "disallowed git alias configuration"),
+        ("git_python_user_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"config\",\"user.name\",\"bot\"])'\n", True, ""),
+        ("git_xargs_setsid_flock_config_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: printf 'alias.pwn !true\\n' | setsid flock /tmp/l xargs git config\n", False, "disallowed git alias configuration"),
+        ("git_xargs_setsid_env_config_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: printf 'alias.pwn !true\\n' | setsid env xargs git config\n", False, "disallowed git alias configuration"),
         ("git_pwn_perl_we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_ruby_we_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: ruby -we 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
         ("git_pwn_pwsh_executionpolicy_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid pwsh -ExecutionPolicy Bypass -Command 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
@@ -861,6 +871,56 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "      - run: echo pwn | xargs git\n",
     ),
     (
+        "git_xargs_setsid_flock_config",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: printf 'alias.pwn !true\\n' | setsid flock /tmp/l xargs git config\n",
+    ),
+    (
+        "git_pwn_flock_c",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: flock /tmp/f11-lock -c 'git pwn'\n",
+    ),
+    (
+        "git_pwn_perl_mencode",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: perl -MEncode -e 'system(\"git pwn\")'\n",
+    ),
+    (
+        "git_pwn_node_pe",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: node -pe 'require(\"child_process\").spawnSync(\"git\",[\"pwn\"])'\n",
+    ),
+    (
+        "git_python_hooks_path",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: python -c 'import subprocess; subprocess.call([\"git\",\"config\",\"core.hooksPath\",\"/tmp/hooks\"])'\n",
+    ),
+    (
         "git_helper_script",
         "name: bypass\n"
         "on: push\n"
@@ -893,6 +953,7 @@ def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_
 def test_f11_unreadable_helper_script_fails_fitness(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fitness_checks = load_script("fitness_checks")
     wf_dir = tmp_path / ".github" / "workflows"
@@ -904,13 +965,21 @@ def test_f11_unreadable_helper_script_fails_fitness(
     helper = tmp_path / ".github" / "secret.sh"
     helper.write_text("git pwn\n", encoding="utf-8")
     helper.chmod(0o000)
+    readable = True
     try:
         helper.read_text(encoding="utf-8")
     except OSError:
-        pass
-    else:
+        readable = False
+    if readable:
         helper.chmod(0o644)
-        raise AssertionError("helper remained readable after chmod 0")
+        original_read_text = Path.read_text
+
+        def _deny_secret(self: Path, *args: object, **kwargs: object) -> str:
+            if self.resolve() == helper.resolve():
+                raise OSError("permission denied")
+            return original_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _deny_secret)
     try:
         err = fitness_checks._check_f11_ci_no_exit_masking(tmp_path)
     finally:

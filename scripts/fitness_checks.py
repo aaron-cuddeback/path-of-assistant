@@ -1573,6 +1573,18 @@ _INLINE_INTERP_EVAL_FLAGS = {
     "node": frozenset({"-e", "--eval", "-p", "--print"}),
     "nodejs": frozenset({"-e", "--eval", "-p", "--print"}),
 }
+_INTERP_SHORT_BOOL_FLAGS = {
+    "perl": frozenset("aclnpstTuUvwWX"),
+    "ruby": frozenset("acdlnpsSvywW"),
+    "node": frozenset(),
+    "nodejs": frozenset(),
+}
+_INTERP_SHORT_VALUE_FLAGS = {
+    "perl": frozenset("0CdDFIiMmx"),
+    "ruby": frozenset("CEFIKrx"),
+    "node": frozenset("r"),
+    "nodejs": frozenset("r"),
+}
 _ALLOWED_VERIFY_PY_SCRIPTS = frozenset(
     {
         "scripts/fitness_checks.py",
@@ -1858,8 +1870,8 @@ def _git_subcommands_from_python_payload(payload: str) -> list[str]:
     return _git_subcommands_from_python_payload_raw(payload)
 
 
-def _git_subcommands_from_python_payload_raw(payload: str) -> list[str]:
-    found: list[str] = []
+def _git_argvs_from_python_payload_raw(payload: str) -> list[list[str]]:
+    found: list[list[str]] = []
     for match in _PY_GIT_SHELL_RE.finditer(payload):
         git_at = match.start() + match.group(0).lower().rfind("git")
         prev = payload[git_at - 1] if git_at > 0 else ""
@@ -1873,17 +1885,30 @@ def _git_subcommands_from_python_payload_raw(payload: str) -> list[str]:
             if not arg or arg in {")", ";", ",", "]", "}"}:
                 break
             cleaned.append(arg)
-        parsed = _parse_git_subcommand(cleaned)
-        found.append(parsed if parsed is not None else "")
+        found.append(cleaned)
     for match in _PY_GIT_ARGV_RE.finditer(payload):
-        quoted = _PY_QUOTED_ARG_RE.findall(match.group("rest"))
-        parsed = _parse_git_subcommand(quoted)
-        found.append(parsed if parsed is not None else "")
+        found.append(_PY_QUOTED_ARG_RE.findall(match.group("rest")))
     for match in _PY_GIT_CALL_RE.finditer(payload):
-        quoted = _PY_QUOTED_ARG_RE.findall(match.group("rest"))
-        parsed = _parse_git_subcommand(quoted)
+        found.append(_PY_QUOTED_ARG_RE.findall(match.group("rest")))
+    return found
+
+
+def _git_subcommands_from_python_payload_raw(payload: str) -> list[str]:
+    found: list[str] = []
+    for args in _git_argvs_from_python_payload_raw(payload):
+        parsed = _parse_git_subcommand(args)
         found.append(parsed if parsed is not None else "")
     return found
+
+
+def _python_payload_configures_git_alias(payload: str) -> bool:
+    folded = _fold_python_string_concats(payload)
+    for text in (payload, folded):
+        if _payload_configures_git_alias(text):
+            return True
+        if any(_git_args_configure_alias(args) for args in _git_argvs_from_python_payload_raw(text)):
+            return True
+    return False
 
 
 def _skip_setsid_or_cmd(tokens: list[str]) -> list[str]:
@@ -1926,6 +1951,9 @@ def _skip_setsid_or_cmd(tokens: list[str]) -> list[str]:
             if tok == "--":
                 i += 1
                 break
+            if tok in {"-c", "--command"}:
+                payload = tokens[i + 1] if i + 1 < len(tokens) else ""
+                return ["bash", "-c", payload]
             if tok in _FLOCK_VALUE_FLAGS:
                 i += 2
                 continue
@@ -1939,6 +1967,26 @@ def _skip_setsid_or_cmd(tokens: list[str]) -> list[str]:
             return tokens[i:]
         return tokens[i:]
     return tokens
+
+
+def _unwrap_workflow_launchers(tokens: list[str]) -> list[str]:
+    rem = _skip_leading_shell_redirections(tokens)
+    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+    if unwrapped is None:
+        return []
+    rem = _skip_leading_shell_redirections(unwrapped)
+    for _ in range(8):
+        nxt = _skip_setsid_or_cmd(rem)
+        if nxt == rem:
+            break
+        rem = _skip_leading_shell_redirections(nxt)
+        unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
+        if unwrapped is None:
+            return []
+        rem = _skip_leading_shell_redirections(unwrapped)
+        if not rem:
+            return []
+    return rem
 
 
 def _pwsh_command_flag(tok: str) -> bool:
@@ -1989,20 +2037,46 @@ def _shell_inline_payload(tokens: list[str]) -> str | None:
     return None
 
 
-def _clustered_interp_eval_payload(tok: str, flags: frozenset[str], next_tok: str) -> str | None:
+def _interp_eval_letters(base: str) -> frozenset[str]:
+    flags = _INLINE_INTERP_EVAL_FLAGS.get(base, frozenset())
+    return frozenset(flag[1] for flag in flags if len(flag) == 2 and flag.startswith("-") and not flag.startswith("--"))
+
+
+def _interp_short_flag_letters(base: str) -> frozenset[str]:
+    return (
+        _interp_eval_letters(base)
+        | _INTERP_SHORT_BOOL_FLAGS.get(base, frozenset())
+        | _INTERP_SHORT_VALUE_FLAGS.get(base, frozenset())
+    )
+
+
+def _clustered_interp_eval_payload(base: str, tok: str, next_tok: str) -> str | None:
     if not tok.startswith("-") or tok.startswith("--") or tok == "-":
         return None
     cluster = tok[1:]
-    for flag in flags:
-        if flag.startswith("--") or len(flag) != 2:
+    eval_letters = _interp_eval_letters(base)
+    bool_letters = _INTERP_SHORT_BOOL_FLAGS.get(base, frozenset())
+    value_letters = _INTERP_SHORT_VALUE_FLAGS.get(base, frozenset())
+    saw_eval = False
+    i = 0
+    while i < len(cluster):
+        ch = cluster[i]
+        rest = cluster[i + 1 :]
+        if ch in value_letters:
+            return next_tok if saw_eval else None
+        if ch in eval_letters:
+            saw_eval = True
+            if not rest:
+                return next_tok
+            if all(letter in eval_letters or letter in bool_letters for letter in rest):
+                i += 1
+                continue
+            return rest
+        if ch in bool_letters:
+            i += 1
             continue
-        letter = flag[1]
-        idx = cluster.find(letter)
-        if idx < 0:
-            continue
-        attached = cluster[idx + 1 :]
-        return attached if attached else next_tok
-    return None
+        return next_tok if saw_eval else None
+    return next_tok if saw_eval else None
 
 
 def _inline_interp_payload(tokens: list[str]) -> str | None:
@@ -2016,14 +2090,19 @@ def _inline_interp_payload(tokens: list[str]) -> str | None:
             tok = tokens[i]
             if tok in flags:
                 return tokens[i + 1] if i + 1 < len(tokens) else ""
-            clustered = _clustered_interp_eval_payload(tok, flags, tokens[i + 1] if i + 1 < len(tokens) else "")
+            clustered = _clustered_interp_eval_payload(
+                base, tok, tokens[i + 1] if i + 1 < len(tokens) else ""
+            )
             if clustered is not None:
                 return clustered
             for flag in flags:
                 if flag.startswith("--") and tok.startswith(f"{flag}="):
                     return tok.split("=", 1)[1]
                 if not flag.startswith("--") and tok.startswith(flag) and tok != flag:
-                    return tok[len(flag) :]
+                    attached = tok[len(flag) :]
+                    if attached and all(ch in _interp_short_flag_letters(base) for ch in attached):
+                        continue
+                    return attached
             if tok.startswith("-"):
                 i += 1
                 continue
@@ -2434,11 +2513,7 @@ def _static_producer_args(stage: str) -> list[str]:
 
 
 def _stage_xargs_git_tokens(stage: str) -> list[str] | None:
-    tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
-    unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
-    if unwrapped:
-        tokens = _skip_leading_shell_redirections(unwrapped)
-    tokens = _skip_setsid_or_cmd(tokens)
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens or _command_basename(tokens[0]) != "xargs":
         return None
     cmd = _xargs_command_tokens(tokens)
@@ -2496,21 +2571,7 @@ def _launched_git_subcommands(tokens: list[str], *, depth: int = 0) -> list[str]
         return [_GIT_SCAN_LIMIT] if any(_command_basename(tok) == "git" or "git" in tok.lower() for tok in tokens) else []
     if not tokens:
         return []
-    rem = _skip_leading_shell_redirections(tokens)
-    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
-    if not unwrapped:
-        return []
-    rem = _skip_leading_shell_redirections(unwrapped)
-    for _ in range(8):
-        nxt = _skip_setsid_or_cmd(rem)
-        if nxt == rem:
-            break
-        rem = _skip_leading_shell_redirections(nxt)
-        unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
-        if unwrapped:
-            rem = _skip_leading_shell_redirections(unwrapped)
-        if not rem:
-            return []
+    rem = _unwrap_workflow_launchers(tokens)
     if not rem:
         return []
     if rem[0] == "&":
@@ -2571,8 +2632,7 @@ def _launched_git_subcommands(tokens: list[str], *, depth: int = 0) -> list[str]
         payload = _inline_interp_payload(rem)
     if payload is not None:
         found = _git_subcommands_from_python_payload(payload)
-        folded = _fold_python_string_concats(payload)
-        if _payload_configures_git_alias(payload) or _payload_configures_git_alias(folded):
+        if _python_payload_configures_git_alias(payload):
             found.append("config-alias")
         return found
     hidden = _git_tokens_from_argv(rem[1:])
