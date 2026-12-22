@@ -1469,11 +1469,47 @@ def _value_has_windows_label(val: object) -> bool:
     return False
 
 
-def _matrix_has_windows_label(job_dict: dict[str, object]) -> bool:
+_MATRIX_REF_RE = re.compile(
+    r"matrix(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*['\"]([^'\"]+)['\"]\s*\])",
+    re.IGNORECASE,
+)
+
+
+def _matrix_keys_in_runs_on(labels: list[str]) -> set[str]:
+    keys: set[str] = set()
+    for label in labels:
+        if "${{" not in label:
+            continue
+        for match in _MATRIX_REF_RE.finditer(label):
+            key = match.group(1) or match.group(2)
+            if key:
+                keys.add(key)
+    return keys
+
+
+def _matrix_keys_have_windows_label(job_dict: dict[str, object], keys: set[str]) -> bool:
+    if not keys:
+        return False
     strategy = _as_str_dict(job_dict.get("strategy"))
     if strategy is None:
         return False
-    return _value_has_windows_label(strategy.get("matrix"))
+    matrix = strategy.get("matrix")
+    matrix_dict = _as_str_dict(matrix)
+    if matrix_dict is None:
+        return True
+    for key in keys:
+        if _value_has_windows_label(matrix_dict.get(key)):
+            return True
+    include = matrix_dict.get("include")
+    if _is_obj_list(include):
+        for item in include:
+            item_dict = _as_str_dict(item)
+            if item_dict is None:
+                continue
+            for key in keys:
+                if _value_has_windows_label(item_dict.get(key)):
+                    return True
+    return False
 
 
 def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None) -> bool:
@@ -1482,9 +1518,7 @@ def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None)
         return True
     if job_dict is None:
         return False
-    if any("${{" in label and "matrix." in label.lower() for label in labels):
-        return _matrix_has_windows_label(job_dict)
-    return False
+    return _matrix_keys_have_windows_label(job_dict, _matrix_keys_in_runs_on(labels))
 
 
 def _step_is_pwsh(step_shell: object, runs_on_windows: bool) -> bool:
