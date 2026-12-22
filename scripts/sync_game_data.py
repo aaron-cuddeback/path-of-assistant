@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,7 +132,17 @@ def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[
         else:
             import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+                    time.sleep(0.02)
             try:
                 yield
             finally:
@@ -145,10 +157,25 @@ def _sync_lock_path(root: Path) -> Path:
     return common_dir / "poa-sync-game-data.lock"
 
 
+def _cleanup_stale_sync_temps(root: Path) -> None:
+    backend_dir = root / "backend"
+    data_dir = backend_dir / "data"
+    if root.is_symlink() or backend_dir.is_symlink() or data_dir.is_symlink():
+        return
+    if not backend_dir.is_dir() or not data_dir.is_dir():
+        return
+    if not data_dir.resolve().is_relative_to(root.resolve()):
+        return
+    for candidate in data_dir.glob(".poa_sync_*.tmp"):
+        if not candidate.is_symlink() and candidate.is_file():
+            candidate.unlink(missing_ok=True)
+
+
 def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
     dest = _safe_data_dest(root, rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest = _safe_data_dest(root, rel)
+    target_mode = stat.S_IMODE(dest.stat().st_mode) if (dest.exists() and not dest.is_symlink()) else 0o644
     fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".poa_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
@@ -156,6 +183,8 @@ def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
             fh.write(src_bytes)
             fh.flush()
             os.fsync(fh.fileno())
+        if sys.platform != "win32":
+            os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -172,13 +201,14 @@ def sync_data(
     allow_dirty: bool,
     update_reference: bool,
 ) -> dict[str, object]:
-    if not allow_dirty:
-        status = _git(root, ["status", "--porcelain"]).stdout.strip()
-        if status:
-            raise RuntimeError("Working tree is dirty; commit or stash changes before syncing game data.")
-
     lock_path = _sync_lock_path(root)
     with _exclusive_file_lock(lock_path):
+        _cleanup_stale_sync_temps(root)
+        if not allow_dirty:
+            status = _git(root, ["status", "--porcelain"]).stdout.strip()
+            if status:
+                raise RuntimeError("Working tree is dirty; commit or stash changes before syncing game data.")
+
         _git(root, ["fetch", "--no-tags", upstream_url, f"+{source_ref}:{TMP_REF}"])
         try:
             ls_proc = _git(root, ["ls-tree", "-r", "--name-only", TMP_REF, "--", "backend/data"])
@@ -219,8 +249,12 @@ def sync_data(
 
             non_data_changes: list[str] = []
             if not dry_run:
-                diff_names = _git(root, ["diff", "--name-only"]).stdout.splitlines()
-                untracked = _git(root, ["ls-files", "--others", "--exclude-standard"]).stdout.splitlines()
+                diff_names = [
+                    p for p in _git(root, ["diff", "--name-only", "-z", "--no-renames"]).stdout.split("\0") if p
+                ]
+                untracked = [
+                    p for p in _git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout.split("\0") if p
+                ]
                 for rel in sorted(set(diff_names + untracked)):
                     if not _is_valid_data_path(rel, root):
                         non_data_changes.append(rel)

@@ -1,8 +1,10 @@
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import ModuleType
 
@@ -102,3 +104,13 @@ def release_stage_factory(
         )
 
     return _make
+
+
+@pytest.fixture
+def spawn_module_subprocess() -> Callable[..., subprocess.Popen[str]]:
+    return _SUPPORT.spawn_module_subprocess
+
+
+@pytest.fixture
+def hold_exclusive_lock() -> Callable[..., AbstractContextManager[subprocess.Popen[str]]]:
+    return _SUPPORT.hold_exclusive_lock

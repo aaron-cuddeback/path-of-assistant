@@ -2,13 +2,26 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import subprocess
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
+
+_SUBPROCESS_LOADER = (
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "_spec = importlib.util.spec_from_file_location('_poa_sub', sys.argv[1])\n"
+    "assert _spec is not None and _spec.loader is not None\n"
+    "mod = importlib.util.module_from_spec(_spec)\n"
+    "sys.modules[_spec.name] = mod\n"
+    "_spec.loader.exec_module(mod)\n"
+)
 
 
 def load_repo_module(subdir: str, module_name: str) -> ModuleType:
@@ -28,6 +41,53 @@ def load_repo_module(subdir: str, module_name: str) -> ModuleType:
         sys.modules.pop(key, None)
         raise
     return mod
+
+
+def spawn_module_subprocess(
+    script_path: Path,
+    body: str,
+    *extra_args: str,
+    stdin_pipe: bool = False,
+) -> subprocess.Popen[str]:
+    code = _SUBPROCESS_LOADER + body
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(script_path), *extra_args],
+        stdin=subprocess.PIPE if stdin_pipe else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+@contextmanager
+def hold_exclusive_lock(
+    script_path: Path,
+    lock_path: Path,
+    *,
+    timeout_s: float = 5.0,
+) -> Generator[subprocess.Popen[str]]:
+    lock_body = (
+        "with mod._exclusive_file_lock(Path(sys.argv[2]), timeout_s=float(sys.argv[3])):\n"
+        "    sys.stdout.write('LOCKED\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stdin.readline()\n"
+    )
+    proc = spawn_module_subprocess(
+        script_path,
+        lock_body,
+        str(lock_path),
+        str(timeout_s),
+        stdin_pipe=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
+        yield proc
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
 
 
 def install_updater_policy(root: Path) -> None:
