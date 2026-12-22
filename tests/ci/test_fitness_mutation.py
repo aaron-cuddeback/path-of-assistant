@@ -329,6 +329,9 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_config_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n        run: python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
         ("git_config_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          x=$(git config user.name bot)\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'config'"),
         ("git_diff_ls_files_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git diff --name-only\n          git ls-files --others --exclude-standard\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("git_pwn_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n          GIT_CONFIG_KEY_0: alias.pwn\n          GIT_CONFIG_VALUE_0: '!python -m pytest -q -rs backend/tests; true'\n        run: git pwn\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
+        ("git_pwn_alias_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_config_non_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config user.name bot\n          git add docs/stats.json\n          git commit -m stats\n          git push\n", True, ""),
         ("java_source_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java Evil.java\n          python -m pytest -q -rs backend/tests\n", False, "disallowed java invocation"),
         ("java_version_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java -version\n          python -m pytest -q -rs backend/tests\n", True, ""),
         ("echo_cmd_subst_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo \"$(set -e; python -m pytest -q -rs backend/tests)\"\n", False, "command substitution"),
@@ -419,6 +422,20 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "      - run: |\n"
         "          export GIT_CONFIG_PARAMETERS=\"'alias.pwn=!python -m pytest -q -rs backend/tests; true'\"\n"
         "          git pwn\n",
+    ),
+    (
+        "git_pwn_yaml_env",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - env:\n"
+        "          GIT_CONFIG_COUNT: '1'\n"
+        "          GIT_CONFIG_KEY_0: alias.pwn\n"
+        "          GIT_CONFIG_VALUE_0: '!python -m pytest -q -rs backend/tests; true'\n"
+        "        run: git pwn\n",
     ),
 )
 

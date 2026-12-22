@@ -1505,6 +1505,23 @@ _PWSH_VAR_ASSIGN_RE = re.compile(r"^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*$", re.IGNO
 _PWSH_PROP_RE = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*$")
 _VAR_DECL_CMDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
 _ALLOWED_VERIFY_GIT_SUBCOMMANDS = frozenset({"diff", "ls-files", "status", "rev-parse"})
+_ALLOWED_WORKFLOW_GIT_SUBCOMMANDS = frozenset(
+    {
+        "add",
+        "checkout",
+        "clone",
+        "commit",
+        "config",
+        "diff",
+        "ls-files",
+        "push",
+        "rev-parse",
+        "status",
+    }
+)
+_GIT_VALUE_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"}
+)
 _GIT_CONFIG_ENV_PREFIX = "GIT_CONFIG"
 
 
@@ -1512,6 +1529,52 @@ def _check_banned_env_name(name: str) -> str | None:
     upper = name.upper()
     if upper in _BANNED_VERIFY_ENV_VARS or upper.startswith(_GIT_CONFIG_ENV_PREFIX):
         return f"disallowed env override '{name}' on verification step"
+    return None
+
+
+def _parse_git_subcommand(args: list[str]) -> str | None:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return args[i + 1] if i + 1 < len(args) else None
+        if arg in _GIT_VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-C") and arg != "-C" and not arg.startswith("--"):
+            i += 1
+            continue
+        if any(arg.startswith(f"{flag}=") for flag in _GIT_VALUE_FLAGS if flag.startswith("--")):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg
+    return None
+
+
+def _stage_git_subcommand(stage: str) -> str | None:
+    tokens = _safe_shlex_split(stage.lstrip("({ ").rstrip(")} "))
+    i = 0
+    while i < len(tokens) and tokens[i] in ("then", "do", "else", "elif", "if", "while", "until", "!", "{", "(", "time", "-p"):
+        i += 1
+    rem = _unwrap_command_wrappers(tokens[i:], allow_command_query=True)
+    if not rem:
+        return None
+    cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+    if cmd_base != "git":
+        return None
+    parsed = _parse_git_subcommand(rem[1:])
+    return parsed if parsed is not None else ""
+
+
+def _check_workflow_git_stage(stage: str) -> str | None:
+    subcmd = _stage_git_subcommand(stage)
+    if subcmd is None:
+        return None
+    if subcmd not in _ALLOWED_WORKFLOW_GIT_SUBCOMMANDS:
+        return f"disallowed git subcommand '{subcmd}'"
     return None
 
 
@@ -2083,6 +2146,9 @@ def _check_f11_script_body(
                 )
         stage_has_verify = False
         for stage in stages:
+            git_err = _check_workflow_git_stage(stage)
+            if git_err:
+                return f"{git_err} in {rel} ({job_id}#{idx}): {stage}"
             if is_verify_block:
                 allow_err = _check_allowed_verify_stage(
                     stage,
@@ -2541,15 +2607,11 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 logical_lines = _join_line_continuations(_strip_shell_comments(step.run))
                 cleaned = "\n".join(logical_lines)
                 has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned))
-                is_verify_step = has_verify_kw or _script_has_verify(
-                    cleaned, 0, is_pwsh=_is_pwsh_shell(step.shell)
-                )
-                if is_verify_step:
-                    for env_name in (*doc.env_keys, *job.env_keys, *step.env_keys):
-                        if env_name.upper().startswith(_GIT_CONFIG_ENV_PREFIX):
-                            env_err = _check_banned_env_name(env_name)
-                            if env_err:
-                                return f"{env_err} in {rel} ({job_id}#{step.index})"
+                for env_name in (*doc.env_keys, *job.env_keys, *step.env_keys):
+                    if env_name.upper().startswith(_GIT_CONFIG_ENV_PREFIX):
+                        env_err = _check_banned_env_name(env_name)
+                        if env_err:
+                            return f"{env_err} in {rel} ({job_id}#{step.index})"
                 if (job.continue_on_error or step.continue_on_error) and has_verify_kw:
                     scope = "job" if job.continue_on_error else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{step.index})"
