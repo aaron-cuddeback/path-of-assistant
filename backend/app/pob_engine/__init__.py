@@ -29,7 +29,6 @@ from typing import Any
 
 from app.pob_engine.worker import find_luajit_library
 from app.security.pob_sandbox import (
-    PobSandboxUnavailableError,
     attach_windows_job_object,
     build_linux_fs_args,
     close_windows_job_object,
@@ -241,6 +240,7 @@ class PobEngine:
         self._loaded_key = None
         self._stderr_tail.clear()
         proc: subprocess.Popen[str] | None = None
+        job_handle: int | None = None
         try:
             install_resolved = install.resolve()
             lib_path = find_luajit_library(install_resolved)
@@ -269,27 +269,16 @@ class PobEngine:
                 preexec_fn=spec.preexec_fn,
             )
             job_handle = attach_windows_job_object(proc)
-        except (PobSandboxUnavailableError, OSError) as exc:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-                if hasattr(proc, "wait"):
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
+        except BaseException as exc:
+            self._terminate_proc(proc)
+            close_windows_job_object(job_handle)
             self._cleanup_user_dir()
             self._fail("engine", exc)
             self._back_off(exc)
-            raise PobEngineError(str(exc)) from exc
-        except BaseException:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-                if hasattr(proc, "wait"):
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self._cleanup_user_dir()
+            if isinstance(exc, PobEngineError):
+                raise
+            if isinstance(exc, Exception):
+                raise PobEngineError(str(exc)) from exc
             raise
         self._proc = proc
         self._job_handle = job_handle
@@ -307,19 +296,23 @@ class PobEngine:
             raise PobEngineError(str(ready.get("error") or "PoB2 failed to start"))
         logger.info("PoB2 calc engine started (sandboxed) from %s", install)
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            if hasattr(proc, "wait"):
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+
     def _cleanup_user_dir(self) -> None:
         if self._user_dir is not None:
             shutil.rmtree(self._user_dir, ignore_errors=True)
             self._user_dir = None
 
     def _kill(self) -> None:
-        if self._proc and self._proc.poll() is None:
-            self._proc.kill()
-            if hasattr(self._proc, "wait"):
-                try:
-                    self._proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+        self._terminate_proc(self._proc)
         close_windows_job_object(self._job_handle)
         self._job_handle = None
         self._proc = None
