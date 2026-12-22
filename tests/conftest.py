@@ -4,7 +4,6 @@ import tempfile
 import pytest
 
 XFAIL_EXPLOIT_TESTS = frozenset({
-    "test_exploit_3_cli_auto_approve_and_env_leak",
     "test_exploit_4_pob2_luajit_escape_and_unsigned_updater",
 })
 

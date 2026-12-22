@@ -28,9 +28,8 @@ import {
   getAppSettings,
   restartApp,
   runAppUpdate,
-  setCliFallback,
   setCliModel,
-  setCliProvider,
+  setGeminiApiKey,
   setOpenInAppWindow,
   setPriceCheckEnabled,
   waitForServerRestart,
@@ -59,6 +58,7 @@ export default function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const [updating, setUpdating] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateResult | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
 
   useEffect(() => {
     if (!isOpen) return;
@@ -252,78 +252,72 @@ export default function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
               </select>
             </div>
           </div>
-          {cli && (
+          {settings && (
             <div className="space-y-3 rounded border border-[#3a1e20] bg-[#090607] p-4">
-              <div className="flex items-center justify-between gap-4">
+              <div className="flex items-start justify-between gap-4">
                 <div>
-                  <label htmlFor="cli-provider" className="text-sm font-semibold text-[#f3e9dc]">
-                    {t("settings.ai_cli_title")}
-                  </label>
+                  <div className="text-sm font-semibold text-[#f3e9dc]">
+                    Google Gemini API (MCP-only)
+                  </div>
                   <p className="mt-0.5 text-xs text-[#9c8985]">
-                    {t("settings.ai_cli_desc")}
+                    {settings.gemini?.configured
+                      ? `Configured via ${settings.gemini.source}. Calls only the 17 PoE 2 MCP tools with no shell access.`
+                      : "Enter a Google Gemini API key to enable shell-free chat backed by the 17 PoE 2 MCP tools."}
                   </p>
                 </div>
-                <select
-                  id="cli-provider"
-                  value={cli.provider}
-                  disabled={saving}
-                  onChange={(e) => void save(() => setCliProvider(e.target.value))}
-                  className={cliSelectClass}
+                <span
+                  className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${
+                    settings.gemini?.configured
+                      ? "border-emerald-700/60 bg-emerald-950/60 text-emerald-300"
+                      : "border-[#7a5a1e]/60 bg-[#1c1508] text-[#e9cf94]"
+                  }`}
                 >
-                  {cli.options.map((o) => (
-                    <option key={o.id} value={o.id} disabled={!o.installed}>
-                      {o.installed ? o.label : `${o.label} (${t("settings.not_installed")})`}
-                    </option>
-                  ))}
-                </select>
+                  {settings.gemini?.configured ? "Configured" : "Not set"}
+                </span>
               </div>
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <label htmlFor="cli-fallback" className="text-sm font-semibold text-[#f3e9dc]">
-                    {t("settings.ai_cli_fallback")}
-                  </label>
-                  <p className="mt-0.5 text-xs text-[#9c8985]">
-                    {t("settings.ai_cli_fallback_desc")}
-                  </p>
-                </div>
-                <select
-                  id="cli-fallback"
-                  value={cli.fallback}
-                  disabled={saving}
-                  onChange={(e) => void save(() => setCliFallback(e.target.value))}
-                  className={cliSelectClass}
-                >
-                  <option value="">{t("settings.ai_cli_none")}</option>
-                  {cli.options
-                    .filter((o) => o.id !== cli.provider)
-                    .map((o) => (
-                      <option key={o.id} value={o.id} disabled={!o.installed}>
-                        {o.installed ? o.label : `${o.label} (${t("settings.not_installed")})`}
-                      </option>
-                    ))}
-                </select>
-              </div>
-              {(cli.provider === "claude" || cli.fallback === "claude") && (
-                <p className="text-[11px] leading-relaxed text-[#e9cf94]">
-                  Anthropic&apos;s consumer terms do not allow Pro/Max subscriptions to be used
-                  through third-party apps. Use Claude Code with API auth, or at your own risk.
-                </p>
-              )}
-            </div>
-          )}
-
-          {cli && (
-            <div className="space-y-3 rounded border border-[#3a1e20] bg-[#090607] p-4">
-              {[cli.provider, cli.fallback].filter(Boolean).map((id) => (
-                <CliModelPicker
-                  key={id}
-                  cli={id}
-                  cliLabel={cli.options.find((o) => o.id === id)?.label ?? id}
-                  selected={cli.models?.[id] ?? ""}
-                  disabled={saving}
-                  onSelect={(model) => void save(() => setCliModel(id, model))}
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder={settings.gemini?.configured ? "Replace saved Gemini API key" : "Paste GEMINI_API_KEY"}
+                  aria-label="Gemini API key"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="min-w-0 flex-1 rounded border border-[#4a2023] bg-[#160b0d] px-2.5 py-1.5 text-xs text-[#f3e9dc] placeholder:text-[#8a7672] focus:border-[#dfba78] focus:outline-none"
                 />
-              ))}
+                <button
+                  type="button"
+                  disabled={saving || !apiKeyDraft.trim()}
+                  onClick={() => {
+                    const key = apiKeyDraft.trim();
+                    setApiKeyDraft("");
+                    void save(() => setGeminiApiKey(key));
+                  }}
+                  className="rounded border border-[#8f6a2e] bg-[#4c3416] px-3 py-1.5 text-xs font-medium text-[#f3e9dc] transition hover:bg-[#6e4a1f] disabled:opacity-50"
+                >
+                  Save
+                </button>
+                {settings.gemini?.source === "settings" && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void save(() => setGeminiApiKey(""))}
+                    className="rounded border border-[#4a2023] bg-[#160b0d] px-2.5 py-1.5 text-xs text-[#c9b7b0] transition hover:border-[#8f2929] hover:text-[#f3e9dc] disabled:opacity-50"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {cli && (
+                <CliModelPicker
+                  cli="gemini"
+                  cliLabel="Gemini"
+                  selected={cli.models?.gemini ?? ""}
+                  disabled={saving}
+                  onSelect={(model) => void save(() => setCliModel("gemini", model))}
+                />
+              )}
             </div>
           )}
 

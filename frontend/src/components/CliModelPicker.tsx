@@ -4,59 +4,6 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Loader2 } from "lucide-react";
 import { ModelOption, fetchAvailableModels } from "@/lib/api";
 
-const EFFORT_ORDER: Record<string, number> = {
-  low: 0,
-  medium: 1,
-  high: 2,
-  xhigh: 3,
-};
-
-interface ModelRow {
-  name: string;
-  options: { id: string; effort: string }[];
-}
-
-interface ModelGroup {
-  name: string;
-  models: ModelRow[];
-}
-
-/** agy labels read "Gemini Neon (High)": one row per model, with a button for each effort. */
-function splitAgyLabel(label: string): { group: string; name: string; effort: string } {
-  const match = label.match(/^(.+?)(?:\s+\(([^)]+)\))?$/);
-  const base = (match?.[1] ?? label).trim();
-  const paren = (match?.[2] ?? "").trim();
-  const words = base.split(/\s+/);
-  if (words.length >= 2) return { group: words[0], name: words.slice(1).join(" "), effort: paren };
-  if (paren) return { group: base, name: paren, effort: "" };
-  return { group: "Other", name: base, effort: "" };
-}
-
-function groupModels(cli: string, models: ModelOption[]): ModelGroup[] {
-  const groups: ModelGroup[] = [];
-  for (const m of models) {
-    const label = m.label.trim();
-    const slash = cli === "opencode" ? label.indexOf("/") : -1;
-    const { group, name, effort } =
-      cli === "agy"
-        ? splitAgyLabel(label)
-        : { group: label.slice(0, Math.max(slash, 0)), name: label.slice(slash + 1), effort: "" };
-
-    let g = groups.find((x) => x.name.toLowerCase() === group.toLowerCase());
-    if (!g) groups.push((g = { name: group, models: [] }));
-    let row = g.models.find((x) => x.name.toLowerCase() === name.toLowerCase());
-    if (!row) g.models.push((row = { name, options: [] }));
-    row.options.push({ id: m.id, effort });
-  }
-  for (const g of groups)
-    for (const row of g.models)
-      row.options.sort(
-        (a, b) =>
-          (EFFORT_ORDER[a.effort.toLowerCase()] ?? 99) - (EFFORT_ORDER[b.effort.toLowerCase()] ?? 99),
-      );
-  return groups;
-}
-
 interface CliModelPickerProps {
   cli: string;
   cliLabel: string;
@@ -75,7 +22,6 @@ export default function CliModelPicker({
 }: CliModelPickerProps) {
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -111,45 +57,21 @@ export default function CliModelPicker({
 
   const choose = (id: string) => {
     setOpen(false);
-    setQuery("");
     if (id !== selected) onSelect(id);
   };
 
-  const typed = query.trim();
-  const needle = typed.toLowerCase();
-  const matches = (models ?? []).filter(
-    (m) => m.id.toLowerCase().includes(needle) || m.label.toLowerCase().includes(needle),
-  );
-  const exact = models?.find((m) => m.id.toLowerCase() === needle);
-  const groups = groupModels(cli, matches);
   const selectedLabel = models?.find((m) => m.id === selected)?.label || selected || "Auto (default)";
-
   const rowClass = (active: boolean) =>
     `flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition ${
       active ? "bg-[#1c1508] text-[#dfba78]" : "text-[#e6dfd7] hover:bg-[#1d1012] hover:text-[#f3e9dc]"
     }`;
-  const row = (id: string, label: string) => (
-    <button
-      key={id}
-      type="button"
-      role="option"
-      aria-selected={id === selected}
-      onClick={() => choose(id)}
-      className={rowClass(id === selected)}
-    >
-      <span className="truncate" title={label}>
-        {label}
-      </span>
-      {id === selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />}
-    </button>
-  );
 
   return (
     <div className="flex items-center justify-between gap-4">
       <div>
         <div className="text-sm font-semibold text-[#f3e9dc]">{cliLabel} model</div>
         <p className="mt-0.5 text-xs text-[#9c8985]">
-          Used whenever {cliLabel} answers, in the chat and the overlay.
+          Allowlisted {cliLabel} models for chat and overlay answers.
         </p>
       </div>
       <div ref={rootRef} className="relative shrink-0">
@@ -176,77 +98,38 @@ export default function CliModelPicker({
           />
         </button>
         {open && (
-          <div className="absolute right-0 z-20 mt-1.5 w-[320px] rounded border border-[#4f2428] bg-[#0d0809] shadow-[0_16px_40px_rgba(0,0,0,0.92)]">
-            <div className="border-b border-[#2a1618] p-2">
-              <input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && typed) choose(exact?.id ?? typed);
-                }}
-                placeholder={models?.length ? "Search or type a model name" : "Type a model name"}
-                aria-label={`${cliLabel} model name`}
-                spellCheck={false}
-                maxLength={120}
-                className="w-full rounded border border-[#4a2023] bg-[#160b0d] px-2 py-1.5 text-xs text-[#f3e9dc] placeholder:text-[#8a7672] focus:border-[#dfba78] focus:outline-none"
-              />
-            </div>
+          <div className="absolute right-0 z-20 mt-1.5 w-[260px] rounded border border-[#4f2428] bg-[#0d0809] shadow-[0_16px_40px_rgba(0,0,0,0.92)]">
             <div role="listbox" aria-label={`${cliLabel} models`} className="max-h-72 overflow-y-auto py-1">
-              {!typed && row("", "Auto (default)")}
+              <button
+                type="button"
+                role="option"
+                aria-selected={selected === ""}
+                onClick={() => choose("")}
+                className={rowClass(selected === "")}
+              >
+                <span>Auto (default)</span>
+                {selected === "" && <Check className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />}
+              </button>
               {models === null && (
                 <div className="flex items-center gap-2 px-3 py-1.5 text-xs text-[#9c8985]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Loading models…
+                  Loading models...
                 </div>
               )}
-              {models?.length === 0 && !typed && (
-                <p className="px-3 py-1.5 text-[11px] leading-relaxed text-[#8a7672]">
-                  {cliLabel} did not give a model list. Type the name as {cliLabel} expects it.
-                </p>
-              )}
-              {typed && !exact && row(typed, `Use "${typed}"`)}
-              {groups.map((group) => (
-                <div key={group.name} className="mt-1 border-t border-[#2a1618] pt-1">
-                  {group.name && groups.length > 1 && (
-                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#8a7672]">
-                      {group.name}
-                    </div>
-                  )}
-                  {group.models.map((m) => {
-                    if (m.options.length === 1 && !m.options[0].effort) return row(m.options[0].id, m.name);
-                    const rowActive = m.options.some((o) => o.id === selected);
-                    return (
-                      <div
-                        key={m.name}
-                        className={`flex items-center justify-between gap-2 px-3 py-1.5 text-xs ${
-                          rowActive ? "bg-[#150f08] text-[#f3dca4]" : "text-[#e6dfd7]"
-                        }`}
-                      >
-                        <span className="truncate">{m.name}</span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {m.options.map((o) => (
-                            <button
-                              key={o.id}
-                              type="button"
-                              role="option"
-                              aria-selected={o.id === selected}
-                              aria-label={`${m.name} ${o.effort || "Default"}`}
-                              onClick={() => choose(o.id)}
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                                o.id === selected
-                                  ? "border-[#dfba78] bg-[#6e4a1f] text-[#f3e9dc]"
-                                  : "border-[#3a1e20] bg-[#160b0d] text-[#c9b7b0] hover:border-[#8f2929] hover:text-[#f3e9dc]"
-                              }`}
-                            >
-                              {o.effort || "Default"}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+              {(models ?? []).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="option"
+                  aria-selected={m.id === selected}
+                  onClick={() => choose(m.id)}
+                  className={rowClass(m.id === selected)}
+                >
+                  <span className="truncate" title={m.label}>
+                    {m.label}
+                  </span>
+                  {m.id === selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />}
+                </button>
               ))}
             </div>
           </div>

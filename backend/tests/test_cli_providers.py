@@ -1,569 +1,171 @@
+"""Tests for the shell-free Gemini-only MCP chat backend and env scrubbing."""
+
 from __future__ import annotations
 
 import asyncio
-import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
+from mcp import types as mcp_types
 
-from app.agent import (
-    _decode_provider_conv_id,
-    _encode_provider_conv_id,
-    _run_amp_turn,
-    _run_claude_turn,
-    _run_codex_turn,
-    _run_copilot_turn,
-    _run_cursor_turn,
-    _run_qwen_turn,
-    _run_goose_turn,
-    _run_opencode_turn,
-)
+from app.ai import mcp_chat
 from app.config import Settings
+from app.security.env_scrub import minimal_worker_env, scrub_env
 
 
-class _FakeStream:
-    def __init__(self, lines: list[str]) -> None:
-        self._lines = [f"{line}\n".encode("utf-8") for line in lines]
-        self._idx = 0
-
-    async def readline(self) -> bytes:
-        if self._idx >= len(self._lines):
-            return b""
-        out = self._lines[self._idx]
-        self._idx += 1
-        return out
-
-    async def read(self, n: int = -1) -> bytes:
-        if self._idx >= len(self._lines):
-            return b""
-        if n and n > 0:
-            out = self._lines[self._idx]
-            self._idx += 1
-            return out
-        rest = b"".join(self._lines[self._idx :])
-        self._idx = len(self._lines)
-        return rest
+def test_settings_coerces_legacy_cli_providers_to_gemini():
+    for legacy in ("agy", "claude", "codex", "opencode", "cursor", "copilot", "qwen", "amp", "goose"):
+        s = Settings(_env_file=None, cli_provider=legacy)
+        assert s.cli_provider == "gemini"
+        assert s.active_cli_models()["auto"] == "gemini-3.5-flash"
 
 
-class _FakeStdin:
-    def __init__(self) -> None:
-        self.written = bytearray()
-        self.closed = False
-
-    def write(self, data: bytes) -> None:
-        self.written.extend(data)
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self.closed = True
+def test_gemini_model_allowlist_validation():
+    assert mcp_chat.validate_gemini_model("") == "gemini-3.5-flash"
+    assert mcp_chat.validate_gemini_model("gemini-3.5-flash-lite") == "gemini-3.5-flash-lite"
+    with pytest.raises(ValueError, match="Unsupported Gemini model"):
+        mcp_chat.validate_gemini_model("claude-opus-4")
+    with pytest.raises(ValueError, match="Unsupported Gemini model"):
+        mcp_chat.validate_gemini_model("--dangerously-skip-permissions")
 
 
-class _FakeProcess:
-    def __init__(self, stdout_lines: list[str], returncode: int = 0) -> None:
-        self.stdin = _FakeStdin()
-        self.stdout = _FakeStream(stdout_lines)
-        self.stderr = _FakeStream([])
-        self.returncode = returncode
+def test_scrub_env_drops_secrets_and_minimal_worker_env_has_two_vars():
+    base = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "en_US.UTF-8",
+        "HOME": "/home/tester",
+        "GEMINI_API_KEY": "secret-gemini",
+        "ANTHROPIC_API_KEY": "secret-anthropic",
+        "POA_SERVER_TOKEN": "secret-token",
+        "POA_CANARY_SECRET": "secret-canary",
+        "AWS_SECRET_ACCESS_KEY": "secret-aws",
+    }
+    clean = scrub_env(base=base)
+    assert clean["PATH"] == "/usr/bin:/bin"
+    assert clean["PYTHONIOENCODING"] == "utf-8"
+    for secret in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "POA_SERVER_TOKEN", "POA_CANARY_SECRET", "AWS_SECRET_ACCESS_KEY"):
+        assert secret not in clean
 
-    async def wait(self) -> int:
-        return self.returncode
-
-    def kill(self) -> None:
-        self.returncode = -9
-
-
-def test_settings_active_cli_resolution():
-    s_agy = Settings(_env_file=None, cli_provider="agy")
-    assert s_agy.active_cli_bin() == "agy"
-    assert s_agy.active_cli_models()["auto"] == "gemini-4-neon-medium"
-
-    s_codex = Settings(_env_file=None, cli_provider="codex")
-    assert s_codex.active_cli_bin() == "codex"
-    assert s_codex.active_cli_models()["auto"] == ""
-
-    s_claude = Settings(_env_file=None, cli_provider="claude")
-    assert s_claude.active_cli_bin() == "claude"
-    assert s_claude.active_cli_models()["deep"] == "opus"
-
-    s_opencode = Settings(_env_file=None, cli_provider="opencode")
-    assert s_opencode.active_cli_bin() == "opencode"
-    assert s_opencode.active_cli_models()["auto"] == ""
-
-    for prov, expected_bin in (
-        ("cursor", "agent"),
-        ("copilot", "copilot"),
-        ("qwen", "qwen"),
-        ("amp", "amp"),
-        ("goose", "goose"),
-    ):
-        s = Settings(_env_file=None, cli_provider=prov)
-        assert s.active_cli_bin() == expected_bin
-        assert s.active_cli_models()["auto"] == ""
+    minimal = minimal_worker_env(base=base)
+    assert set(minimal.keys()) == {"PATH", "LANG"}
 
 
-def test_env_file_naming_the_removed_gemini_cli_still_starts_with_agy():
-    s = Settings(_env_file=None, cli_provider="gemini", cli_fallback_provider="gemini")
-    assert s.cli_provider == "agy" and s.fallback_cli_provider() is None
+def test_mcp_tools_to_gemini_declarations_converts_schema():
+    tool = mcp_types.Tool(
+        name="poe2_tree_search",
+        description="Search passive tree",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Search text"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
+    )
+    decls = mcp_chat.mcp_tools_to_gemini_declarations([tool])
+    assert len(decls) == 1
+    assert decls[0]["name"] == "poe2_tree_search"
+    params = decls[0]["parameters"]
+    assert isinstance(params, dict)
+    assert params["type"] == "OBJECT"
+    assert params["required"] == ["query"]
+    props = params["properties"]
+    assert isinstance(props, dict)
+    assert props["query"]["type"] == "STRING"
+    assert props["limit"]["type"] == "INTEGER"
 
 
-def test_provider_scoped_conversation_id():
-    assert _encode_provider_conv_id("qwen", "sess-123") == "qwen:sess-123"
-    assert _decode_provider_conv_id("qwen", "qwen:sess-123") == "sess-123"
-    assert _decode_provider_conv_id("agy", "qwen:sess-123") == ""
-    # Legacy unprefixed agy conversation IDs remain compatible with agy only
-    assert _decode_provider_conv_id("agy", "legacy-uuid-1234") == "legacy-uuid-1234"
-    assert _decode_provider_conv_id("qwen", "legacy-uuid-1234") == ""
-    assert _decode_provider_conv_id("claude", "claude:abc") == "abc"
-    assert _encode_provider_conv_id("opencode", "ses_123") == "opencode:ses_123"
-    assert _decode_provider_conv_id("opencode", "opencode:ses_123") == "ses_123"
-    assert _decode_provider_conv_id("agy", "opencode:ses_123") == ""
-
-
-def test_qwen_turn_streaming():
-    lines = [
-        json.dumps({"type": "init", "session_id": "gem-1"}),
-        json.dumps(
-            {
-                "type": "tool_use",
-                "tool_name": "run_command",
-                "parameters": {"CommandLine": "python scripts/poe2_tool.py tree-search"},
-            }
-        ),
-        json.dumps({"type": "message", "role": "assistant", "content": "Hello "}),
-        json.dumps({"type": "message", "role": "assistant", "content": "Exile!"}),
-        json.dumps(
-            {
-                "type": "result",
-                "status": "success",
-                "session_id": "gem-1",
-                "stats": {"input_tokens": 100, "output_tokens": 25},
-            }
-        ),
+def test_gemini_mcp_turn_executes_allowlisted_tool_and_blocks_unknown():
+    responses = [
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "evil_shell", "args": {"cmd": "id"}}},
+                            {"functionCall": {"name": "poe2_tree_search", "args": {"query": "CI"}}},
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+        },
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [{"text": "Chaos Inoculation sets Maximum Life to 1."}]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 8},
+        },
     ]
-    fake_proc = _FakeProcess(lines)
+    sent_payloads: list[dict[str, object]] = []
+    called_tools: list[tuple[str, dict[str, object]]] = []
 
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)):
-            return [
-                ev
-                async for ev in _run_qwen_turn(
-                    "qwen", "qwen3-coder", "test prompt", 30, None
-                )
-            ]
+    class _FakeSession:
+        def __init__(self, _r: object, _w: object) -> None:
+            pass
 
-    events = asyncio.run(_collect())
-    tokens = [e["text"] for e in events if e["type"] == "token"]
-    statuses = [e for e in events if e["type"] == "status"]
-    results = [e for e in events if e["type"] == "_turn_result"]
+        async def __aenter__(self) -> _FakeSession:
+            return self
 
-    assert "".join(tokens) == "Hello Exile!"
-    assert len(statuses) == 1
-    assert results[0]["conversation_id"] == "gem-1"
-    assert results[0]["usage"]["input_tokens"] == 100
-    assert fake_proc.stdin.written.decode("utf-8") == "test prompt"
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
 
+        async def initialize(self) -> None:
+            return None
 
-def test_codex_turn_streaming():
-    lines = [
-        json.dumps({"type": "thread.started", "thread_id": "th-9"}),
-        json.dumps(
-            {
-                "type": "item.started",
-                "item": {"type": "web_search", "query": "poe2 patch 1.0"},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "item.completed",
-                "item": {"type": "agent_message", "text": "Lightning Arrow scales well."},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "turn.completed",
-                "usage": {"input_tokens": 210, "output_tokens": 40, "cached_input_tokens": 50},
-            }
-        ),
-    ]
-    fake_proc = _FakeProcess(lines)
+        async def list_tools(self) -> mcp_types.ListToolsResult:
+            return mcp_types.ListToolsResult(
+                tools=[
+                    mcp_types.Tool(
+                        name="poe2_tree_search",
+                        description="Search tree",
+                        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+                    )
+                ]
+            )
 
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)):
-            return [
-                ev
-                async for ev in _run_codex_turn("codex", "", "test codex", 30, None)
-            ]
+        async def call_tool(self, name: str, args: dict[str, object]) -> mcp_types.CallToolResult:
+            called_tools.append((name, args))
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text='{"node": "Chaos Inoculation"}')]
+            )
 
-    events = asyncio.run(_collect())
-    tokens = [e["text"] for e in events if e["type"] == "token"]
-    results = [e for e in events if e["type"] == "_turn_result"]
+    class _FakeStdio:
+        def __init__(self, _params: object) -> None:
+            pass
 
-    assert "".join(tokens) == "Lightning Arrow scales well."
-    assert results[0]["usage"]["input_tokens"] == 210
-    assert results[0]["usage"]["cache_read_tokens"] == 50
+        async def __aenter__(self) -> tuple[object, object]:
+            return (object(), object())
 
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
 
-@pytest.mark.parametrize("end_event", ["turn.completed", "turn.failed", None])
-def test_codex_final_message_after_progress(end_event):
-    lines = [
-        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
-        for text in ("Checking gear.", "Checking passives.", "Upgrade fire resistance.")
-    ]
-    if end_event:
-        lines.append(json.dumps({"type": end_event}))
+    async def fake_post(_client: httpx.AsyncClient, _model: str, _key: str, payload: dict[str, object]) -> dict[str, object]:
+        import copy
 
-    async def _collect():
-        return [ev async for ev in _run_codex_turn("codex", "", "test", 30)]
+        sent_payloads.append(copy.deepcopy(payload))
+        return responses.pop(0)
 
-    with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_FakeProcess(lines))) as spawn:
-        events = asyncio.run(_collect())
+    async def run() -> list[dict[str, object]]:
+        with (
+            patch.object(mcp_chat, "resolve_gemini_api_key", return_value="test-key"),
+            patch.object(mcp_chat, "stdio_client", _FakeStdio),
+            patch.object(mcp_chat, "ClientSession", _FakeSession),
+            patch.object(mcp_chat, "_post_gemini", side_effect=fake_post),
+        ):
+            return [ev async for ev in mcp_chat.stream_gemini_mcp_turn("gemini-3.5-flash", "Find CI")]
 
-    tokens = [ev["text"] for ev in events if ev["type"] == "token"]
-    if end_event == "turn.failed":
-        assert not tokens
-        assert events[-1]["type"] == "_turn_error"
-    else:
-        assert tokens == ["Upgrade fire resistance."]
-        assert events[-1]["response"] == tokens[0]
-
-
-def _spawned_turn(runner, name):
-    """The command line a runner starts its CLI with, and what it writes to stdin."""
-    proc = _FakeProcess([])
-
-    async def _collect():
-        return [ev async for ev in runner(name, "", "which supports fit?", 30)]
-
-    with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)) as spawn:
-        asyncio.run(_collect())
-    return list(spawn.call_args.args), proc.stdin.written.decode("utf-8")
-
-
-def test_codex_sandbox_lets_the_poe2_tools_reach_the_network():
-    # `codex exec` is read-only without network by default: wiki and trade lookups would fail
-    args, stdin = _spawned_turn(_run_codex_turn, "codex")
-    exec_args = args[args.index("exec"):]
-    assert exec_args[exec_args.index("--sandbox") + 1] == "workspace-write"
-    assert exec_args[exec_args.index("-c") + 1] == "sandbox_workspace_write.network_access=true"
-    assert args[-1] == "-"
-    assert stdin == "which supports fit?"
-
-
-def test_copilot_reads_the_prompt_from_stdin():
-    # With -p, Copilot takes the next argument as the prompt and ignores stdin
-    args, stdin = _spawned_turn(_run_copilot_turn, "copilot")
-    assert not {"-p", "--prompt"} & set(args)
-    assert stdin == "which supports fit?"
-
-
-def test_copilot_may_use_tools_and_open_urls():
-    args, _stdin = _spawned_turn(_run_copilot_turn, "copilot")
-    assert {"--allow-all-tools", "--allow-all-urls"} <= set(args)
-
-
-def test_claude_turn_streaming():
-    lines = [
-        json.dumps({"type": "system", "subtype": "init", "session_id": "cl-42"}),
-        json.dumps(
-            {
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "delta": {"type": "text_delta", "text": "Use Tailwind "},
-                },
-            }
-        ),
-        json.dumps(
-            {
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "delta": {"type": "text_delta", "text": "for speed."},
-                },
-            }
-        ),
-        json.dumps(
-            {
-                "type": "result",
-                "subtype": "success",
-                "is_error": False,
-                "session_id": "cl-42",
-                "result": "Use Tailwind for speed.",
-                "usage": {"input_tokens": 300, "output_tokens": 15},
-            }
-        ),
-    ]
-    fake_proc = _FakeProcess(lines)
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)):
-            return [
-                ev
-                async for ev in _run_claude_turn("claude", "sonnet", "test claude", 30, None)
-            ]
-
-    events = asyncio.run(_collect())
-    tokens = [e["text"] for e in events if e["type"] == "token"]
-    results = [e for e in events if e["type"] == "_turn_result"]
-
-    assert "".join(tokens) == "Use Tailwind for speed."
-    assert results[0]["conversation_id"] == "cl-42"
-    assert results[0]["usage"]["output_tokens"] == 15
-
-
-def test_opencode_turn_streaming():
-    lines = [
-        json.dumps(
-            {
-                "type": "step_start",
-                "sessionID": "ses_abc123",
-                "part": {"type": "step-start", "sessionID": "ses_abc123"},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "tool_use",
-                "sessionID": "ses_abc123",
-                "part": {
-                    "type": "tool",
-                    "tool": "bash",
-                    "state": {
-                        "status": "completed",
-                        "input": {"command": "python scripts/poe2_tool.py tree-path --start Ranger"},
-                    },
-                },
-            }
-        ),
-        json.dumps(
-            {
-                "type": "step_finish",
-                "sessionID": "ses_abc123",
-                "part": {
-                    "type": "step-finish",
-                    "reason": "tool-calls",
-                    "tokens": {
-                        "input": 120,
-                        "output": 30,
-                        "cache": {"read": 40, "write": 0},
-                    },
-                },
-            }
-        ),
-        json.dumps(
-            {
-                "type": "text",
-                "sessionID": "ses_abc123",
-                "part": {"type": "text", "text": "Acrobatics is 12 points away."},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "step_finish",
-                "sessionID": "ses_abc123",
-                "part": {
-                    "type": "step-finish",
-                    "reason": "stop",
-                    "tokens": {
-                        "input": 80,
-                        "output": 20,
-                        "cache": {"read": 60, "write": 0},
-                    },
-                },
-            }
-        ),
-    ]
-    fake_proc = _FakeProcess(lines)
-    mock_exec = AsyncMock(return_value=fake_proc)
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=mock_exec):
-            return [
-                ev
-                async for ev in _run_opencode_turn(
-                    "opencode",
-                    "google/gemini-2.5-pro",
-                    "test opencode",
-                    30,
-                    "ses_prev",
-                )
-            ]
-
-    events = asyncio.run(_collect())
-    tokens = [e["text"] for e in events if e["type"] == "token"]
-    statuses = [e for e in events if e["type"] == "status"]
-    results = [e for e in events if e["type"] == "_turn_result"]
-
-    assert "".join(tokens) == "Acrobatics is 12 points away."
-    assert len(statuses) == 1
-    assert "passive tree path" in statuses[0]["label"].lower()
-    assert results[0]["conversation_id"] == "ses_abc123"
-    assert results[0]["usage"]["input_tokens"] == 200
-    assert results[0]["usage"]["output_tokens"] == 50
-    assert results[0]["usage"]["cache_read_tokens"] == 100
-    assert fake_proc.stdin.written.decode("utf-8") == "test opencode"
-
-    called_args = mock_exec.call_args.args
-    assert called_args[:4] == ("opencode", "run", "--format", "json")
-    assert "--model" in called_args and "google/gemini-2.5-pro" in called_args
-    assert "--session" in called_args and "ses_prev" in called_args
-    assert "OPENCODE_PERMISSION" in mock_exec.call_args.kwargs["env"]
-
-
-def test_opencode_turn_error_event():
-    lines = [
-        json.dumps(
-            {
-                "type": "error",
-                "sessionID": "ses_err",
-                "error": {
-                    "name": "ProviderAPIError",
-                    "data": {"message": "Model not configured"},
-                },
-            }
-        )
-    ]
-    fake_proc = _FakeProcess(lines, returncode=1)
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)):
-            return [
-                ev
-                async for ev in _run_opencode_turn("opencode", "", "test err", 30, None)
-            ]
-
-    events = asyncio.run(_collect())
-    errors = [e for e in events if e["type"] == "_turn_error"]
-    assert len(errors) == 1
-    assert "Model not configured" in errors[0]["message"]
-
-
-def test_cursor_turn_streaming():
-    lines = [
-        json.dumps({"type": "system", "subtype": "init", "session_id": "cur-99"}),
-        json.dumps(
-            {
-                "type": "assistant",
-                "timestamp_ms": 1700000001,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "Use "}]},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "assistant",
-                "timestamp_ms": 1700000002,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "Acrobatics."}]},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "result",
-                "subtype": "success",
-                "is_error": False,
-                "session_id": "cur-99",
-                "result": "Use Acrobatics.",
-                "usage": {"input_tokens": 50, "output_tokens": 10},
-            }
-        ),
-    ]
-    fake_proc = _FakeProcess(lines)
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)):
-            return [
-                ev
-                async for ev in _run_cursor_turn("agent", "", "test cursor", 30, None)
-            ]
-
-    events = asyncio.run(_collect())
-    tokens = [e["text"] for e in events if e["type"] == "token"]
-    results = [e for e in events if e["type"] == "_turn_result"]
-    assert "".join(tokens) == "Use Acrobatics."
-    assert results[0]["conversation_id"] == "cur-99"
-
-
-def test_copilot_amp_goose_turn_streaming():
-    # Copilot plain-text stream
-    cop_proc = _FakeProcess(["Hello from Copilot"])
-
-    async def _collect_cop():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=cop_proc)):
-            return [ev async for ev in _run_copilot_turn("copilot", "", "hi", 30, None)]
-
-    cop_events = asyncio.run(_collect_cop())
-    assert "Hello from Copilot" in "".join(e["text"] for e in cop_events if e["type"] == "token")
-
-    # Amp JSONL stream
-    amp_lines = [
-        json.dumps(
-            {
-                "type": "assistant",
-                "message": {"content": [{"type": "text", "text": "Amp response."}]},
-            }
-        ),
-        json.dumps({"type": "result", "is_error": False, "result": "Amp response."}),
-    ]
-    amp_proc = _FakeProcess(amp_lines)
-
-    async def _collect_amp():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=amp_proc)):
-            return [ev async for ev in _run_amp_turn("amp", "", "hi", 30, None)]
-
-    amp_events = asyncio.run(_collect_amp())
-    assert "".join(e["text"] for e in amp_events if e["type"] == "token") == "Amp response."
-
-    # Goose JSONL stream
-    goose_lines = [
-        json.dumps(
-            {
-                "type": "message",
-                "message": {
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": "Goose response."}],
-                },
-            }
-        )
-    ]
-    goose_proc = _FakeProcess(goose_lines)
-
-    async def _collect_goose():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=goose_proc)):
-            return [ev async for ev in _run_goose_turn("goose", "", "hi", 30, None)]
-
-    goose_events = asyncio.run(_collect_goose())
-    assert "".join(e["text"] for e in goose_events if e["type"] == "token") == "Goose response."
-
-
-def test_claude_text_around_a_tool_call_is_not_glued_together():
-    def stream(event: dict) -> str:
-        return json.dumps({"type": "stream_event", "event": event})
-
-    def text(value: str) -> list[str]:
-        return [
-            stream({"type": "content_block_start", "content_block": {"type": "text"}}),
-            stream({"type": "content_block_delta", "delta": {"type": "text_delta", "text": value}}),
-        ]
-
-    lines = [*text("First."), stream({"type": "content_block_start", "content_block": {"type": "tool_use"}}), *text("Second.")]
-    lines.append(json.dumps({"type": "result", "subtype": "success", "session_id": "c", "result": "Second."}))
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_FakeProcess(lines))):
-            return [ev async for ev in _run_claude_turn("claude", "sonnet", "q", 30, None)]
-
-    tokens = [e["text"] for e in asyncio.run(_collect()) if e["type"] == "token"]
-    assert "".join(tokens) == "First.\n\nSecond."
-
-
-def test_claude_turn_reports_a_summarized_conversation():
-    lines = [
-        json.dumps({"type": "system", "subtype": "compact_boundary", "session_id": "c"}),
-        json.dumps({"type": "result", "subtype": "success", "session_id": "c", "result": "Ok."}),
-    ]
-
-    async def _collect():
-        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_FakeProcess(lines))):
-            return [ev["type"] async for ev in _run_claude_turn("claude", "sonnet", "q", 30, "c")]
-
-    assert asyncio.run(_collect()) == ["_compacted", "_turn_result"]
+    events = asyncio.run(run())
+    assert called_tools == [("poe2_tree_search", {"query": "CI"})]
+    second_contents = sent_payloads[1]["contents"]
+    assert isinstance(second_contents, list)
+    tool_reply = second_contents[-1]["parts"]
+    assert "not in the MCP allowlist" in str(tool_reply[0]["functionResponse"]["response"])
+    assert events[-1]["type"] == "_turn_result"
+    assert events[-1]["usage"] == {"input_tokens": 30, "output_tokens": 13, "cache_read_tokens": 0}
