@@ -14,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 REPO = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "1a8311d"
+BASELINE_COMMIT = "upstream-base"
 
 
 def _eval_parsers_in_backend(backend_dir: Path, items: list[str], xmls: list[str]) -> dict:
