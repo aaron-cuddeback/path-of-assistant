@@ -1,0 +1,253 @@
+{
+  "tree_path_out": {
+    "aggregated_stats": [
+      "10% increased Projectile Damage",
+      "+100 to any Attribute",
+      "Maximum Life is 1 Immune to Chaos Damage and Bleeding"
+    ],
+    "jewel_sockets_on_path": 0,
+    "not_found": [],
+    "notables_and_keystones_on_path": [
+      {
+        "name": "Chaos Inoculation",
+        "stats": [
+          "Maximum Life is 1\nImmune to Chaos Damage and Bleeding"
+        ],
+        "type": "keystone"
+      }
+    ],
+    "path": [
+      {
+        "id": "56651",
+        "name": "Projectile Damage",
+        "order": 1,
+        "stats": [
+          "10% increased Projectile Damage"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "38143",
+        "name": "Attribute",
+        "order": 2,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "43746",
+        "name": "Attribute",
+        "order": 3,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "16460",
+        "name": "Attribute",
+        "order": 4,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "24825",
+        "name": "Attribute",
+        "order": 5,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "29479",
+        "name": "Attribute",
+        "order": 6,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "34136",
+        "name": "Attribute",
+        "order": 7,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "13411",
+        "name": "Attribute",
+        "order": 8,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "5702",
+        "name": "Attribute",
+        "order": 9,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "24647",
+        "name": "Attribute",
+        "order": 10,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "56045",
+        "name": "Attribute",
+        "order": 11,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "11604",
+        "name": "Attribute",
+        "order": 12,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "17088",
+        "name": "Attribute",
+        "order": 13,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "16387",
+        "name": "Attribute",
+        "order": 14,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "51741",
+        "name": "Attribute",
+        "order": 15,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "57821",
+        "name": "Attribute",
+        "order": 16,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "31765",
+        "name": "Attribute",
+        "order": 17,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "59538",
+        "name": "Attribute",
+        "order": 18,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "47976",
+        "name": "Attribute",
+        "order": 19,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "14446",
+        "name": "Attribute",
+        "order": 20,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "61403",
+        "name": "Attribute",
+        "order": 21,
+        "stats": [
+          "+5 to any Attribute"
+        ],
+        "type": "small"
+      },
+      {
+        "id": "56349",
+        "name": "Chaos Inoculation",
+        "order": 22,
+        "stats": [
+          "Maximum Life is 1\nImmune to Chaos Damage and Bleeding"
+        ],
+        "type": "keystone"
+      }
+    ],
+    "start": "Class Start (Ranger)",
+    "targets_reached": [
+      {
+        "additional_points": 22,
+        "stats": [
+          "Maximum Life is 1\nImmune to Chaos Damage and Bleeding"
+        ],
+        "target": "Chaos Inoculation",
+        "type": "keystone"
+      }
+    ],
+    "total_passive_points": 22,
+    "tree_version": "1_0"
+  },
+  "tree_path_rc": 0,
+  "tree_search_out": {
+    "ascendancy": null,
+    "class_origin": null,
+    "node_type": "all",
+    "query": "Chaos Inoculation",
+    "results": [
+      {
+        "id": "56349",
+        "name": "Chaos Inoculation",
+        "stats": [
+          "Maximum Life is 1\nImmune to Chaos Damage and Bleeding"
+        ],
+        "type": "keystone"
+      }
+    ],
+    "total_matches": 1,
+    "tree_version": "1_0"
+  },
+  "tree_search_rc": 0
+}

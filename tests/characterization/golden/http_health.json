@@ -1,0 +1,20 @@
+{
+  "agy_cli_found": false,
+  "backend_engine": "agy-cli",
+  "cli_bin": "agy",
+  "cli_found": false,
+  "cli_provider": "agy",
+  "models": {
+    "auto": "gemini-4-neon-medium",
+    "deep": "gemini-4-neon-high",
+    "fast": "gemini-4-neon-low"
+  },
+  "passive_tree": {
+    "nodes": 5422,
+    "version": "1_0"
+  },
+  "redis_configured": false,
+  "status": "ok",
+  "tavily_configured": false,
+  "version": "1.8.8"
+}

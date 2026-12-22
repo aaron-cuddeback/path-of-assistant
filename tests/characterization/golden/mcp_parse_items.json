@@ -1,0 +1,36 @@
+{
+  "content": [
+    {
+      "text": "{\"count\":1,\"items\":[{\"item_class\":\"Bows\",\"rarity\":\"Rare\",\"name\":\"Storm Song\",\"base_type\":\"Dualstring Bow\",\"item_level\":null,\"quality\":20,\"properties\":{\"physical_damage\":\"80-120 (augmented)\",\"critical_hit_chance_pct\":5.0,\"attacks_per_second\":1.5},\"dps\":{\"physical_dps\":150.0,\"elemental_dps\":0.0,\"chaos_dps\":0.0,\"total_dps\":150.0,\"attacks_per_second\":1.5,\"critical_hit_chance_pct\":5.0},\"mods\":[]}]}",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "count": 1,
+    "items": [
+      {
+        "base_type": "Dualstring Bow",
+        "dps": {
+          "attacks_per_second": 1.5,
+          "chaos_dps": 0.0,
+          "critical_hit_chance_pct": 5.0,
+          "elemental_dps": 0.0,
+          "physical_dps": 150.0,
+          "total_dps": 150.0
+        },
+        "item_class": "Bows",
+        "item_level": null,
+        "mods": [],
+        "name": "Storm Song",
+        "properties": {
+          "attacks_per_second": 1.5,
+          "critical_hit_chance_pct": 5.0,
+          "physical_damage": "80-120 (augmented)"
+        },
+        "quality": 20,
+        "rarity": "Rare"
+      }
+    ]
+  }
+}
