@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import importlib.util
 import json
 import re
@@ -1366,10 +1367,7 @@ def _is_pwsh_shell(shell_spec: object) -> bool:
 
 def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tuple[str, bool, bool]]:
     scripts: list[tuple[str, bool, bool]] = []
-    tokens = _skip_leading_shell_redirections(_safe_shlex_split(stage.lstrip("({ ")))
-    rem = _unwrap_command_wrappers(tokens, allow_command_query=True)
-    if rem:
-        rem = _skip_leading_shell_redirections(rem)
+    rem = _unwrap_workflow_launchers(_safe_shlex_split(stage.lstrip("({ ")))
     if not rem:
         return scripts
     cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
@@ -1403,12 +1401,9 @@ def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tup
                 continue
             break
     elif cmd_base in _PWSH_SHELLS:
-        j = 1
-        while j < len(rem):
-            if _pwsh_command_flag(rem[j]) and j + 1 < len(rem):
-                scripts.append((rem[j + 1], True, True))
-                break
-            j += 1
+        payload = _shell_inline_payload(rem)
+        if payload is not None:
+            scripts.append((payload, True, True))
     return scripts
 
 
@@ -2073,6 +2068,10 @@ def _skip_setsid_or_cmd(tokens: list[str]) -> list[str]:
             if tok in {"-c", "--command"}:
                 payload = tokens[i + 1] if i + 1 < len(tokens) else ""
                 return ["bash", "-c", payload]
+            if tok.startswith("--command="):
+                return ["bash", "-c", tok.split("=", 1)[1]]
+            if tok.startswith("-c") and tok != "-c" and not tok.startswith("--"):
+                return ["bash", "-c", tok[2:]]
             if tok in _FLOCK_VALUE_FLAGS:
                 i += 2
                 continue
@@ -2125,6 +2124,31 @@ def _pwsh_value_flag(tok: str) -> bool:
     return any(lowered.startswith(f"{flag}:") or lowered.startswith(f"{flag}=") for flag in _PWSH_VALUE_FLAGS)
 
 
+def _pwsh_encoded_flag(tok: str) -> bool:
+    lowered = tok.lower()
+    if not lowered.startswith(("-", "/")) or lowered.startswith("--"):
+        return False
+    name = lowered[1:].split(":", 1)[0].split("=", 1)[0]
+    return len(name) >= 3 and "encodedcommand".startswith(name)
+
+
+def _decode_pwsh_encoded_command(payload: str) -> str | None:
+    try:
+        raw = base64.b64decode(payload, validate=False)
+        return raw.decode("utf-16le")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _pwsh_encoded_payload(tok: str, next_tok: str) -> str | None:
+    if ":" in tok or "=" in tok:
+        attached = tok.split(":", 1)[1] if ":" in tok else tok.split("=", 1)[1]
+        decoded = _decode_pwsh_encoded_command(attached)
+        return decoded if decoded is not None else ""
+    decoded = _decode_pwsh_encoded_command(next_tok)
+    return decoded if decoded is not None else ""
+
+
 def _shell_inline_payload(tokens: list[str]) -> str | None:
     if not tokens:
         return None
@@ -2135,6 +2159,9 @@ def _shell_inline_payload(tokens: list[str]) -> str | None:
     while i < len(tokens):
         tok = tokens[i]
         if base in _PWSH_SHELLS:
+            if _pwsh_encoded_flag(tok):
+                next_tok = tokens[i + 1] if i + 1 < len(tokens) else ""
+                return _pwsh_encoded_payload(tok, next_tok)
             if _pwsh_command_flag(tok):
                 return tokens[i + 1] if i + 1 < len(tokens) else ""
             if _pwsh_value_flag(tok) and ":" not in tok and "=" not in tok:
@@ -2426,10 +2453,7 @@ def _stage_writes_git_config(stage: str) -> bool:
     tokens = _stage_tokens(stage)
     if any(_is_git_config_path(target) for target in _redirection_targets(tokens)):
         return True
-    rem = _skip_leading_shell_redirections(tokens)
-    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
-    if unwrapped:
-        rem = unwrapped
+    rem = _unwrap_workflow_launchers(tokens)
     if not rem:
         return False
     base = _command_basename(rem[0])
@@ -2458,15 +2482,7 @@ def _stage_writes_git_config(stage: str) -> bool:
 
 
 def _inner_stage_payloads(stage: str) -> list[str]:
-    tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
-    unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
-    if unwrapped:
-        tokens = _skip_leading_shell_redirections(unwrapped)
-    for _ in range(8):
-        nxt = _skip_setsid_or_cmd(tokens)
-        if nxt == tokens:
-            break
-        tokens = _skip_leading_shell_redirections(nxt)
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens:
         return []
     payloads: list[str] = []
@@ -2575,11 +2591,7 @@ def _shell_stdin_script(tokens: list[str]) -> str | None:
 
 
 def _stage_is_stdin_shell(stage: str) -> bool:
-    tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
-    unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
-    if unwrapped:
-        tokens = _skip_leading_shell_redirections(unwrapped)
-    tokens = _skip_setsid_or_cmd(tokens)
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens:
         return False
     base = _command_basename(tokens[0])
@@ -2605,12 +2617,9 @@ def _stage_is_stdin_shell(stage: str) -> bool:
 def _producer_git_subcommands(stage: str, *, depth: int) -> list[str]:
     found = _stage_git_subcommands(stage, depth=depth)
     tokens = _stage_tokens(stage)
-    rem = _skip_leading_shell_redirections(tokens)
-    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
-    if unwrapped:
-        rem = unwrapped
-    if rem and _command_basename(rem[0]) in {"echo", "printf"}:
-        payload = " ".join(rem[1:])
+    rem = _unwrap_workflow_launchers(tokens)
+    if rem and _command_basename(rem[0]) in {"echo", "printf", "yes"}:
+        payload = " ".join(arg.replace("\\n", " ").replace("\n", " ") for arg in rem[1:])
         if payload:
             found.extend(_git_subcommands_from_script(payload, depth=depth + 1))
     for i, tok in enumerate(tokens):
@@ -2624,11 +2633,8 @@ def _producer_git_subcommands(stage: str, *, depth: int) -> list[str]:
 
 def _static_producer_args(stage: str) -> list[str]:
     tokens = _stage_tokens(stage)
-    rem = _skip_leading_shell_redirections(tokens)
-    unwrapped = _unwrap_command_wrappers(rem, allow_command_query=True)
-    if unwrapped:
-        rem = unwrapped
-    if rem and _command_basename(rem[0]) in {"echo", "printf"}:
+    rem = _unwrap_workflow_launchers(tokens)
+    if rem and _command_basename(rem[0]) in {"echo", "printf", "yes"}:
         args = rem[1:]
         while args and args[0].startswith("-") and args[0] != "--":
             args = args[1:]
@@ -2820,18 +2826,7 @@ def _helper_script_is_syntax_check(tokens: list[str]) -> bool:
 
 
 def _stage_helper_scripts(stage: str) -> list[str]:
-    tokens = _skip_leading_shell_redirections(_stage_tokens(stage))
-    unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
-    if unwrapped:
-        tokens = _skip_leading_shell_redirections(unwrapped)
-    for _ in range(8):
-        nxt = _skip_setsid_or_cmd(tokens)
-        if nxt == tokens:
-            break
-        tokens = _skip_leading_shell_redirections(nxt)
-        unwrapped = _unwrap_command_wrappers(tokens, allow_command_query=True)
-        if unwrapped:
-            tokens = _skip_leading_shell_redirections(unwrapped)
+    tokens = _unwrap_workflow_launchers(_stage_tokens(stage))
     if not tokens:
         return []
     if _command_basename(tokens[0]) == "xargs":
@@ -2865,11 +2860,37 @@ def _stage_helper_scripts(stage: str) -> list[str]:
     return found
 
 
-def _scan_helper_script(root: Path, script_ref: str, seen: set[str]) -> str | None:
+def _helper_scan_cwd(root: Path, workdir: str | None) -> tuple[Path | None, str | None]:
+    if workdir is None or workdir.strip() in {"", "."}:
+        return root, None
+    if any(marker in workdir for marker in ("$", "`", "*", "?", "[")):
+        return None, "disallowed helper script path"
+    candidate = Path(workdir)
+    resolved = candidate if candidate.is_absolute() else (root / candidate)
+    try:
+        resolved = resolved.resolve()
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None, "disallowed helper script outside repository"
+    return resolved, None
+
+
+def _scan_helper_script(
+    root: Path,
+    script_ref: str,
+    seen: set[str],
+    *,
+    workdir: str | None = None,
+) -> str | None:
     if any(marker in script_ref for marker in ("$", "`", "*", "?", "[")):
         return "disallowed helper script path"
+    cwd, cwd_err = _helper_scan_cwd(root, workdir)
+    if cwd_err:
+        return cwd_err
+    if cwd is None:
+        return "disallowed helper script path"
     candidate = Path(script_ref)
-    resolved = candidate if candidate.is_absolute() else (root / candidate)
+    resolved = candidate if candidate.is_absolute() else (cwd / candidate)
     try:
         resolved = resolved.resolve()
         resolved.relative_to(root.resolve())
@@ -2885,10 +2906,16 @@ def _scan_helper_script(root: Path, script_ref: str, seen: set[str]) -> str | No
         text = resolved.read_text(encoding="utf-8")
     except OSError:
         return "disallowed unreadable helper script"
-    return _scan_script_for_disallowed_git(text, root=root, seen_helpers=seen)
+    return _scan_script_for_disallowed_git(text, root=root, seen_helpers=seen, workdir=workdir)
 
 
-def _check_workflow_git_stage(stage: str, *, root: Path | None = None, seen_helpers: set[str] | None = None) -> str | None:
+def _check_workflow_git_stage(
+    stage: str,
+    *,
+    root: Path | None = None,
+    seen_helpers: set[str] | None = None,
+    workdir: str | None = None,
+) -> str | None:
     env_err = _check_stage_git_config_env(stage)
     if env_err:
         return env_err
@@ -2903,20 +2930,54 @@ def _check_workflow_git_stage(stage: str, *, root: Path | None = None, seen_help
     if root is not None:
         helpers = seen_helpers if seen_helpers is not None else set()
         for script_ref in _stage_helper_scripts(stage):
-            err = _scan_helper_script(root, script_ref, helpers)
+            err = _scan_helper_script(root, script_ref, helpers, workdir=workdir)
             if err:
                 return err
     return None
 
 
-def _check_workflow_git_pipe(stages: list[str], *, root: Path | None = None, seen_helpers: set[str] | None = None) -> str | None:
+def _pipe_stdin_cat_files(stages: list[str]) -> list[str]:
+    found: list[str] = []
+    for idx, stage in enumerate(stages[1:], start=1):
+        if not _stage_is_stdin_shell(stage):
+            continue
+        for producer in stages[:idx]:
+            tokens = _unwrap_workflow_launchers(_stage_tokens(producer))
+            if not tokens or _command_basename(tokens[0]) != "cat":
+                continue
+            i = 1
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == "--":
+                    found.extend(tokens[i + 1 :])
+                    break
+                if tok.startswith("-") and tok != "-":
+                    i += 1
+                    continue
+                found.append(tok)
+                i += 1
+    return found
+
+
+def _check_workflow_git_pipe(
+    stages: list[str],
+    *,
+    root: Path | None = None,
+    seen_helpers: set[str] | None = None,
+    workdir: str | None = None,
+) -> str | None:
     for subcmd in _pipe_stdin_shell_git_subcommands(stages):
         err = _git_subcommand_error(subcmd)
         if err:
             return err
     if root is not None:
+        helpers = seen_helpers if seen_helpers is not None else set()
+        for script_ref in _pipe_stdin_cat_files(stages):
+            err = _scan_helper_script(root, script_ref, helpers, workdir=workdir)
+            if err:
+                return err
         for stage in stages:
-            err = _check_workflow_git_stage(stage, root=root, seen_helpers=seen_helpers)
+            err = _check_workflow_git_stage(stage, root=root, seen_helpers=helpers, workdir=workdir)
             if err and err.startswith("disallowed helper"):
                 return err
     return None
@@ -2927,6 +2988,7 @@ def _scan_script_for_disallowed_git(
     *,
     root: Path | None = None,
     seen_helpers: set[str] | None = None,
+    workdir: str | None = None,
 ) -> str | None:
     pending = [script]
     seen = 0
@@ -2938,11 +3000,11 @@ def _scan_script_for_disallowed_git(
         pending.extend(extracted)
         for cmd in _split_shell_commands(masked):
             stages = _split_pipe_stages(cmd)
-            err = _check_workflow_git_pipe(stages, root=root, seen_helpers=helpers)
+            err = _check_workflow_git_pipe(stages, root=root, seen_helpers=helpers, workdir=workdir)
             if err:
                 return err
             for stage in stages:
-                err = _check_workflow_git_stage(stage, root=root, seen_helpers=helpers)
+                err = _check_workflow_git_stage(stage, root=root, seen_helpers=helpers, workdir=workdir)
                 if err:
                     return err
                 for inner_script, _, _ in _extract_inline_shell_scripts(stage, True):
@@ -3634,11 +3696,12 @@ def _check_f11_script_body(
     errexit_initial: bool = True,
     is_pwsh: bool = False,
     root: Path | None = None,
+    workdir: str | None = None,
 ) -> str | None:
     if depth > _MAX_SHELL_DEPTH:
         if enforce_allowlist or outer_verify or _VERIFY_KW_RE.search(script):
             return f"shell nesting depth exceeded on verification step in {rel} ({job_id}#{idx})"
-        git_err = _scan_script_for_disallowed_git(script, root=root)
+        git_err = _scan_script_for_disallowed_git(script, root=root, workdir=workdir)
         if git_err:
             return f"{git_err} in {rel} ({job_id}#{idx})"
         return None
@@ -3690,6 +3753,7 @@ def _check_f11_script_body(
             errexit_initial=False,
             is_pwsh=is_pwsh,
             root=root,
+            workdir=workdir,
         )
         if err:
             return err
@@ -3747,11 +3811,11 @@ def _check_f11_script_body(
                     f"errexit disabled ('set +e' / 'set +o errexit') on verification step in {rel} ({job_id}#{idx}): "
                     f"{raw_pipe} (keep errexit enabled so failures stop the job)"
                 )
-        git_pipe_err = _check_workflow_git_pipe(stages, root=root)
+        git_pipe_err = _check_workflow_git_pipe(stages, root=root, workdir=workdir)
         if git_pipe_err:
             return f"{git_pipe_err} in {rel} ({job_id}#{idx}): {raw_pipe}"
         for stage in stages:
-            git_err = _check_workflow_git_stage(stage, root=root)
+            git_err = _check_workflow_git_stage(stage, root=root, workdir=workdir)
             if git_err:
                 return f"{git_err} in {rel} ({job_id}#{idx}): {stage}"
         if check_allowlist:
@@ -3790,6 +3854,7 @@ def _check_f11_script_body(
                     errexit_initial=inner_errexit,
                     is_pwsh=inner_pwsh,
                     root=root,
+                    workdir=workdir,
                 )
                 if inner_err:
                     return inner_err
@@ -4355,6 +4420,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                     errexit_initial=_shell_enables_errexit(step.shell),
                     is_pwsh=_is_pwsh_shell(step.shell),
                     root=root,
+                    workdir=step.working_directory,
                 )
                 if err:
                     return err
