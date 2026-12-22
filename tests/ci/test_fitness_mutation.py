@@ -299,3 +299,101 @@ def test_f11_pyyaml_bypass_cases(
         assert err is None, f"{case_id} unexpectedly failed: {err}"
     else:
         assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+def _f12_snapshot(tmp_path: Path) -> Path:
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    return snap
+
+
+@pytest.mark.parametrize(
+    "case_id, rel_path, suffix, match",
+    [
+        (
+            "typed_missing_return",
+            "backend/tests/test_updater.py",
+            "\n\ndef test_typed_missing_return(tmp_path: Path):\n    assert tmp_path.is_dir()\n",
+            "missing_return",
+        ),
+        (
+            "untyped_fixture",
+            "backend/tests/test_updater.py",
+            "\n\n@pytest.fixture\ndef extra_release_stage_factory():\n    return None\n",
+            "extra_release_stage_factory",
+        ),
+        (
+            "syntax_error",
+            "backend/tests/test_updater.py",
+            "\n\ndef (\n",
+            "syntax_error",
+        ),
+        (
+            "exceed_existing_baseline",
+            "tests/ci/test_fitness_mutation.py",
+            "\n\ndef test_extra_missing_return():\n    assert True\n",
+            "tests/ci/test_fitness_mutation.py missing_return 5 > 4",
+        ),
+        (
+            "scan_tests_tree",
+            "tests/ci/test_scripts_invariants.py",
+            "\n\ndef test_untyped_scripts_helper(tmp_path):\n    assert tmp_path\n",
+            "tests/ci/test_scripts_invariants.py",
+        ),
+    ],
+)
+def test_f12_catches_typing_mutants(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    rel_path: str,
+    suffix: str,
+    match: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = _f12_snapshot(tmp_path)
+    target = snap / rel_path
+    target.write_text(target.read_text(encoding="utf-8") + suffix, encoding="utf-8")
+    err = fitness_checks._check_f12_test_typing_ratchet(snap)
+    assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc != 0, f"{case_id} was not caught by fitness_checks.py\n{out}"
+    assert "FAIL F12_test_typing_ratchet" in out, f"{case_id}: expected FAIL F12, got:\n{out}"
+
+
+@pytest.mark.parametrize(
+    "case_id, mutate, exact, prefix",
+    [
+        ("missing_baseline", "delete", "missing policy/test-typing-baseline.json", None),
+        ("invalid_json", "invalid_json", None, "invalid policy/test-typing-baseline.json:"),
+        ("files_not_object", "files_array", "policy/test-typing-baseline.json must contain a files object", None),
+    ],
+)
+def test_f12_baseline_fail_closed(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    mutate: str,
+    exact: str | None,
+    prefix: str | None,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    snap = _f12_snapshot(tmp_path)
+    baseline = snap / "policy" / "test-typing-baseline.json"
+    if mutate == "delete":
+        baseline.unlink()
+    elif mutate == "invalid_json":
+        baseline.write_text("{", encoding="utf-8")
+    elif mutate == "files_array":
+        baseline.write_text('{"files": []}\n', encoding="utf-8")
+    else:
+        raise AssertionError(f"unknown mutate {mutate}")
+    err = fitness_checks._check_f12_test_typing_ratchet(snap)
+    assert err is not None, f"{case_id}: expected F12 failure"
+    if exact is not None:
+        assert err == exact, f"{case_id}: expected {exact!r}, got {err!r}"
+    if prefix is not None:
+        assert err.startswith(prefix), f"{case_id}: expected prefix {prefix!r}, got {err!r}"
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc != 0, f"{case_id} was not caught by fitness_checks.py\n{out}"
+    assert "FAIL F12_test_typing_ratchet" in out, f"{case_id}: expected FAIL F12, got:\n{out}"

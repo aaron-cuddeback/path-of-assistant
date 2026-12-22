@@ -15,6 +15,7 @@ import shlex
 import sys
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -1568,12 +1569,69 @@ def collect_test_typing_violations(root: Path) -> list[tuple[str, int, str, str]
     return violations
 
 
-def collect_test_typing_counts(root: Path) -> dict[str, dict[str, int]]:
-    counts: dict[str, dict[str, int]] = {}
+@dataclass(frozen=True)
+class TestTypingFileDebt:
+    untyped_param: int
+    missing_return: int
+    syntax_error: int
+
+    def count_for(self, kind: str) -> int:
+        if kind == "untyped_param":
+            return self.untyped_param
+        if kind == "missing_return":
+            return self.missing_return
+        if kind == "syntax_error":
+            return self.syntax_error
+        raise ValueError(f"unknown test typing debt kind {kind}")
+
+
+@dataclass(frozen=True)
+class TestTypingBaseline:
+    files: dict[str, TestTypingFileDebt]
+
+
+EMPTY_TEST_TYPING_DEBT = TestTypingFileDebt(untyped_param=0, missing_return=0, syntax_error=0)
+
+
+def _as_nonneg_int(value: object, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a non-negative int")
+    return value
+
+
+def parse_test_typing_baseline(raw: str) -> TestTypingBaseline:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("baseline root must be an object")
+    files_raw = payload.get("files")
+    if not isinstance(files_raw, dict):
+        raise ValueError("files")
+    files: dict[str, TestTypingFileDebt] = {}
+    for rel, entry in files_raw.items():
+        if not isinstance(rel, str) or not isinstance(entry, dict):
+            raise ValueError(f"invalid files entry for {rel!r}")
+        files[rel] = TestTypingFileDebt(
+            untyped_param=_as_nonneg_int(entry.get("untyped_param", 0), f"{rel}.untyped_param"),
+            missing_return=_as_nonneg_int(entry.get("missing_return", 0), f"{rel}.missing_return"),
+            syntax_error=_as_nonneg_int(entry.get("syntax_error", 0), f"{rel}.syntax_error"),
+        )
+    return TestTypingBaseline(files=files)
+
+
+def collect_test_typing_counts(root: Path) -> dict[str, TestTypingFileDebt]:
+    tallies: dict[str, dict[str, int]] = {}
     for rel, _lineno, kind, _detail in collect_test_typing_violations(root):
-        bucket = counts.setdefault(rel, {"untyped_param": 0, "missing_return": 0, "syntax_error": 0})
+        bucket = tallies.setdefault(rel, {"untyped_param": 0, "missing_return": 0, "syntax_error": 0})
         bucket[kind] = bucket.get(kind, 0) + 1
-    return {rel: bucket for rel, bucket in sorted(counts.items()) if any(bucket.values())}
+    return {
+        rel: TestTypingFileDebt(
+            untyped_param=bucket["untyped_param"],
+            missing_return=bucket["missing_return"],
+            syntax_error=bucket["syntax_error"],
+        )
+        for rel, bucket in sorted(tallies.items())
+        if any(bucket.values())
+    }
 
 
 def _check_f12_test_typing_ratchet(root: Path) -> str | None:
@@ -1581,25 +1639,25 @@ def _check_f12_test_typing_ratchet(root: Path) -> str | None:
     if not baseline_path.is_file():
         return f"missing {TEST_TYPING_BASELINE}"
     try:
-        payload = json.loads(_read(baseline_path))
+        payload = parse_test_typing_baseline(_read(baseline_path))
     except json.JSONDecodeError as exc:
         return f"invalid {TEST_TYPING_BASELINE}: {exc}"
-    baseline = payload.get("files", {})
-    if not isinstance(baseline, dict):
-        return f"{TEST_TYPING_BASELINE} must contain a files object"
+    except ValueError as exc:
+        if str(exc) == "files":
+            return f"{TEST_TYPING_BASELINE} must contain a files object"
+        return f"invalid {TEST_TYPING_BASELINE}: {exc}"
 
+    baseline: dict[str, TestTypingFileDebt] = payload.files
     violations = collect_test_typing_violations(root)
     current = collect_test_typing_counts(root)
     regressions: list[str] = []
     examples: list[str] = []
     for rel, bucket in current.items():
-        allowed = baseline.get(rel, {})
-        if not isinstance(allowed, dict):
-            allowed = {}
+        allowed: TestTypingFileDebt = baseline.get(rel, EMPTY_TEST_TYPING_DEBT)
         file_regressed = False
         for kind in ("untyped_param", "missing_return", "syntax_error"):
-            now = int(bucket.get(kind, 0))
-            limit = int(allowed.get(kind, 0))
+            now = bucket.count_for(kind)
+            limit = allowed.count_for(kind)
             if now > limit:
                 regressions.append(f"{rel} {kind} {now} > {limit}")
                 file_regressed = True
