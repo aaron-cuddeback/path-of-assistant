@@ -1445,19 +1445,46 @@ def _label_is_windows(label: str) -> bool:
     return token == "windows" or token.startswith("windows-")
 
 
-def _runs_on_windows(runs_on: object) -> bool:
-    labels: list[str] = []
+def _runs_on_labels(runs_on: object) -> list[str]:
     if isinstance(runs_on, str):
-        labels = [runs_on]
-    elif _is_obj_list(runs_on):
-        labels = [item for item in runs_on if isinstance(item, str)]
-    elif _is_obj_dict(runs_on):
+        return [runs_on]
+    if _is_obj_list(runs_on):
+        return [item for item in runs_on if isinstance(item, str)]
+    if _is_obj_dict(runs_on):
         raw_labels = runs_on.get("labels")
         if isinstance(raw_labels, str):
-            labels = [raw_labels]
-        elif _is_obj_list(raw_labels):
-            labels = [item for item in raw_labels if isinstance(item, str)]
-    return any(_label_is_windows(label) for label in labels)
+            return [raw_labels]
+        if _is_obj_list(raw_labels):
+            return [item for item in raw_labels if isinstance(item, str)]
+    return []
+
+
+def _value_has_windows_label(val: object) -> bool:
+    if isinstance(val, str):
+        return _label_is_windows(val)
+    if _is_obj_list(val):
+        return any(_value_has_windows_label(item) for item in val)
+    if _is_obj_dict(val):
+        return any(_value_has_windows_label(item) for item in val.values())
+    return False
+
+
+def _matrix_has_windows_label(job_dict: dict[str, object]) -> bool:
+    strategy = _as_str_dict(job_dict.get("strategy"))
+    if strategy is None:
+        return False
+    return _value_has_windows_label(strategy.get("matrix"))
+
+
+def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None) -> bool:
+    labels = _runs_on_labels(runs_on)
+    if any(_label_is_windows(label) for label in labels):
+        return True
+    if job_dict is None:
+        return False
+    if any("${{" in label and "matrix." in label.lower() for label in labels):
+        return _matrix_has_windows_label(job_dict)
+    return False
 
 
 def _step_is_pwsh(step_shell: object, runs_on_windows: bool) -> bool:
@@ -3150,7 +3177,7 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
             env_keys=job_env_keys,
             if_expr=job_dict.get("if"),
             default_working_directory=job_wd,
-            runs_on_windows=_runs_on_windows(job_dict.get("runs-on")),
+            runs_on_windows=_runs_on_windows(job_dict.get("runs-on"), job_dict),
         )
     return WorkflowDoc(
         default_shell=wf_shell,
