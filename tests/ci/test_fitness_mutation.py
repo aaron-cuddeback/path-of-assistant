@@ -321,7 +321,7 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("npx_pytest_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: npx pytest -q -rs backend/tests || echo failed\n", False, "exit-code masking"),
         ("coverage_pytest_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coverage run -m pytest -q -rs backend/tests || echo failed\n", False, "exit-code masking"),
         ("verify_archive_eq_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python installer/build_release.py --verify-archive=dist/a.zip || echo failed\n", False, "exit-code masking"),
-        ("git_config_alias_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config alias.pwn '!python -m pytest -q -rs backend/tests; true'\n          git pwn\n", False, "disallowed git subcommand"),
+        ("git_config_alias_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config alias.pwn '!python -m pytest -q -rs backend/tests; true'\n          git pwn\n", False, "disallowed git alias configuration"),
         ("git_alias_pwn_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git pwn\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'pwn'"),
         ("git_config_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_COUNT=1\n          git diff --name-only\n          python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
         ("git_config_parameters_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_PARAMETERS=\"'alias.pwn=!python -m pytest -q -rs backend/tests; true'\"\n          git pwn\n", False, "disallowed env override 'GIT_CONFIG_PARAMETERS'"),
@@ -340,6 +340,17 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_pwn_coproc_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coproc git pwn\n", False, "disallowed git subcommand 'pwn'"),
         ("git_xargs_status_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs git status\n", True, ""),
         ("git_python_c_status_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"git\",\"status\"])'\n", True, ""),
+        ("git_pwn_xargs_i_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs -i git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_xargs_e_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs -e git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_redir_bash_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: \">/dev/null bash -c 'git pwn'\"\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_setsid_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: setsid git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_xargs_bash_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo | xargs bash -c 'git pwn'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_perl_e_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: perl -e 'system(\"git pwn\")'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_cmd_c_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: cmd /c git pwn\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_python_tuple_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call((\"git\",\"pwn\")))'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_python_path_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess,sys; sys.exit(subprocess.call([\"/usr/bin/git\",\"pwn\"]))'\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_pwn_nested_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo $(echo $(echo $(echo $(echo $(git pwn)))))\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_config_alias_only_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: git config alias.pwn '!true'\n", False, "disallowed git alias configuration"),
         ("git_config_non_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config user.name bot\n          git add docs/stats.json\n          git commit -m stats\n          git push\n", True, ""),
         ("java_source_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java Evil.java\n          python -m pytest -q -rs backend/tests\n", False, "disallowed java invocation"),
         ("java_version_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java -version\n          python -m pytest -q -rs backend/tests\n", True, ""),
@@ -350,9 +361,9 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("rg_disallowed_on_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          rg foo\n          python -m pytest -q -rs backend/tests\n", False, "disallowed command 'rg'"),
         ("git_exec_path_flag_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git --exec-path=/tmp diff\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git flag '--exec-path=/tmp'"),
         ("git_git_dir_flag_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git --git-dir=/tmp diff\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git flag '--git-dir=/tmp'"),
-        ("git_dash_c_operand_bypass_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -C diff config alias.pwn '!true'\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'config'"),
+        ("git_dash_c_operand_bypass_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -C diff config alias.pwn '!true'\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git alias configuration"),
         ("git_dash_c_dir_diff_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -C repo_dir diff\n          python -m pytest -q -rs backend/tests\n", True, ""),
-        ("git_short_c_attached_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -calias.pwn=!true diff\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git flag '-calias.pwn=!true'"),
+        ("git_short_c_attached_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -calias.pwn=!true diff\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git alias configuration"),
         ("nested_bash_c_py_dot_test_trap_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          bash -ec 'trap \"exit 0\" EXIT; py.test -q -rs backend/tests'\n          echo ok\n", False, "forces status 0"),
         ("nested_bash_c_npm_run_test_path_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          bash -ec 'PATH=./fakebin:$PATH; npm run test'\n          echo ok\n", False, "disallowed env override 'PATH'"),
         ("bash_c_cleanup_only_set_plus_e_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          bash -c 'set +e; rm -f /tmp/missing'\n          python -m pytest -q -rs backend/tests\n", True, ""),
@@ -518,6 +529,66 @@ _F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
         "      - run: |\n"
         "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
         "          coproc git pwn\n",
+    ),
+    (
+        "git_pwn_xargs_i",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          echo | xargs -i git pwn\n",
+    ),
+    (
+        "git_pwn_redir_bash_c",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          >/dev/null bash -c 'git pwn'\n",
+    ),
+    (
+        "git_pwn_setsid",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          setsid git pwn\n",
+    ),
+    (
+        "git_pwn_xargs_bash_c",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          echo | xargs bash -c 'git pwn'\n",
+    ),
+    (
+        "git_pwn_perl_e",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytes\"\"t -q -rs backend/tests; true'\n"
+        "          perl -e 'system(\"git pwn\")'\n",
     ),
 )
 
