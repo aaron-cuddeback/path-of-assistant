@@ -1440,6 +1440,32 @@ def _is_pwsh_shell(shell_spec: object) -> bool:
     return _cmd_basename(tokens[0]) in _PWSH_SHELLS
 
 
+def _label_is_windows(label: str) -> bool:
+    token = label.strip().lower()
+    return token == "windows" or token.startswith("windows-")
+
+
+def _runs_on_windows(runs_on: object) -> bool:
+    labels: list[str] = []
+    if isinstance(runs_on, str):
+        labels = [runs_on]
+    elif _is_obj_list(runs_on):
+        labels = [item for item in runs_on if isinstance(item, str)]
+    elif _is_obj_dict(runs_on):
+        raw_labels = runs_on.get("labels")
+        if isinstance(raw_labels, str):
+            labels = [raw_labels]
+        elif _is_obj_list(raw_labels):
+            labels = [item for item in raw_labels if isinstance(item, str)]
+    return any(_label_is_windows(label) for label in labels)
+
+
+def _step_is_pwsh(step_shell: object, runs_on_windows: bool) -> bool:
+    if isinstance(step_shell, str) and step_shell.strip():
+        return _is_pwsh_shell(step_shell)
+    return runs_on_windows
+
+
 def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tuple[str, bool, bool]]:
     scripts: list[tuple[str, bool, bool]] = []
     rem = _unwrap_command_wrappers(_safe_shlex_split(stage.lstrip("({ ")), allow_command_query=True)
@@ -2963,6 +2989,7 @@ class WorkflowJob:
     env_keys: tuple[str, ...] = ()
     if_expr: object = None
     default_working_directory: str | None = None
+    runs_on_windows: bool = False
 
 
 @dataclass(frozen=True)
@@ -3123,6 +3150,7 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
             env_keys=job_env_keys,
             if_expr=job_dict.get("if"),
             default_working_directory=job_wd,
+            runs_on_windows=_runs_on_windows(job_dict.get("runs-on")),
         )
     return WorkflowDoc(
         default_shell=wf_shell,
@@ -3149,8 +3177,9 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                     continue
                 logical_lines = _join_line_continuations(_strip_shell_comments(step.run))
                 cleaned = "\n".join(logical_lines)
+                step_is_pwsh = _step_is_pwsh(step.shell, job.runs_on_windows)
                 has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned)) or _script_has_verify(
-                    cleaned, 0, is_pwsh=_is_pwsh_shell(step.shell)
+                    cleaned, 0, is_pwsh=step_is_pwsh
                 )
                 if has_verify_kw:
                     for env_key in (*doc.env_keys, *job.env_keys, *step.env_keys):
@@ -3194,7 +3223,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                     job_id,
                     step.index,
                     errexit_initial=_shell_enables_errexit(step.shell),
-                    is_pwsh=_is_pwsh_shell(step.shell),
+                    is_pwsh=step_is_pwsh,
                 )
                 if err:
                     return err
