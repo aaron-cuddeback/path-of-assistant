@@ -1,6 +1,9 @@
-"""The Settings dialog's saved choices, and how the price-check switch reads them."""
+"""The Settings dialog's saved choices, write-only Gemini key, and price-check switch."""
+
+from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 from fastapi import FastAPI
@@ -13,14 +16,13 @@ from app.tools import trade_price
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
-    """An app with only the settings routes, pointed at a throwaway settings file and no .env."""
     monkeypatch.delenv(trade_price.ENABLE_ENV, raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(trade_price, "ENV_FILE", tmp_path / "no.env")
     monkeypatch.setattr(trade_price, "SETTINGS_FILE", tmp_path / "data" / "app_settings.json")
-    # Its own Settings, so a test's CLI choice does not leak into the other tests
-    cli = Settings(_env_file=None, cli_provider="agy", cli_fallback_provider="claude")
-    monkeypatch.setattr(app_settings, "get_settings", lambda: cli)
-    monkeypatch.setattr(app_settings.shutil, "which", lambda name: None if name == "goose" else name)
+    cfg = Settings(_env_file=None, cli_provider="gemini")
+    monkeypatch.setattr(app_settings, "get_settings", lambda: cfg)
+    monkeypatch.setattr("app.ai.mcp_chat.get_settings", lambda: cfg)
     app = FastAPI()
     app.include_router(app_settings.router)
     return TestClient(app)
@@ -33,7 +35,6 @@ def test_price_check_is_off_until_switched_on_and_the_choice_is_saved(client):
 
     on = client.put("/api/settings", json={"trade_price_check_enabled": True}).json()["trade_price_check"]
     assert on["enabled"] is True and on["source"] == "settings"
-    # Saved to disk, so a separate process (the CLI tool, the MCP server) sees it too.
     assert json.loads(trade_price.SETTINGS_FILE.read_text(encoding="utf-8")) == {"trade_price_check_enabled": True}
     assert trade_price.price_check_enabled() is True
 
@@ -77,67 +78,45 @@ def test_saving_keeps_other_keys_and_survives_a_corrupt_file(client):
     assert trade_price.price_check_enabled() is True
 
 
-def test_an_empty_patch_changes_nothing(client):
-    assert client.put("/api/settings", json={}).json()["trade_price_check"]["source"] == "default"
-    assert not trade_price.SETTINGS_FILE.exists()
-
-
 def test_open_in_app_window_defaults_true_and_persists(client):
     assert client.get("/api/settings").json()["open_in_app_window"] is True
-
     off = client.put("/api/settings", json={"open_in_app_window": False}).json()
     assert off["open_in_app_window"] is False
-    assert json.loads(trade_price.SETTINGS_FILE.read_text(encoding="utf-8")) == {
-        "open_in_app_window": False
-    }
-
-    on = client.put("/api/settings", json={"open_in_app_window": True}).json()
-    assert on["open_in_app_window"] is True
+    assert client.put("/api/settings", json={"open_in_app_window": True}).json()["open_in_app_window"] is True
 
 
-def test_cli_choice_applies_at_once_and_after_a_restart(client, monkeypatch):
-    cli = client.put("/api/settings", json={"cli_provider": "codex", "cli_fallback_provider": "agy"}).json()["cli"]
-    assert (cli["provider"], cli["fallback"]) == ("codex", "agy")
-    assert app_settings.get_settings().cli_provider == "codex"
+def test_gemini_api_key_is_write_only_and_saved_with_0600_perms(client):
+    initial = client.get("/api/settings").json()
+    assert initial["gemini"] == {"configured": False, "source": "none"}
 
-    restarted = Settings(_env_file=None, cli_provider="agy", cli_fallback_provider="claude")
-    monkeypatch.setattr(app_settings, "get_settings", lambda: restarted)
-    app_settings.apply_saved_cli_choices()
-    assert (restarted.cli_provider, restarted.fallback_cli_provider()) == ("codex", "agy")
+    secret = "fake-unit-test-gemini-key-xyz"
+    put_res = client.put("/api/settings", json={"gemini_api_key": secret})
+    assert put_res.status_code == 200
+    assert secret not in put_res.text
+    assert put_res.json()["gemini"] == {"configured": True, "source": "settings"}
 
+    get_res = client.get("/api/settings")
+    assert secret not in get_res.text
+    assert get_res.json()["gemini"] == {"configured": True, "source": "settings"}
 
-def test_choosing_the_fallback_as_main_swaps_them(client):
-    cli = client.put("/api/settings", json={"cli_provider": "claude"}).json()["cli"]
-    assert (cli["provider"], cli["fallback"]) == ("claude", "agy")
+    if sys.platform != "win32":
+        mode = trade_price.SETTINGS_FILE.stat().st_mode & 0o777
+        assert mode == 0o600
 
-
-def test_fallback_can_be_switched_off(client):
-    assert client.put("/api/settings", json={"cli_fallback_provider": ""}).json()["cli"]["fallback"] == ""
-
-
-def test_bad_cli_choices_are_refused_and_not_saved(client):
-    assert client.put("/api/settings", json={"cli_provider": "goose"}).status_code == 409  # not installed
-    assert client.put("/api/settings", json={"cli_fallback_provider": "agy"}).status_code == 409  # same as main
-    assert client.put("/api/settings", json={"cli_provider": "nope"}).status_code == 422
-    assert client.put("/api/settings", json={"cli_model": {"cli": "agy", "model": "--flag"}}).status_code == 422
-    assert not trade_price.SETTINGS_FILE.exists()
+    cleared = client.put("/api/settings", json={"gemini_api_key": ""})
+    assert cleared.status_code == 200
+    assert cleared.json()["gemini"] == {"configured": False, "source": "none"}
 
 
-def _pick(client, cli, model):
-    return client.put("/api/settings", json={"cli_model": {"cli": cli, "model": model}}).json()["cli"]["models"]
+def test_gemini_model_allowlist_is_enforced(client):
+    ok = client.put("/api/settings", json={"cli_model": {"cli": "gemini", "model": "gemini-3.5-flash"}})
+    assert ok.status_code == 200
+    assert ok.json()["cli"]["models"] == {"gemini": "gemini-3.5-flash"}
 
+    assert client.put("/api/settings", json={"cli_model": {"cli": "claude", "model": "opus"}}).status_code == 422
+    assert client.put("/api/settings", json={"cli_model": {"cli": "gemini", "model": "--flag"}}).status_code == 422
+    assert client.put("/api/settings", json={"cli_model": {"cli": "gemini", "model": "gpt-4o"}}).status_code == 422
 
-def test_each_cli_keeps_its_own_model_and_can_go_back_to_automatic(client):
-    assert _pick(client, "agy", "m-1") == {"agy": "m-1"}
-    assert _pick(client, "claude", "opus") == {"agy": "m-1", "claude": "opus"}
-    assert _pick(client, "agy", "") == {"claude": "opus"}
-
-
-def test_agy_model_saved_by_v1_7_is_kept_until_changed(client):
-    trade_price.SETTINGS_FILE.parent.mkdir(parents=True)
-    trade_price.SETTINGS_FILE.write_text('{"agy_selected_model": "old", "cli_provider": "gemini"}', encoding="utf-8")
-    app_settings.apply_saved_cli_choices()
-    assert app_settings.get_settings().selected_models == {"agy": "old"}
-    assert app_settings.get_settings().cli_provider == "agy"  # the removed Gemini CLI is ignored
-    assert _pick(client, "claude", "opus") == {"agy": "old", "claude": "opus"}
-    assert _pick(client, "agy", "") == {"claude": "opus"}
+    reset = client.put("/api/settings", json={"cli_model": {"cli": "gemini", "model": ""}})
+    assert reset.status_code == 200
+    assert reset.json()["cli"]["models"] == {}

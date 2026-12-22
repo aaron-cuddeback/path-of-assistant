@@ -24,8 +24,14 @@ export interface CliSetting {
 
 export type UiLanguage = "en" | "tr" | "de" | "fr" | "es" | "pt" | "ru" | "ja" | "zh-TW";
 
+export interface GeminiSetting {
+  configured: boolean;
+  source: "environment" | "settings" | "env_file" | "none";
+}
+
 export interface AppSettings {
   cli: CliSetting;
+  gemini?: GeminiSetting;
   trade_price_check: PriceCheckSetting;
   open_in_app_window: boolean;
   ui_language?: UiLanguage;
@@ -231,10 +237,8 @@ export const setOpenInAppWindow = (enabled: boolean) =>
 export const setUiLanguage = (ui_language: UiLanguage) =>
   saveSettings({ ui_language });
 
-export const setCliProvider = (provider: string) => saveSettings({ cli_provider: provider });
-
-export const setCliFallback = (provider: string) =>
-  saveSettings({ cli_fallback_provider: provider });
-
 export const setCliModel = (cli: string, model: string) =>
   saveSettings({ cli_model: { cli, model } });
+
+export const setGeminiApiKey = (gemini_api_key: string) =>
+  saveSettings({ gemini_api_key });
