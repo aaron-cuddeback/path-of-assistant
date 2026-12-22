@@ -560,6 +560,27 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             True,
             "",
         ),
+        (
+            "quoted_pytest_pipe_without_pipefail",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "pytest" -q -rs backend/tests | tee out.log\n',
+            False,
+            "without pipefail",
+        ),
+        (
+            "quoted_windows_pytest_exe_pipe_without_pipefail",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          "C:\\Python312\\Scripts\\pytest.exe" -q -rs backend/tests | tee out.log\n',
+            False,
+            "without pipefail",
+        ),
+        (
+            "quoted_pytest_pipe_with_pipefail_ok",
+            "ci.yml",
+            'jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          "pytest" -q -rs backend/tests | tee out.log\n',
+            True,
+            "",
+        ),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
