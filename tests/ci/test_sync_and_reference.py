@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 GEN_REF = REPO / "scripts" / "gen_reference.py"
 SYNC_DATA = REPO / "scripts" / "sync_game_data.py"
+
+
+def _load_sync_game_data():
+    scripts_dir = str(REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import sync_game_data
+
+    return sync_game_data
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -108,3 +121,151 @@ def test_sync_game_data_rejects_invalid_json(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "Invalid JSON" in proc.stderr
     assert (fork / "backend" / "data" / "tree.json").read_text(encoding="utf-8") == '{"ok": true}\n'
+
+
+def test_sync_game_data_rejects_symlinked_data_ancestor(tmp_path: Path) -> None:
+    sd = _load_sync_game_data()
+    upstream = tmp_path / "upstream_sym"
+    fork = tmp_path / "fork_sym"
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    _init_git_repo(upstream)
+    _init_git_repo(fork)
+
+    (upstream / "backend" / "data").mkdir(parents=True)
+    (upstream / "backend" / "data" / "weapon_bases.json").write_text('{"ok": true}\n', encoding="utf-8")
+    _git(upstream, "add", "-A")
+    _git(upstream, "commit", "-m", "init")
+
+    (fork / "backend").mkdir(parents=True)
+    (fork / "backend" / "data").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink"):
+        sd.sync_data(
+            fork,
+            upstream_url=str(upstream),
+            source_ref="main",
+            dry_run=False,
+            allow_dirty=True,
+            update_reference=False,
+        )
+    assert list(outside.iterdir()) == []
+
+
+def test_sync_game_data_rejects_dest_resolve_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sd = _load_sync_game_data()
+    root = tmp_path / "repo"
+    (root / "backend" / "data").mkdir(parents=True)
+    outside_target = tmp_path / "escaped.json"
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == root / "backend" / "data" / "weapon_bases.json":
+            return outside_target
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    with pytest.raises(RuntimeError, match="outside backend/data"):
+        sd._safe_data_dest(root, "backend/data/weapon_bases.json")
+
+
+def test_gen_reference_index_free_tracks_new_upstream_json(tmp_path: Path) -> None:
+    upstream = tmp_path / "upstream_new"
+    fork = tmp_path / "fork_new"
+    _init_git_repo(upstream)
+    _init_git_repo(fork)
+
+    for rel in (
+        "scripts/sync_game_data.py",
+        "scripts/gen_reference.py",
+        "backend/app/__init__.py",
+        "backend/app/updater.py",
+        "backend/app/security/__init__.py",
+        "backend/app/security/updater_guard.py",
+    ):
+        dst = fork / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, dst)
+
+    (fork / "backend" / "data").mkdir(parents=True)
+    (fork / "backend" / "data" / "weapon_bases.json").write_text('{"a": 1}\n', encoding="utf-8")
+    _git(fork, "add", "-A")
+    subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--write"], check=True)
+    _git(fork, "add", "-A")
+    _git(fork, "commit", "-m", "fork init")
+
+    (upstream / "backend" / "data").mkdir(parents=True)
+    (upstream / "backend" / "data" / "weapon_bases.json").write_text('{"a": 1}\n', encoding="utf-8")
+    (upstream / "backend" / "data" / "new_table.json").write_text('{"new": true}\n', encoding="utf-8")
+    _git(upstream, "add", "-A")
+    _git(upstream, "commit", "-m", "upstream new table")
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(fork / "scripts" / "sync_game_data.py"),
+            "--root",
+            str(fork),
+            "--upstream-url",
+            str(upstream),
+            "--source-ref",
+            "main",
+            "--update-reference",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    status = subprocess.run(["git", "-C", str(fork), "status", "--porcelain"], check=True, capture_output=True, text=True).stdout
+    assert "?? backend/data/new_table.json" in status
+    assert "M docs/REFERENCE.md" in status or " M docs/REFERENCE.md" in status
+
+    pre_add = subprocess.run(
+        [sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pre_add.returncode == 0, pre_add.stdout + pre_add.stderr
+
+    _git(fork, "add", "backend/data/new_table.json", "docs/REFERENCE.md")
+    post_add = subprocess.run(
+        [sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert post_add.returncode == 0, post_add.stdout + post_add.stderr
+
+
+def test_sync_game_data_is_protected_path_restores_sys_path_and_modules(tmp_path: Path) -> None:
+    sd = _load_sync_game_data()
+    custom_root = tmp_path / "custom"
+    (custom_root / "backend" / "app").mkdir(parents=True)
+    (custom_root / "backend" / "app" / "updater.py").write_text(
+        "def is_protected_path(rel_posix: str) -> bool:\n"
+        "    return rel_posix.endswith('custom_blocked.json')\n",
+        encoding="utf-8",
+    )
+    sentinel_app = types.ModuleType("app")
+    sentinel_sub = types.ModuleType("app.sentinel")
+    orig_path = list(sys.path)
+    orig_app = sys.modules.get("app")
+    orig_sub = sys.modules.get("app.sentinel")
+    sys.modules["app"] = sentinel_app
+    sys.modules["app.sentinel"] = sentinel_sub
+    try:
+        assert sd._is_protected_path("backend/data/custom_blocked.json", custom_root) is True
+        assert sd._is_protected_path("backend/data/weapon_bases.json", custom_root) is False
+        assert sys.path == orig_path
+        assert sys.modules.get("app") is sentinel_app
+        assert sys.modules.get("app.sentinel") is sentinel_sub
+    finally:
+        sys.path[:] = orig_path
+        if orig_app is None:
+            sys.modules.pop("app", None)
+        else:
+            sys.modules["app"] = orig_app
+        if orig_sub is None:
+            sys.modules.pop("app.sentinel", None)
+        else:
+            sys.modules["app.sentinel"] = orig_sub

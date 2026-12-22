@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import shutil
@@ -41,21 +42,54 @@ def _git_bytes(root: Path, args: list[str]) -> bytes:
     return proc.stdout
 
 
-def _is_protected_path(rel_path: str) -> bool:
-    backend_dir = str(ROOT / "backend")
-    if backend_dir not in sys.path:
-        sys.path.insert(0, backend_dir)
-    from app.updater import is_protected_path
+def _is_protected_path(rel_path: str, root: Path = ROOT) -> bool:
+    backend_dir = root / "backend"
+    updater_py = backend_dir / "app" / "updater.py"
+    if not updater_py.is_file():
+        backend_dir = ROOT / "backend"
+        updater_py = backend_dir / "app" / "updater.py"
+    spec = importlib.util.spec_from_file_location("_poa_sync_updater", updater_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load updater module from {updater_py}")
+    saved_path = list(sys.path)
+    saved_mods = {k: v for k, v in sys.modules.items() if k == "app" or k.startswith("app.")}
+    try:
+        for k in list(saved_mods):
+            del sys.modules[k]
+        sys.path.insert(0, str(backend_dir))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "is_protected_path", None)
+        if not callable(fn):
+            raise RuntimeError(f"{updater_py} does not export is_protected_path")
+        return bool(fn(rel_path))
+    finally:
+        sys.path[:] = saved_path
+        for k in list(sys.modules):
+            if k == "app" or k.startswith("app."):
+                del sys.modules[k]
+        sys.modules.update(saved_mods)
 
-    return is_protected_path(rel_path)
 
-
-def _is_valid_data_path(rel_path: str) -> bool:
+def _is_valid_data_path(rel_path: str, root: Path = ROOT) -> bool:
     if ".." in rel_path or rel_path.startswith("/") or "\\" in rel_path:
         return False
     if ALLOWED_DATA_RE.match(rel_path) is None:
         return False
-    return not _is_protected_path(rel_path)
+    return not _is_protected_path(rel_path, root)
+
+
+def _safe_data_dest(root: Path, rel: str) -> Path:
+    data_root = root / "backend" / "data"
+    dest = root / rel
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"Refusing symlink path component in backend/data: {rel!r} ({cur})")
+    if not dest.resolve().is_relative_to(data_root.resolve()):
+        raise RuntimeError(f"Refusing destination outside backend/data: {rel!r}")
+    return dest
 
 
 def sync_data(
@@ -77,7 +111,7 @@ def sync_data(
         ls_proc = _git(root, ["ls-tree", "-r", "--name-only", TMP_REF, "--", "backend/data"])
         candidates = sorted(line.strip() for line in ls_proc.stdout.splitlines() if line.strip().endswith(".json"))
         for rel in candidates:
-            if not _is_valid_data_path(rel):
+            if not _is_valid_data_path(rel, root):
                 raise RuntimeError(
                     "Refusing unexpected or protected path in upstream backend/data "
                     f"(checked against backend/app/updater.py:is_protected_path): {rel!r}"
@@ -101,11 +135,7 @@ def sync_data(
             except (UnicodeDecodeError, ValueError) as exc:
                 raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
 
-            dest = root / rel
-            if dest.is_symlink():
-                raise RuntimeError(
-                    f"Refusing symlink destination in backend/data: {rel!r}"
-                )
+            dest = _safe_data_dest(root, rel)
             cur_bytes = dest.read_bytes() if dest.is_file() else None
             if cur_bytes == src_bytes:
                 unchanged.append(rel)
@@ -120,7 +150,7 @@ def sync_data(
             diff_names = _git(root, ["diff", "--name-only"]).stdout.splitlines()
             untracked = _git(root, ["ls-files", "--others", "--exclude-standard"]).stdout.splitlines()
             for rel in sorted(set(diff_names + untracked)):
-                if not _is_valid_data_path(rel):
+                if not _is_valid_data_path(rel, root):
                     non_data_changes.append(rel)
             if non_data_changes:
                 raise RuntimeError(f"Unexpected non-data files modified: {non_data_changes}")

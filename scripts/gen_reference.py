@@ -40,7 +40,16 @@ def _tracked_files(root: Path) -> list[str]:
             check=False,
         )
         if proc.returncode == 0:
-            return sorted(line.strip() for line in proc.stdout.splitlines() if line.strip())
+            base_files = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+            extra = subprocess.run(
+                [git_bin, "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", "backend/data/*.json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if extra.returncode == 0:
+                base_files.update(line.strip() for line in extra.stdout.splitlines() if line.strip())
+            return sorted(base_files)
     files: list[str] = []
     for p in root.rglob("*"):
         if not p.is_file():
