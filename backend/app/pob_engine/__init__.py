@@ -278,10 +278,10 @@ class PobEngine:
             threading.Thread(target=self._stderr_reader, args=(proc,), daemon=True).start()
             ready = self._read_json(BOOT_TIMEOUT_S)
         except BaseException as exc:
+            self._cleanup_resources(proc, job_handle)
             if isinstance(exc, Exception):
                 self._fail("engine", exc)
                 self._back_off(exc)
-            self._cleanup_resources(proc, job_handle)
             if isinstance(exc, PobEngineError):
                 raise
             if isinstance(exc, Exception):
