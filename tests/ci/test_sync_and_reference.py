@@ -532,7 +532,10 @@ def _prepare_sync_pair(tmp_path: Path, install_updater_policy: Callable[[Path], 
     [
         "scripts/evil café file.py",
         "scripts/evil file.py",
-        "scripts/evil\tfile.py",
+        pytest.param(
+            "scripts/evil\tfile.py",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain tab"),
+        ),
     ],
 )
 def test_sync_game_data_rejects_quoted_and_special_character_paths(
