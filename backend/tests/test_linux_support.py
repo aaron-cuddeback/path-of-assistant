@@ -6,7 +6,9 @@ import os
 import stat
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -203,7 +205,9 @@ def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(monkey
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(release_stage_factory):
+def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]]
+) -> None:
     import zipfile
 
     stage, build_release = release_stage_factory()
@@ -306,7 +310,9 @@ def test_detect_client_txt_finds_flatpak_steam(monkeypatch, tmp_path: Path):
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(release_stage_factory):
+def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(
+    release_stage_factory: Callable[..., tuple[Path, ModuleType]]
+) -> None:
     stage, build_release = release_stage_factory(
         extra_files={"backend/app/main.py": b"print('ok')\n"}
     )

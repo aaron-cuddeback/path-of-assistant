@@ -421,7 +421,6 @@ _PIPE_VERIFY_RE = re.compile(
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
     r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
-_SET_CMD_RE = re.compile(r"(?:^|\b(?:then|do|else|elif|builtin)\s+)set\b(.*)")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
 _PYTHON_BIN_RE = re.compile(r"^(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
 _PYTEST_VALUE_FLAGS = frozenset(
@@ -664,12 +663,35 @@ def _extract_and_mask_substitutions(script: str, depth: int = 0) -> tuple[str, l
     return "".join(masked), extracted
 
 
+def _strip_cmd_prefixes(tokens: list[str], *, allow_open_paren: bool = True) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "(" and not allow_open_paren:
+            break
+        if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok):
+            if tok == "command":
+                i += 1
+                while i < len(tokens) and tokens[i] in ("-p", "-v", "-V", "--"):
+                    if tokens[i] == "--":
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if tok == "builtin" and i + 1 < len(tokens) and tokens[i + 1] == "--":
+                i += 2
+                continue
+            i += 1
+            continue
+        break
+    return tokens[i:]
+
+
 def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
-    stripped = unquoted_seg.lstrip("{ ")
-    m = _SET_CMD_RE.match(stripped)
-    if not m:
+    rem = _strip_cmd_prefixes(_safe_shlex_split(unquoted_seg.lstrip("{ ")), allow_open_paren=False)
+    if not rem or rem[0] != "set":
         return current
-    tokens = m.group(1).split()
+    tokens = rem[1:]
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -972,52 +994,61 @@ def _update_case_stack(words: list[str], case_stack: list[str]) -> None:
             case_stack.pop()
 
 
-def _update_errexit_disabled(unquoted_seg: str, current: bool) -> bool:
-    stripped = unquoted_seg.lstrip("{ ")
-    m_shopt = re.match(r"^(?:(?:then|do|else|elif|builtin)\s+)*shopt\b(.*)", stripped)
-    if m_shopt:
-        tokens = m_shopt.group(1).split()
+def _update_errexit_enabled(unquoted_seg: str, current: bool) -> tuple[bool, bool]:
+    rem = _strip_cmd_prefixes(_safe_shlex_split(unquoted_seg.lstrip("{ ")), allow_open_paren=False)
+    if not rem:
+        return current, False
+    if rem[0] == "shopt":
+        tokens = rem[1:]
         if "errexit" in tokens:
             if any(re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*o|-[a-zA-Z]*ou[a-zA-Z]*", t) for t in tokens):
-                return True
-            if any(t == "-u" for t in tokens) and "-o" in tokens:
-                return True
+                return False, True
+            if "-u" in tokens and "-o" in tokens:
+                return False, True
             if any(re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*o|-[a-zA-Z]*os[a-zA-Z]*", t) for t in tokens):
-                return False
-            if any(t == "-s" for t in tokens) and "-o" in tokens:
-                return False
-        return current
-    m = _SET_CMD_RE.match(stripped)
-    if not m:
-        return current
-    tokens = m.group(1).split()
+                return True, False
+            if "-s" in tokens and "-o" in tokens:
+                return True, False
+        return current, False
+    if rem[0] != "set":
+        return current, False
+    tokens = rem[1:]
+    turned_off = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--":
             break
         if len(tok) >= 2 and tok[0] in ("-", "+") and tok[1] not in ("-", "+"):
-            disable = tok[0] == "+"
+            enable = tok[0] == "-"
             flags = tok[1:]
             if "o" in flags:
                 o_idx = flags.index("o")
                 if "e" in flags[:o_idx]:
-                    current = disable
+                    current = enable
+                    if not enable:
+                        turned_off = True
                 opt_name = flags[o_idx + 1 :]
                 if opt_name:
                     if opt_name == "errexit":
-                        current = disable
+                        current = enable
+                        if not enable:
+                            turned_off = True
                     i += 1
                     continue
                 if i + 1 < len(tokens):
                     if tokens[i + 1] == "errexit":
-                        current = disable
+                        current = enable
+                        if not enable:
+                            turned_off = True
                     i += 2
                     continue
             elif "e" in flags:
-                current = disable
+                current = enable
+                if not enable:
+                    turned_off = True
         i += 1
-    return current
+    return current, turned_off
 
 
 def _is_exit_zero_stage(stage: str) -> bool:
@@ -1128,43 +1159,127 @@ def _check_trap_masking(stage: str) -> str | None:
     return None
 
 
-def _extract_inline_shell_scripts(stage: str) -> list[str]:
-    scripts: list[str] = []
-    tokens = _safe_shlex_split(stage.lstrip("({ "))
+def _posix_flags_enable_errexit(flags: list[str]) -> bool:
+    enabled = False
     i = 0
-    while i < len(tokens) and (tokens[i] in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tokens[i])):
-        i += 1
-    if i >= len(tokens):
+    while i < len(flags):
+        tok = flags[i]
+        if tok == "--":
+            break
+        if tok.startswith(("--rcfile=", "--init-file=")):
+            i += 1
+            continue
+        if tok == "-o" and i + 1 < len(flags):
+            if flags[i + 1] == "errexit":
+                enabled = True
+            i += 2
+            continue
+        if tok == "+o" and i + 1 < len(flags):
+            if flags[i + 1] == "errexit":
+                enabled = False
+            i += 2
+            continue
+        if tok == "-oerrexit":
+            enabled = True
+            i += 1
+            continue
+        if tok == "+oerrexit":
+            enabled = False
+            i += 1
+            continue
+        if tok in ("-O", "+O"):
+            i += 2
+            continue
+        if tok.startswith("-") and not tok.startswith("--"):
+            if "e" in tok[1:]:
+                enabled = True
+            i += 1
+            continue
+        if tok.startswith("+") and not tok.startswith("++"):
+            if "e" in tok[1:]:
+                enabled = False
+            i += 1
+            continue
+        break
+    return enabled
+
+
+def _extract_inline_shell_scripts(stage: str, current_errexit: bool) -> list[tuple[str, bool]]:
+    scripts: list[tuple[str, bool]] = []
+    rem = _strip_cmd_prefixes(_safe_shlex_split(stage.lstrip("({ ")))
+    if not rem:
         return scripts
-    cmd_base = tokens[i].rsplit("/", 1)[-1].lower()
+    cmd_base = rem[0].rsplit("/", 1)[-1].lower()
+    if cmd_base == "eval" and len(rem) > 1:
+        scripts.append((" ".join(rem[1:]), current_errexit))
+        return scripts
     if cmd_base in _POSIX_SHELLS:
-        j = i + 1
-        while j < len(tokens):
-            tok = tokens[j]
+        flag_toks: list[str] = []
+        j = 1
+        while j < len(rem):
+            tok = rem[j]
             if tok == "--":
                 break
             if tok in _POSIX_SHELL_VALUE_FLAGS:
+                flag_toks.extend(rem[j : j + 2])
                 j += 2
                 continue
             if tok.startswith(("--rcfile=", "--init-file=")):
+                flag_toks.append(tok)
                 j += 1
                 continue
             if tok == "--command" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
-                if j + 1 < len(tokens):
-                    scripts.append(tokens[j + 1])
+                if tok != "--command":
+                    flag_toks.append(tok)
+                if j + 1 < len(rem):
+                    scripts.append((rem[j + 1], _posix_flags_enable_errexit(flag_toks)))
                 break
             if tok.startswith(("-", "+")):
+                flag_toks.append(tok)
                 j += 1
                 continue
             break
     elif cmd_base in _PWSH_SHELLS:
-        j = i + 1
-        while j < len(tokens):
-            if tokens[j].lower() in ("-c", "-command") and j + 1 < len(tokens):
-                scripts.append(tokens[j + 1])
+        j = 1
+        while j < len(rem):
+            if rem[j].lower() in ("-c", "-command") and j + 1 < len(rem):
+                scripts.append((rem[j + 1], True))
                 break
             j += 1
     return scripts
+
+
+def _shell_enables_errexit(shell_spec: object) -> bool:
+    if not isinstance(shell_spec, str) or "{0}" not in shell_spec:
+        return True
+    tokens = _safe_shlex_split(shell_spec)
+    if not tokens:
+        return True
+    cmd_base = tokens[0].rsplit("/", 1)[-1].lower()
+    if cmd_base not in _POSIX_SHELLS:
+        return True
+    before = tokens[1 : tokens.index("{0}")] if "{0}" in tokens else tokens[1:]
+    return _posix_flags_enable_errexit(before)
+
+
+def _update_cond_depth(unquoted_words: list[str], current: int) -> tuple[int, bool]:
+    in_cond = current > 0
+    negated = False
+    for word in unquoted_words:
+        if word in ("if", "elif", "while", "until"):
+            current += 1
+            in_cond = True
+        elif word in ("then", "do"):
+            if current > 0:
+                current -= 1
+            in_cond = False
+        elif word == "!":
+            negated = True
+        elif word in ("else", "{", "("):
+            continue
+        else:
+            break
+    return current, in_cond or negated
 
 
 def _check_f11_script_body(
@@ -1175,10 +1290,19 @@ def _check_f11_script_body(
     *,
     depth: int = 0,
     outer_verify: bool = False,
+    errexit_initial: bool = True,
 ) -> str | None:
     if depth > _MAX_SHELL_DEPTH:
         return None
     is_verify_block = outer_verify or bool(_VERIFY_KW_RE.search(script))
+    if depth == 0:
+        for pytest_args in _scan_shell_script_for_pytest(script, 0):
+            if not _has_pytest_rs_flag(pytest_args):
+                return (
+                    f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
+                    f"pytest {' '.join(pytest_args)} "
+                    "(add '-rs' or include 's' in '--reportchars=...')"
+                )
     masked, extracted = _extract_and_mask_substitutions(script, depth)
     for sub_cmd in extracted:
         for pytest_args in _scan_shell_script_for_pytest(sub_cmd, depth + 1):
@@ -1188,12 +1312,21 @@ def _check_f11_script_body(
                     f"pytest {' '.join(pytest_args)} "
                     "(add '-rs' or include 's' in '--reportchars=...')"
                 )
-        err = _check_f11_script_body(sub_cmd, rel, job_id, idx, depth=depth + 1, outer_verify=False)
+        err = _check_f11_script_body(
+            sub_cmd,
+            rel,
+            job_id,
+            idx,
+            depth=depth + 1,
+            outer_verify=False,
+            errexit_initial=False,
+        )
         if err:
             return err
 
     pipefail_stack: list[bool] = [False]
-    errexit_disabled_stack: list[bool] = [False]
+    errexit_enabled_stack: list[bool] = [errexit_initial]
+    cond_depth_stack: list[int] = [0]
     seen_verify_stack: list[bool] = [False]
     prev_sep_stack: list[str] = ["\n"]
     scope_bufs: list[str] = [""]
@@ -1213,22 +1346,25 @@ def _check_f11_script_body(
         if not raw_pipe:
             return None
         unquoted_pipe = _blank_quotes(raw_pipe)
-        _update_case_stack(unquoted_pipe.split(), case_stack)
+        unquoted_words = unquoted_pipe.split()
+        _update_case_stack(unquoted_words, case_stack)
+        cond_before = cond_depth_stack[-1]
+        new_cond, is_cond_or_neg = _update_cond_depth(unquoted_words, cond_before)
+        cond_depth_stack[-1] = new_cond
+        starts_neg = any(w == "!" for w in unquoted_words[:3]) and (
+            _strip_cmd_prefixes([w for w in unquoted_words if w != "!"]) != _strip_cmd_prefixes(unquoted_words)
+            or unquoted_words[0] == "!"
+        )
         stages = _split_pipe_stages(raw_pipe)
+        has_verify = bool(_VERIFY_KW_RE.search(unquoted_pipe))
         if len(stages) == 1:
             pipefail_stack[-1] = _update_pipefail(unquoted_pipe, pipefail_stack[-1])
-            errexit_disabled_stack[-1] = _update_errexit_disabled(unquoted_pipe, errexit_disabled_stack[-1])
-            if is_verify_block and errexit_disabled_stack[-1]:
+            errexit_enabled_stack[-1], turned_off = _update_errexit_enabled(unquoted_pipe, errexit_enabled_stack[-1])
+            if is_verify_block and turned_off:
                 return (
                     f"errexit disabled ('set +e' / 'set +o errexit') on verification step in {rel} ({job_id}#{idx}): "
                     f"{raw_pipe} (keep errexit enabled so failures stop the job)"
                 )
-        pipe_check_text = re.sub(r"\|&", "|", unquoted_pipe)
-        if not pipefail_stack[-1] and _PIPE_VERIFY_RE.search(pipe_check_text):
-            return (
-                f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-                "(remove the pipe or add 'set -eo pipefail')"
-            )
         for stage in stages:
             if is_verify_block:
                 trap_err = _check_trap_masking(stage)
@@ -1239,7 +1375,7 @@ def _check_f11_script_body(
                         f"exit-code masking (unconditional 'exit 0' after verification command) in {rel} ({job_id}#{idx}): "
                         f"{stage} (remove the forced exit 0 so failures stop the job)"
                     )
-            for inner_script in _extract_inline_shell_scripts(stage):
+            for inner_script, inner_errexit in _extract_inline_shell_scripts(stage, errexit_enabled_stack[-1]):
                 inner_err = _check_f11_script_body(
                     inner_script,
                     rel,
@@ -1247,6 +1383,7 @@ def _check_f11_script_body(
                     idx,
                     depth=depth + 1,
                     outer_verify=False,
+                    errexit_initial=inner_errexit,
                 )
                 if inner_err:
                     return inner_err
@@ -1257,7 +1394,44 @@ def _check_f11_script_body(
                         f"pytest {' '.join(pytest_args)} "
                         "(add '-rs' or include 's' in '--reportchars=...')"
                     )
-        if _VERIFY_KW_RE.search(unquoted_pipe):
+        if has_verify:
+            if not errexit_enabled_stack[-1]:
+                return (
+                    f"verification command runs without errexit in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe} (pass '-e' or run 'set -eo pipefail')"
+                )
+            if is_cond_or_neg:
+                if starts_neg:
+                    return (
+                        f"negated verification command masks exit status in {rel} ({job_id}#{idx}): "
+                        f"{raw_pipe}"
+                    )
+                return (
+                    f"conditional verification command suppresses errexit in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe}"
+                )
+            if next_sep == "||":
+                return (
+                    f"exit-code masking ('||') on verification command in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe} (remove the fallback so failures stop the job)"
+                )
+            if next_sep == "&&":
+                return (
+                    f"errexit suppressed on verification command with trailing '&&' in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe} (run on its own line so failures stop the job)"
+                )
+            if next_sep == "&":
+                return (
+                    f"backgrounded verification command ('&') masks exit status in {rel} ({job_id}#{idx}): "
+                    f"{raw_pipe}"
+                )
+        pipe_check_text = re.sub(r"\|&", "|", unquoted_pipe)
+        if not pipefail_stack[-1] and _PIPE_VERIFY_RE.search(pipe_check_text):
+            return (
+                f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
+                "(remove the pipe or add 'set -eo pipefail')"
+            )
+        if has_verify:
             seen_verify_stack[-1] = True
         scope_all_text[-1].append(raw_pipe.replace("|", " "))
         return None
@@ -1334,7 +1508,8 @@ def _check_f11_script_body(
                 if err:
                     return err
                 pipefail_stack.append(pipefail_stack[-1])
-                errexit_disabled_stack.append(errexit_disabled_stack[-1])
+                errexit_enabled_stack.append(errexit_enabled_stack[-1])
+                cond_depth_stack.append(cond_depth_stack[-1])
                 seen_verify_stack.append(seen_verify_stack[-1])
                 prev_sep_stack.append("\n")
                 scope_bufs.append("")
@@ -1355,10 +1530,14 @@ def _check_f11_script_body(
                     pipefail_stack.pop()
                 else:
                     pipefail_stack = [False]
-                if len(errexit_disabled_stack) > 1:
-                    errexit_disabled_stack.pop()
+                if len(errexit_enabled_stack) > 1:
+                    errexit_enabled_stack.pop()
                 else:
-                    errexit_disabled_stack = [False]
+                    errexit_enabled_stack = [errexit_initial]
+                if len(cond_depth_stack) > 1:
+                    cond_depth_stack.pop()
+                else:
+                    cond_depth_stack = [0]
                 inner_seen_verify = seen_verify_stack.pop() if len(seen_verify_stack) > 1 else False
                 if len(prev_sep_stack) > 1:
                     prev_sep_stack.pop()
@@ -1384,8 +1563,10 @@ def _check_f11_script_body(
         scope_bufs.pop()
         if len(pipefail_stack) > 1:
             pipefail_stack.pop()
-        if len(errexit_disabled_stack) > 1:
-            errexit_disabled_stack.pop()
+        if len(errexit_enabled_stack) > 1:
+            errexit_enabled_stack.pop()
+        if len(cond_depth_stack) > 1:
+            cond_depth_stack.pop()
         inner_seen_verify = seen_verify_stack.pop()
         if len(prev_sep_stack) > 1:
             prev_sep_stack.pop()
@@ -1435,6 +1616,15 @@ def _has_pytest_rs_flag(args: list[str]) -> bool:
     return False
 
 
+def _default_shell_from_container(obj: dict[object, object]) -> object:
+    defaults = obj.get("defaults")
+    if isinstance(defaults, dict):
+        run_cfg = defaults.get("run")
+        if isinstance(run_cfg, dict):
+            return run_cfg.get("shell")
+    return None
+
+
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
@@ -1448,12 +1638,16 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
             return f"invalid workflow YAML in {rel}: {exc}"
         if not isinstance(doc, dict):
             continue
+        wf_shell: object = _default_shell_from_container(doc)
         jobs: object = doc.get("jobs")
         if not isinstance(jobs, dict):
             continue
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
+            job_shell: object = _default_shell_from_container(job)
+            if job_shell is None:
+                job_shell = wf_shell
             steps: object = job.get("steps")
             if not isinstance(steps, list):
                 continue
@@ -1464,6 +1658,9 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 raw_run: object = step.get("run")
                 if not isinstance(raw_run, str):
                     continue
+                step_shell: object = step.get("shell")
+                if step_shell is None:
+                    step_shell = job_shell
                 logical_lines = _join_line_continuations(_strip_shell_comments(raw_run))
                 cleaned = "\n".join(logical_lines)
                 step_coe = _is_continue_on_error_enabled(step.get("continue-on-error"))
@@ -1483,7 +1680,13 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                             f"exit-code masking ('; exit 0') found in {rel} ({job_id}#{idx}): "
                             f"{line} (remove the fallback so failures stop the job)"
                         )
-                err = _check_f11_script_body(cleaned, rel, job_id, idx)
+                err = _check_f11_script_body(
+                    cleaned,
+                    rel,
+                    job_id,
+                    idx,
+                    errexit_initial=_shell_enables_errexit(step_shell),
+                )
                 if err:
                     return err
     return None
