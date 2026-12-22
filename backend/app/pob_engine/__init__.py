@@ -25,7 +25,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from app.pob_engine.worker import find_luajit_library
 from app.security.pob_sandbox import (
@@ -36,6 +36,10 @@ from app.security.pob_sandbox import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).resolve().parent / "worker.py"
@@ -213,7 +217,7 @@ class PobEngine:
         self.last_error_kind = kind
         self.last_error = str(message or "unknown error")[:500]
 
-    def _read_json(self, timeout: float) -> dict[str, Any]:
+    def _read_json(self, timeout: float) -> dict[str, object]:
         while True:
             try:
                 line = self._lines.get(timeout=timeout)
@@ -225,9 +229,12 @@ class PobEngine:
             line = line.strip()
             if line.startswith("{"):
                 try:
-                    return json.loads(line)
+                    decoded: object = json.loads(line)
                 except json.JSONDecodeError as exc:
                     raise PobEngineError(f"PoB2 worker emitted invalid JSON: {exc}") from exc
+                if not _is_obj_dict(decoded) or not all(isinstance(k, str) for k in decoded):
+                    raise PobEngineError("PoB2 worker emitted non-object JSON")
+                return {str(k): v for k, v in decoded.items()}
 
     def _ensure_started(self) -> None:
         if self._proc and self._proc.poll() is None:
