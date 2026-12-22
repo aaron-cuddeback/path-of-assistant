@@ -455,7 +455,20 @@ _PYTEST_VALUE_FLAGS = frozenset(
 _PYTEST_SHORT_VALUE_CHARS = frozenset("kmcopnWb")
 _PY_VALUE_FLAGS = frozenset({"-X", "-W"})
 _UV_VALUE_FLAGS = frozenset({"-p", "--python", "--group", "--extra", "--with", "--directory", "--project", "--env-file"})
-_SHELL_PREFIX_WORDS = frozenset({"then", "do", "else", "elif", "!", "{", "("})
+_SHELL_PREFIX_WORDS = frozenset(
+    {"then", "do", "else", "elif", "if", "while", "until", "time", "exec", "command", "builtin", "nohup", "!", "{", "("}
+)
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_NICE_VALUE_FLAGS = frozenset({"-n", "--adjustment"})
+_SUDO_VALUE_FLAGS = frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"})
+_STDBUF_VALUE_FLAGS = frozenset({"-i", "-o", "-e"})
+_XVFB_VALUE_FLAGS = frozenset({"-e", "-f", "-n", "-p", "-s", "-w"})
+_RUN_TOOL_NAMES = frozenset({"uv", "poetry", "pipenv", "conda", "pdm"})
+_POSIX_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_PWSH_SHELLS = frozenset({"pwsh", "powershell", "powershell.exe"})
+_LEADING_BLOCK_KW_RE = re.compile(r"^(?:(?:if|then|elif|else|do|while|until)\s+|!\s*)+")
+_MAX_SHELL_DEPTH = 4
 
 
 def _is_continue_on_error_enabled(val: object) -> bool:
@@ -600,8 +613,149 @@ def _safe_shlex_split(text: str) -> list[str]:
         return text.split()
 
 
+def _skip_balanced_cmd_subst(text: str, start: int) -> int:
+    depth = 1
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = start + 2
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        i += 1
+    return i
+
+
+def _strip_command_substitutions(text: str) -> str:
+    out: list[str] = []
+    in_sq = False
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            out.append(ch)
+            i += 1
+            continue
+        if not in_sq and text[i : i + 2] == "$(":
+            end = _skip_balanced_cmd_subst(text, i)
+            out.append(" ")
+            i = end
+            continue
+        if not in_sq and ch == "`":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            out.append(" ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_command_substitutions(text: str) -> list[str]:
+    found: list[str] = []
+    in_sq = False
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_sq and text[i : i + 2] == "$(":
+            end = _skip_balanced_cmd_subst(text, i)
+            if text[i : i + 3] != "$((" and end > i + 3:
+                found.append(text[i + 2 : end - 1])
+            i = end
+            continue
+        if not in_sq and ch == "`":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    found.append(text[i + 1 : j])
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        i += 1
+    return found
+
+
+def _split_subshell_parens(paren_view: str) -> tuple[int, str, int]:
+    cleaned = _LEADING_BLOCK_KW_RE.sub("", paren_view.lstrip())
+    open_count = 0
+    start = 0
+    n = len(cleaned)
+    while start < n and cleaned[start] in "( {\t":
+        if cleaned[start] == "(":
+            open_count += 1
+        start += 1
+    close_count = 0
+    end = n
+    while end > start and cleaned[end - 1] in ") }\t":
+        if cleaned[end - 1] == ")":
+            close_count += 1
+        end -= 1
+    return open_count, cleaned[start:end].strip(), close_count
+
+
 def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
-    stripped = unquoted_seg.lstrip("({ ")
+    stripped = unquoted_seg.lstrip("{ ")
     m = _SET_CMD_RE.match(stripped)
     if not m:
         return current
@@ -633,53 +787,135 @@ def _update_pipefail(unquoted_seg: str, current: bool) -> bool:
     return current
 
 
-def _extract_pytest_args(stage: str) -> list[str] | None:
+def _skip_wrapper_flags(tokens: list[str], start: int, value_flags: frozenset[str], *, stop_at_env_assign: bool = False) -> int:
+    i = start
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            return i + 1
+        if stop_at_env_assign and _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        return i
+    return i
+
+
+def _scan_shell_script_for_pytest(script: str, depth: int) -> list[list[str]]:
+    if depth > _MAX_SHELL_DEPTH:
+        return []
+    found: list[list[str]] = []
+    for line in _join_line_continuations(_strip_shell_comments(script)):
+        for seg in _split_shell_segments(line):
+            for stage in _split_shell_segments(seg, split_pipe=True):
+                found.extend(_extract_pytest_invocations(stage, depth))
+    return found
+
+
+def _extract_pytest_invocations(stage: str, depth: int = 0) -> list[list[str]]:
+    if depth > _MAX_SHELL_DEPTH:
+        return []
+    invocations: list[list[str]] = []
+    for inner_cmd in _extract_command_substitutions(stage):
+        invocations.extend(_scan_shell_script_for_pytest(inner_cmd, depth + 1))
+
     cleaned = stage.lstrip("({ ")
     tokens = _safe_shlex_split(cleaned)
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok) or tok == "env":
+        if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok):
             i += 1
             continue
+        base = tok.rsplit("/", 1)[-1]
+        if base == "env":
+            i = _skip_wrapper_flags(tokens, i + 1, _ENV_VALUE_FLAGS, stop_at_env_assign=True)
+            continue
+        if base in ("timeout", "gtimeout"):
+            i = _skip_wrapper_flags(tokens, i + 1, _TIMEOUT_VALUE_FLAGS)
+            if i < len(tokens):
+                i += 1
+            continue
+        if base == "nice":
+            i = _skip_wrapper_flags(tokens, i + 1, _NICE_VALUE_FLAGS)
+            continue
+        if base == "sudo":
+            i = _skip_wrapper_flags(tokens, i + 1, _SUDO_VALUE_FLAGS, stop_at_env_assign=True)
+            continue
+        if base == "stdbuf":
+            i = _skip_wrapper_flags(tokens, i + 1, _STDBUF_VALUE_FLAGS)
+            continue
+        if base == "xvfb-run":
+            i = _skip_wrapper_flags(tokens, i + 1, _XVFB_VALUE_FLAGS)
+            continue
+        if base in _RUN_TOOL_NAMES and i + 1 < len(tokens) and tokens[i + 1] == "run":
+            i = _skip_wrapper_flags(tokens, i + 2, _UV_VALUE_FLAGS, stop_at_env_assign=True)
+            continue
         break
+
     if i >= len(tokens):
-        return None
-    if tokens[i] == "uv" and i + 1 < len(tokens) and tokens[i + 1] == "run":
-        i += 2
-        while i < len(tokens):
-            tok = tokens[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in _UV_VALUE_FLAGS:
-                i += 2
-                continue
-            if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):
-                i += 1
-                continue
-            break
-    if i >= len(tokens):
-        return None
+        return invocations
+
     cmd = tokens[i]
+    cmd_base = cmd.rsplit("/", 1)[-1]
+    cmd_base_lower = cmd_base.lower()
+    if cmd_base_lower in _POSIX_SHELLS:
+        j = i + 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok == "--":
+                break
+            if tok in ("-o", "+o"):
+                j += 2
+                continue
+            if tok == "--command":
+                if j + 1 < len(tokens):
+                    invocations.extend(_scan_shell_script_for_pytest(tokens[j + 1], depth + 1))
+                break
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                if j + 1 < len(tokens):
+                    invocations.extend(_scan_shell_script_for_pytest(tokens[j + 1], depth + 1))
+                break
+            if not tok.startswith("-"):
+                break
+            j += 1
+        return invocations
+
+    if cmd_base_lower in _PWSH_SHELLS:
+        j = i + 1
+        while j < len(tokens):
+            tok_lower = tokens[j].lower()
+            if tok_lower in ("-c", "-command") and j + 1 < len(tokens):
+                invocations.extend(_scan_shell_script_for_pytest(tokens[j + 1], depth + 1))
+                break
+            j += 1
+        return invocations
+
     if cmd == "pytest" or cmd.endswith("/pytest"):
-        return tokens[i + 1 :]
+        invocations.append(tokens[i + 1 :])
+        return invocations
+
     if _PYTHON_BIN_RE.match(cmd):
         j = i + 1
         while j < len(tokens):
             tok = tokens[j]
             if tok == "-m":
                 if j + 1 < len(tokens) and tokens[j + 1] == "pytest":
-                    return tokens[j + 2 :]
-                return None
+                    invocations.append(tokens[j + 2 :])
+                return invocations
             if tok in _PY_VALUE_FLAGS:
                 j += 2
                 continue
             if tok.startswith("-"):
                 j += 1
                 continue
-            return None
-    return None
+            return invocations
+    return invocations
 
 
 def _has_pytest_rs_flag(args: list[str]) -> bool:
@@ -758,7 +994,7 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 if (job_coe or step_coe) and _VERIFY_KW_RE.search(cleaned):
                     scope = "job" if job_coe else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
-                pipefail_on = False
+                pipefail_stack: list[bool] = [False]
                 for line in logical_lines:
                     unquoted_line = _blank_quotes(line)
                     if _MASK_EXIT_RE.search(line):
@@ -774,20 +1010,28 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                         )
                     for seg in _split_shell_segments(line):
                         unquoted_seg = _blank_quotes(seg)
-                        pipefail_on = _update_pipefail(unquoted_seg, pipefail_on)
-                        if not pipefail_on and _PIPE_VERIFY_RE.search(unquoted_seg):
+                        paren_view = _strip_command_substitutions(unquoted_seg).strip()
+                        open_count, inner, close_count = _split_subshell_parens(paren_view)
+                        for _ in range(open_count):
+                            pipefail_stack.append(pipefail_stack[-1])
+                        if "|" not in inner:
+                            pipefail_stack[-1] = _update_pipefail(inner, pipefail_stack[-1])
+                        if not pipefail_stack[-1] and _PIPE_VERIFY_RE.search(unquoted_seg):
                             return (
                                 f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
                                 "(remove the pipe or add 'set -eo pipefail')"
                             )
+                        for _ in range(close_count):
+                            if len(pipefail_stack) > 1:
+                                pipefail_stack.pop()
                         for stage in _split_shell_segments(seg, split_pipe=True):
-                            pytest_args = _extract_pytest_args(stage)
-                            if pytest_args is not None and not _has_pytest_rs_flag(pytest_args):
-                                return (
-                                    f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
-                                    f"pytest {' '.join(pytest_args)} "
-                                    "(add '-rs' or include 's' in '--reportchars=...')"
-                                )
+                            for pytest_args in _extract_pytest_invocations(stage):
+                                if not _has_pytest_rs_flag(pytest_args):
+                                    return (
+                                        f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
+                                        f"pytest {' '.join(pytest_args)} "
+                                        "(add '-rs' or include 's' in '--reportchars=...')"
+                                    )
     return None
 
 

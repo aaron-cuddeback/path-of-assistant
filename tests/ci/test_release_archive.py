@@ -327,3 +327,48 @@ def test_create_zip_stamps_unix_metadata_and_refuses_symlinks(tmp_path: Path) ->
             br.create_zip(stage)
     finally:
         br.DIST_DIR = old_dist
+
+
+def test_uppercase_sh_scripts_normalize_crlf_in_zip_and_tar(tmp_path: Path) -> None:
+    br = _load_build_release()
+    stage = tmp_path / "stage" / "PathOfAssistant"
+    (stage / "frontend" / "out").mkdir(parents=True)
+    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    (stage / "installer").mkdir(parents=True)
+    for rel in ("launch_app.sh", "stop_app.sh", "installer/setup.sh", "installer/HELPER.SH"):
+        (stage / rel).write_bytes(b"#!/bin/sh\r\necho ok\r\n")
+
+    assert br._file_bytes_for_archive(stage / "installer" / "HELPER.SH") == b"#!/bin/sh\necho ok\n"
+
+    old_dist = br.DIST_DIR
+    try:
+        br.DIST_DIR = tmp_path / "dist"
+        zip_path = br.create_zip(stage)
+        tar_path = br.create_tar_gz(stage)
+    finally:
+        br.DIST_DIR = old_dist
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert zf.read("PathOfAssistant/installer/HELPER.SH") == b"#!/bin/sh\necho ok\n"
+
+    with tarfile.open(tar_path, "r:gz") as tf:
+        extracted = tf.extractfile("PathOfAssistant/installer/HELPER.SH")
+        assert extracted is not None
+        assert extracted.read() == b"#!/bin/sh\necho ok\n"
+
+
+def test_should_include_and_verify_archive_reject_case_variant_frontend_exclusions() -> None:
+    br = _load_build_release()
+    for rel in (
+        "frontend/Tests/auth.test.ts",
+        "frontend/Scripts/mutate-lib.mjs",
+        "frontend/TSCONFIG.TEST.JSON",
+    ):
+        assert br._should_include_tracked(rel) is False, rel
+        with pytest.raises(ValueError, match="excluded or protected"):
+            br.verify_archive_entries(
+                ["PathOfAssistant/frontend/out/index.html", f"PathOfAssistant/{rel}"],
+                require_frontend_index=True,
+            )
+
+    assert br._should_include_tracked("backend/Dockerfile") is True

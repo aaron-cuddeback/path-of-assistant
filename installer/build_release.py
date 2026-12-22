@@ -83,6 +83,8 @@ EXCLUDED_EXACT = frozenset(
         "assets/screen-overlay-raw.png",
     }
 )
+_EXCLUDED_PREFIXES_CF: tuple[str, ...] = tuple(p.casefold() for p in EXCLUDED_PREFIXES)
+_EXCLUDED_EXACT_CF: frozenset[str] = frozenset(p.casefold() for p in EXCLUDED_EXACT)
 ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (
     "assets/",
     "backend/app/",
@@ -136,11 +138,12 @@ def read_app_version() -> str:
 def _should_include_tracked(rel_posix: str) -> bool:
     if is_protected_path(rel_posix):
         return False
-    if rel_posix in EXCLUDED_EXACT:
+    rel_cf = rel_posix.casefold()
+    if rel_cf in _EXCLUDED_EXACT_CF:
         return False
-    if any(rel_posix.startswith(prefix) for prefix in EXCLUDED_PREFIXES):
+    if any(rel_cf.startswith(prefix) for prefix in _EXCLUDED_PREFIXES_CF):
         return False
-    if "/__pycache__/" in f"/{rel_posix}" or rel_posix.endswith((".pyc", ".pyo")):
+    if "/__pycache__/" in f"/{rel_cf}" or rel_cf.endswith((".pyc", ".pyo")):
         return False
     return True
 
@@ -231,7 +234,7 @@ def stage_bundle() -> tuple[Path, list[Path]]:
 def _file_bytes_for_archive(path: Path) -> bytes:
     data = path.read_bytes()
     # Ensure shell scripts always have LF line endings inside release archives, even when packaged on Windows.
-    if path.suffix == ".sh":
+    if path.suffix.lower() == ".sh":
         data = data.replace(b"\r\n", b"\n")
     return data
 
