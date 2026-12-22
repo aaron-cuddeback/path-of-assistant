@@ -347,3 +347,36 @@ def test_gen_reference_collect_release_exclusions_writes_no_pyc_and_restores_fla
     assert sys.dont_write_bytecode is prior_flag
     assert list(custom_root.rglob("__pycache__")) == []
     assert list(custom_root.rglob("*.pyc")) == []
+
+
+def test_sync_game_data_atomic_write_blocks_post_check_symlink_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sd = load_script("sync_game_data")
+    repo_root = tmp_path / "repo"
+    data_dir = repo_root / "backend" / "data"
+    data_dir.mkdir(parents=True)
+    target = data_dir / "items.json"
+    target.write_text('{"v": 1}', encoding="utf-8")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("KEEP_ME", encoding="utf-8")
+
+    orig_mkstemp = sd.tempfile.mkstemp
+
+    def _swap_before_write(*args: object, **kwargs: object) -> tuple[int, str]:
+        result = orig_mkstemp(*args, **kwargs)
+        target.unlink()
+        target.symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(sd.tempfile, "mkstemp", _swap_before_write)
+
+    written = sd._atomic_write_data_file(repo_root, "backend/data/items.json", b'{"v": 2}')
+
+    assert outside.read_text(encoding="utf-8") == "KEEP_ME"
+    assert not written.is_symlink()
+    assert written.read_bytes() == b'{"v": 2}'
+

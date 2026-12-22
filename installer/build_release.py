@@ -27,7 +27,11 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import zipfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -441,55 +445,105 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
     raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + timeout_s
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def create_zip(stage_dir: Path) -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     zip_path = DIST_DIR / ZIP_NAME
-    if zip_path.exists():
-        zip_path.unlink()
-
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for f in sorted(stage_dir.rglob("*")):
-            if f.is_symlink():
-                raise ValueError(f"Refusing to package symlink: {f}")
-            if not f.is_file():
-                continue
-            rel_posix = f.relative_to(stage_dir).as_posix()
-            arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
-            info = zipfile.ZipInfo(arcname)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.create_system = 3
-            mode = 0o100755 if f.suffix.lower() == ".sh" else 0o100644
-            info.external_attr = (mode & 0xFFFF) << 16
-            zf.writestr(info, _file_bytes_for_archive(f))
-    verify_archive(zip_path)
+    lock_path = DIST_DIR / f".{ZIP_NAME}.lock"
+    with _exclusive_file_lock(lock_path):
+        fd, tmp_name = tempfile.mkstemp(dir=DIST_DIR, prefix=f".{ZIP_NAME}.", suffix=".tmp.zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for f in sorted(stage_dir.rglob("*")):
+                    if f.is_symlink():
+                        raise ValueError(f"Refusing to package symlink: {f}")
+                    if not f.is_file():
+                        continue
+                    rel_posix = f.relative_to(stage_dir).as_posix()
+                    arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
+                    info = zipfile.ZipInfo(arcname)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.create_system = 3
+                    mode = 0o100755 if f.suffix.lower() == ".sh" else 0o100644
+                    info.external_attr = (mode & 0xFFFF) << 16
+                    zf.writestr(info, _file_bytes_for_archive(f))
+            verify_archive(tmp_path)
+            os.replace(tmp_path, zip_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return zip_path
 
 
 def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     tar_path = DIST_DIR / tar_name
-    if tar_path.exists():
-        tar_path.unlink()
-
-    with tarfile.open(tar_path, "w:gz", compresslevel=9) as tf:
-        for f in sorted(stage_dir.rglob("*")):
-            if f.is_symlink():
-                raise ValueError(f"Refusing to package symlink: {f}")
-            if not f.is_file():
-                continue
-            rel_posix = f.relative_to(stage_dir).as_posix()
-            arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
-            data = _file_bytes_for_archive(f)
-            info = tarfile.TarInfo(name=arcname)
-            info.size = len(data)
-            info.mtime = int(f.stat().st_mtime)
-            info.mode = 0o755 if f.suffix.lower() == ".sh" else 0o644
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            tf.addfile(info, io.BytesIO(data))
-    verify_archive(tar_path)
+    lock_path = DIST_DIR / f".{tar_name}.lock"
+    with _exclusive_file_lock(lock_path):
+        fd, tmp_name = tempfile.mkstemp(dir=DIST_DIR, prefix=f".{tar_name}.", suffix=".tmp.tar.gz")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with tarfile.open(tmp_path, "w:gz", compresslevel=9) as tf:
+                for f in sorted(stage_dir.rglob("*")):
+                    if f.is_symlink():
+                        raise ValueError(f"Refusing to package symlink: {f}")
+                    if not f.is_file():
+                        continue
+                    rel_posix = f.relative_to(stage_dir).as_posix()
+                    arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
+                    data = _file_bytes_for_archive(f)
+                    info = tarfile.TarInfo(name=arcname)
+                    info.size = len(data)
+                    info.mtime = int(f.stat().st_mtime)
+                    info.mode = 0o755 if f.suffix.lower() == ".sh" else 0o644
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    tf.addfile(info, io.BytesIO(data))
+            verify_archive(tmp_path)
+            os.replace(tmp_path, tar_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return tar_path
 
 

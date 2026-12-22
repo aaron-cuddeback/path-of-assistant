@@ -5,10 +5,15 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +101,68 @@ def _safe_data_dest(root: Path, rel: str) -> Path:
     return dest
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + timeout_s
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _sync_lock_path(root: Path) -> Path:
+    common_raw = _git(root, ["rev-parse", "--git-common-dir"]).stdout.strip()
+    common_dir = Path(common_raw)
+    if not common_dir.is_absolute():
+        common_dir = (root / common_dir).resolve()
+    return common_dir / "poa-sync-game-data.lock"
+
+
+def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
+    dest = _safe_data_dest(root, rel)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = _safe_data_dest(root, rel)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".poa_sync_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(src_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
+
+
 def sync_data(
     root: Path,
     *,
@@ -110,69 +177,70 @@ def sync_data(
         if status:
             raise RuntimeError("Working tree is dirty; commit or stash changes before syncing game data.")
 
-    _git(root, ["fetch", "--no-tags", upstream_url, f"+{source_ref}:{TMP_REF}"])
-    try:
-        ls_proc = _git(root, ["ls-tree", "-r", "--name-only", TMP_REF, "--", "backend/data"])
-        candidates = sorted(line.strip() for line in ls_proc.stdout.splitlines() if line.strip().endswith(".json"))
-        for rel in candidates:
-            if not _is_valid_data_path(rel, root):
-                raise RuntimeError(
-                    "Refusing unexpected or protected path in upstream backend/data "
-                    f"(checked against backend/app/updater.py:is_protected_path): {rel!r}"
-                )
-        if not candidates:
-            raise RuntimeError("No backend/data/*.json files found in source ref.")
-
-        # Reject symlinks inside backend/data so upstream cannot escape the data directory.
-        mode_proc = _git(root, ["ls-tree", "-r", TMP_REF, "--", *candidates])
-        for line in mode_proc.stdout.splitlines():
-            mode = line.split(" ", 1)[0]
-            if mode != "100644":
-                raise RuntimeError(f"Refusing non-regular file mode in upstream data tree: {line!r}")
-
-        changed: list[str] = []
-        unchanged: list[str] = []
-        for rel in candidates:
-            src_bytes = _git_bytes(root, ["show", f"{TMP_REF}:{rel}"])
-            try:
-                json.loads(src_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
-
-            dest = _safe_data_dest(root, rel)
-            cur_bytes = dest.read_bytes() if dest.is_file() else None
-            if cur_bytes == src_bytes:
-                unchanged.append(rel)
-            else:
-                changed.append(rel)
-                if not dry_run:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(src_bytes)
-
-        non_data_changes: list[str] = []
-        if not dry_run:
-            diff_names = _git(root, ["diff", "--name-only"]).stdout.splitlines()
-            untracked = _git(root, ["ls-files", "--others", "--exclude-standard"]).stdout.splitlines()
-            for rel in sorted(set(diff_names + untracked)):
+    lock_path = _sync_lock_path(root)
+    with _exclusive_file_lock(lock_path):
+        _git(root, ["fetch", "--no-tags", upstream_url, f"+{source_ref}:{TMP_REF}"])
+        try:
+            ls_proc = _git(root, ["ls-tree", "-r", "--name-only", TMP_REF, "--", "backend/data"])
+            candidates = sorted(line.strip() for line in ls_proc.stdout.splitlines() if line.strip().endswith(".json"))
+            for rel in candidates:
                 if not _is_valid_data_path(rel, root):
-                    non_data_changes.append(rel)
-            if non_data_changes:
-                raise RuntimeError(f"Unexpected non-data files modified: {non_data_changes}")
+                    raise RuntimeError(
+                        "Refusing unexpected or protected path in upstream backend/data "
+                        f"(checked against backend/app/updater.py:is_protected_path): {rel!r}"
+                    )
+            if not candidates:
+                raise RuntimeError("No backend/data/*.json files found in source ref.")
 
-            if update_reference and changed:
-                gen_script = root / "scripts" / "gen_reference.py"
-                subprocess.run([sys.executable, str(gen_script), "--root", str(root), "--write"], check=True)
+            # Reject symlinks inside backend/data so upstream cannot escape the data directory.
+            mode_proc = _git(root, ["ls-tree", "-r", TMP_REF, "--", *candidates])
+            for line in mode_proc.stdout.splitlines():
+                mode = line.split(" ", 1)[0]
+                if mode != "100644":
+                    raise RuntimeError(f"Refusing non-regular file mode in upstream data tree: {line!r}")
 
-        return {
-            "dry_run": dry_run,
-            "source_ref": source_ref,
-            "changed_files": changed,
-            "unchanged_files": unchanged,
-            "verified_json_count": len(candidates),
-            "non_data_changes": non_data_changes,
-        }
-    finally:
-        _git(root, ["update-ref", "-d", TMP_REF], check=False)
+            changed: list[str] = []
+            unchanged: list[str] = []
+            for rel in candidates:
+                src_bytes = _git_bytes(root, ["show", f"{TMP_REF}:{rel}"])
+                try:
+                    json.loads(src_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
+
+                dest = _safe_data_dest(root, rel)
+                cur_bytes = dest.read_bytes() if dest.is_file() else None
+                if cur_bytes == src_bytes:
+                    unchanged.append(rel)
+                else:
+                    changed.append(rel)
+                    if not dry_run:
+                        _atomic_write_data_file(root, rel, src_bytes)
+
+            non_data_changes: list[str] = []
+            if not dry_run:
+                diff_names = _git(root, ["diff", "--name-only"]).stdout.splitlines()
+                untracked = _git(root, ["ls-files", "--others", "--exclude-standard"]).stdout.splitlines()
+                for rel in sorted(set(diff_names + untracked)):
+                    if not _is_valid_data_path(rel, root):
+                        non_data_changes.append(rel)
+                if non_data_changes:
+                    raise RuntimeError(f"Unexpected non-data files modified: {non_data_changes}")
+
+                if update_reference and changed:
+                    gen_script = root / "scripts" / "gen_reference.py"
+                    subprocess.run([sys.executable, str(gen_script), "--root", str(root), "--write"], check=True)
+
+            return {
+                "dry_run": dry_run,
+                "source_ref": source_ref,
+                "changed_files": changed,
+                "unchanged_files": unchanged,
+                "verified_json_count": len(candidates),
+                "non_data_changes": non_data_changes,
+            }
+        finally:
+            _git(root, ["update-ref", "-d", TMP_REF], check=False)
 
 
 def main() -> int:
