@@ -1476,36 +1476,16 @@ def _runs_on_has_group(runs_on: object) -> bool:
     return _is_obj_dict(runs_on) and _runs_on_mapping_value(runs_on, "group") is not None
 
 
-def _value_has_windows_label(val: object) -> bool:
-    if isinstance(val, str):
-        return _label_is_windows(val)
-    if _is_obj_list(val):
-        return any(_value_has_windows_label(item) for item in val)
-    if _is_obj_dict(val):
-        return any(_value_has_windows_label(item) for item in val.values())
-    return False
-
-
-def _value_has_expression(val: object) -> bool:
-    if isinstance(val, str):
-        return "${{" in val
-    if _is_obj_list(val):
-        return any(_value_has_expression(item) for item in val)
-    if _is_obj_dict(val):
-        return any(_value_has_expression(item) for item in val.values())
-    return False
-
-
-def _value_may_be_windows_runner(val: object) -> bool:
-    return _value_has_windows_label(val) or _value_has_expression(val)
-
-
 def _value_proves_non_windows(val: object) -> bool:
     if isinstance(val, str):
         return _label_proves_non_windows(val)
     if _is_obj_list(val):
         return bool(val) and all(_value_proves_non_windows(item) for item in val)
     return False
+
+
+def _value_may_be_windows_runner(val: object) -> bool:
+    return not _value_proves_non_windows(val)
 
 
 _MATRIX_REF_RE = re.compile(
@@ -1565,35 +1545,6 @@ def _matrix_keys_may_be_windows(job_dict: dict[str, object], keys: set[str]) -> 
     return False
 
 
-def _matrix_keys_prove_non_windows(job_dict: dict[str, object], keys: set[str]) -> bool:
-    if not keys:
-        return False
-    strategy = _as_str_dict(job_dict.get("strategy"))
-    if strategy is None:
-        return False
-    matrix = strategy.get("matrix")
-    matrix_dict = _as_str_dict(matrix)
-    if matrix_dict is None:
-        return False
-    include = matrix_dict.get("include")
-    include_items: list[dict[str, object]] = []
-    if include is not None:
-        if not _is_obj_list(include):
-            return False
-        for item in include:
-            item_dict = _as_str_dict(item)
-            if item_dict is None:
-                return False
-            include_items.append(item_dict)
-    for key in keys:
-        values = _dict_values_for_key_ci(matrix_dict, key)
-        include_values = [value for item in include_items for value in _dict_values_for_key_ci(item, key)]
-        resolved = [*values, *include_values]
-        if not resolved or not all(_value_proves_non_windows(value) for value in resolved):
-            return False
-    return True
-
-
 def _runs_on_is_resolved_matrix_ref(labels: list[str]) -> bool:
     saw_expr = False
     for label in labels:
@@ -1616,18 +1567,16 @@ def _runs_on_windows(runs_on: object, job_dict: dict[str, object] | None = None)
     if any(_label_is_windows(label) for label in labels):
         return True
     if not any("${{" in label for label in labels):
-        return _runs_on_has_group(runs_on) and not any(_label_proves_non_windows(label) for label in labels)
+        if labels:
+            return not any(_label_proves_non_windows(label) for label in labels)
+        return _runs_on_has_group(runs_on)
     if job_dict is None:
         return True
     keys = _matrix_keys_in_runs_on(labels)
     if keys and _runs_on_is_resolved_matrix_ref(labels):
         if _matrix_keys_may_be_windows(job_dict, keys):
-            return True
-        if not _runs_on_has_group(runs_on):
-            return False
-        if any(_label_proves_non_windows(label) for label in labels if "${{" not in label):
-            return False
-        return not _matrix_keys_prove_non_windows(job_dict, keys)
+            return not any(_label_proves_non_windows(label) for label in labels if "${{" not in label)
+        return False
     return True
 
 
