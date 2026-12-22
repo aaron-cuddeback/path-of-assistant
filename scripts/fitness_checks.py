@@ -415,11 +415,11 @@ _MASK_EXIT_RE = re.compile(
 )
 _SEMI_EXIT_ZERO_RE = re.compile(r";\s*exit\s+[\"']?0+[\"']?\s*;?\s*$")
 _VERIFY_KW_RE = re.compile(
-    r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
+    r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
 )
 _PIPE_VERIFY_RE = re.compile(
-    r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
+    r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
     r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
