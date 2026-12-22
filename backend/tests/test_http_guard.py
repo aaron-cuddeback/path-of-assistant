@@ -528,7 +528,6 @@ def test_middleware_options_and_missing_method_and_non_http(monkeypatch: pytest.
     ws_status, _ = _call_middleware([], scope_type="websocket")
     assert ws_status == 200
 
-    # Non-loopback testserver must stay blocked unless POA_ALLOW_TESTCLIENT=1.
     blocked_host, _ = _call_middleware([(b"host", b"testserver")], path="/api/health", server=("testserver", 80))
     assert blocked_host == 403
     blocked_origin, _ = _call_middleware(
@@ -576,23 +575,19 @@ def test_token_lifecycle_and_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert read_server_token() == generated
     assert get_server_token() == generated
 
-    # Whitespace-only token file reads as None.
     tf.write_text("   \n", encoding="utf-8")
     assert read_server_token() is None
 
-    # cleanup_server_token keeps non-matching file and cache intact.
     tf.write_text(generated, encoding="utf-8")
     http_guard._cached_token = generated
     cleanup_server_token(expected_token="other-token")
     assert tf.is_file()
     assert http_guard._cached_token == generated
 
-    # Matching expected_token removes both file and cache.
     cleanup_server_token(expected_token=generated)
     assert not tf.exists()
     assert http_guard._cached_token is None
 
-    # Unconditional cleanup clears both file and cache.
     tf.write_text("another", encoding="utf-8")
     http_guard._cached_token = "another"
     cleanup_server_token()
@@ -625,7 +620,6 @@ def test_require_auth_and_install_middleware_exact_origins_none(monkeypatch: pyt
     assert client.get("/direct", headers={"X-POA-Token": "wrong"}).status_code == 401
     assert client.get("/direct", headers={"X-POA-Token": TEST_TOKEN}).status_code == 200
 
-    # Duplicate X-POA-Token (including mixed-case raw ASGI names) must fail require_auth directly.
     from fastapi import HTTPException
     from starlette.requests import Request
 
@@ -651,7 +645,6 @@ def test_require_auth_and_install_middleware_exact_origins_none(monkeypatch: pyt
         assert exc_info.value.status_code == 401
     require_auth(_req_with_headers([(b"X-POA-Token", TEST_TOKEN_BYTES)]))
 
-    # exact_origins=None installs CORS with empty allow_origins.
     preflight = client.options(
         "/direct",
         headers={
@@ -713,7 +706,12 @@ def test_raw_asgi_header_fuzz() -> None:
         max_size=5,
     )
 
-    @hypothesis.settings(max_examples=200, deadline=None, suppress_health_check=[hypothesis.HealthCheck.too_slow])
+    @hypothesis.settings(
+        max_examples=200,
+        deadline=None,
+        derandomize=True,
+        suppress_health_check=[hypothesis.HealthCheck.too_slow],
+    )
     @hypothesis.given(
         hdrs=header_list,
         port=st.sampled_from([8765, 80, None]),

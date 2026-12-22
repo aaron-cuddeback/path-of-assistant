@@ -25,7 +25,6 @@ def test_gemini_key_source_and_resolution_precedence(monkeypatch: pytest.MonkeyP
     assert mcp_chat.gemini_key_source() == "none"
     assert mcp_chat.resolve_gemini_api_key() == ""
 
-    # Whitespace-only config key counts as absent.
     monkeypatch.setattr(mcp_chat, "get_settings", lambda: Settings(_env_file=None, gemini_api_key="   "))
     assert mcp_chat.gemini_key_source() == "none"
     assert mcp_chat.resolve_gemini_api_key() == ""
@@ -51,11 +50,9 @@ def test_is_allowed_gemini_model() -> None:
 
 
 def test_convert_schema_contracts() -> None:
-    # Empty/non-dict falls back to STRING.
     assert mcp_chat._convert_schema({}) == {"type": "STRING"}
     assert mcp_chat._convert_schema("invalid") == {"type": "STRING"}
 
-    # anyOf skips empty entries and null, keeps branch description when present, inherits parent description otherwise.
     assert mcp_chat._convert_schema(
         {
             "anyOf": [{}, {"type": "null"}, {"type": "integer"}],
@@ -70,16 +67,13 @@ def test_convert_schema_contracts() -> None:
     ) == {"type": "INTEGER", "description": "branch desc"}
     assert mcp_chat._convert_schema({"anyOf": [{"type": "null"}]}) == {"type": "STRING"}
 
-    # type array filters out "null".
     assert mcp_chat._convert_schema({"type": ["null", "boolean"]}) == {"type": "BOOLEAN"}
     assert mcp_chat._convert_schema({"type": ["null"]}) == {"type": "STRING"}
 
-    # Empty or non-string descriptions are omitted; non-empty string descriptions are preserved.
     assert "description" not in mcp_chat._convert_schema({"type": "string", "description": ""})
     assert "description" not in mcp_chat._convert_schema({"type": "string", "description": 123})
     assert mcp_chat._convert_schema({"type": "string", "description": "ok"}) == {"type": "STRING", "description": "ok"}
 
-    # Arrays default missing items to STRING and preserve explicit items.
     assert mcp_chat._convert_schema({"type": "array"}) == {"type": "ARRAY", "items": {"type": "STRING"}}
     assert mcp_chat._convert_schema({"type": "array", "items": {"type": "number"}}) == {
         "type": "ARRAY",
