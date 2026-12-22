@@ -618,6 +618,20 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             "continue-on-error: true",
         ),
         (
+            "bash_escaped_pytest_exe_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: py\\test.exe -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
+        (
+            "bash_escaped_python_exe_pytest_missing_rs",
+            "ci.yml",
+            "jobs:\n  t:\n    steps:\n      - run: py\\thon.exe -m pytest -q backend/tests\n",
+            False,
+            "missing -rs",
+        ),
+        (
             "bash_bat_c_set_plus_e",
             "ci.yml",
             'jobs:\n  t:\n    steps:\n      - run: |\n          bash.bat -c "set +e; python -m pytest -q -rs backend/tests"\n',
