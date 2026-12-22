@@ -1,8 +1,6 @@
 name: Update Clone Stats
 
 on:
-  schedule:
-    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -14,6 +12,8 @@ concurrency:
 
 jobs:
   update-stats:
+    # Disabled on downstream fork to prevent automatic docs/stats.json commits against upstream.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

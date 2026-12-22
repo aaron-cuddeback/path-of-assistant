@@ -42,5 +42,6 @@ backend/data/app_settings.json*
 backend/data/update_pending.txt
 backend/data/server_port.txt
 backend/data/server.pid
+backend/data/server_token
 backend/data/trade_data_cache.json*
 backend/data/pob_gems.json
