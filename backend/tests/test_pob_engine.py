@@ -886,3 +886,30 @@ def test_thread_start_failure_during_boot_cleans_up_without_leak(
     created = [p for p in state["created_dirs"] if isinstance(p, Path)]
     assert len(created) == 1
     assert not created[0].exists()
+
+
+def test_non_object_json_during_boot_raises_pob_engine_error_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path, stdout_text="{}\n")
+    monkeypatch.setattr(engine_mod.json, "loads", lambda _line: ["not-a-dict"])
+    engine = PobEngine()
+
+    with pytest.raises(engine_mod.PobEngineError, match="non-object JSON"):
+        engine._ensure_started()
+
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    assert engine.last_error_kind == "engine"
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert state["closed_jobs"] == [42]
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
