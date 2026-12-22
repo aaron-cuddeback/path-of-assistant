@@ -1,0 +1,12 @@
+{
+  "content": [
+    {
+      "text": "{\"error\":\"Give `allocated` (the character's allocated node ids) or `start` (a class or node name).\"}",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "error": "Give `allocated` (the character's allocated node ids) or `start` (a class or node name)."
+  }
+}

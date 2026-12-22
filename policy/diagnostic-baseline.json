@@ -1,7 +1,7 @@
 {
   "totals": {
     "escape": 89,
-    "pyright": 1434,
+    "pyright": 1425,
     "ruff": 118
   },
   "counts": {
@@ -122,12 +122,6 @@
     "pyright|backend/app/sessions.py|reportUnknownMemberType": 4,
     "pyright|backend/app/sessions.py|reportUnknownVariableType": 3,
     "pyright|backend/app/tools/equip_compared.py|reportUnknownVariableType": 1,
-    "pyright|backend/app/tools/page_reader.py|reportUnknownArgumentType": 1,
-    "pyright|backend/app/tools/page_reader.py|reportUnknownMemberType": 1,
-    "pyright|backend/app/tools/registry.py|reportUnknownArgumentType": 1,
-    "pyright|backend/app/tools/registry.py|reportUnknownVariableType": 1,
-    "pyright|backend/app/tools/tavily_search.py|reportUnknownMemberType": 3,
-    "pyright|backend/app/tools/tavily_search.py|reportUnknownVariableType": 2,
     "pyright|backend/app/tools/trade.py|reportArgumentType": 3,
     "pyright|backend/app/tools/trade.py|reportOptionalMemberAccess": 1,
     "pyright|backend/app/tools/trade.py|reportPossiblyUnboundVariable": 3,

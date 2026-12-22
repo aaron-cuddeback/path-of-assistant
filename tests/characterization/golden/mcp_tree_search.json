@@ -1,0 +1,27 @@
+{
+  "content": [
+    {
+      "text": "{\"tree_version\":\"1_0\",\"query\":\"Chaos Inoculation\",\"node_type\":\"all\",\"class_origin\":null,\"ascendancy\":null,\"total_matches\":1,\"results\":[{\"id\":\"56349\",\"name\":\"Chaos Inoculation\",\"type\":\"keystone\",\"stats\":[\"Maximum Life is 1\\nImmune to Chaos Damage and Bleeding\"]}]}",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "ascendancy": null,
+    "class_origin": null,
+    "node_type": "all",
+    "query": "Chaos Inoculation",
+    "results": [
+      {
+        "id": "56349",
+        "name": "Chaos Inoculation",
+        "stats": [
+          "Maximum Life is 1\nImmune to Chaos Damage and Bleeding"
+        ],
+        "type": "keystone"
+      }
+    ],
+    "total_matches": 1,
+    "tree_version": "1_0"
+  }
+}

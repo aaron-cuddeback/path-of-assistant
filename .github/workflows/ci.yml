@@ -37,12 +37,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install runtime dependencies and dev checks
+      - name: Install hash-locked runtime dependencies and dev checks
         run: |
-          python -m pip install -r backend/requirements.txt
-          python -m pip install pytest==9.2.0 ruff==0.17.8 pyright==1.1.414
+          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
       - name: Check shell script syntax
         run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-linux.sh
@@ -52,6 +52,9 @@ jobs:
 
       - name: Run backend test suite
         run: python -m pytest -q backend/tests
+
+      - name: Run security, characterization, and differential suites
+        run: python -m pytest -v tests/security tests/characterization tests/differential
 
   windows:
     runs-on: windows-latest
@@ -82,17 +85,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install runtime dependencies
+      - name: Install hash-locked runtime dependencies
         shell: pwsh
-        run: |
-          python -m pip install -r backend/requirements.txt
-          python -m pip install pytest==9.2.0
+        run: python -m pip install --require-hashes -r backend/requirements.lock.txt
 
       - name: Run backend tests on Windows
         shell: pwsh
         run: python -m pytest -q backend/tests
+
+      - name: Run security tests on Windows
+        shell: pwsh
+        run: python -m pytest -v tests/security
 
       - name: Smoke-test Windows zip bundle exclusions
         shell: pwsh

@@ -1,0 +1,30 @@
+{
+  "body": {
+    "count": 1,
+    "items": [
+      {
+        "base_type": "Dualstring Bow",
+        "dps": {
+          "attacks_per_second": 1.5,
+          "chaos_dps": 0.0,
+          "critical_hit_chance_pct": 5.0,
+          "elemental_dps": 0.0,
+          "physical_dps": 150.0,
+          "total_dps": 150.0
+        },
+        "item_class": "Bows",
+        "item_level": null,
+        "mods": [],
+        "name": "Storm Song",
+        "properties": {
+          "attacks_per_second": 1.5,
+          "critical_hit_chance_pct": 5.0,
+          "physical_damage": "80-120 (augmented)"
+        },
+        "quality": 20,
+        "rarity": "Rare"
+      }
+    ]
+  },
+  "status": 200
+}

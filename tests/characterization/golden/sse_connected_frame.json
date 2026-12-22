@@ -1,0 +1,24 @@
+{
+  "payload": {
+    "client_log": {
+      "area_id": "",
+      "area_level": null,
+      "character_class": "",
+      "character_level": null,
+      "character_name": "",
+      "found": false,
+      "last_event_at": "",
+      "log_path": "",
+      "recent_zones": [],
+      "updated_at": 0.0,
+      "zone": ""
+    },
+    "preferences": {
+      "auto_compare_clipboard": true,
+      "auto_hide_outside_poe2": false,
+      "click_through": false,
+      "opacity": 0.94
+    }
+  },
+  "type": "connected"
+}
