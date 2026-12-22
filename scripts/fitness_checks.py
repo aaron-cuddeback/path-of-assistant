@@ -415,20 +415,36 @@ _MASK_EXIT_RE = re.compile(
 )
 _SEMI_EXIT_ZERO_RE = re.compile(r";\s*exit\s+[\"']?0+[\"']?\s*;?\s*$")
 _VERIFY_KW_RE = re.compile(
-    r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|fitness_checks\.py|gen_reference\.py|"
-    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b",
+    r"(?:-m(?:py\.test|pytest)\b|\b(?:py\.test|pytest|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|"
+    r"fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b)",
     re.IGNORECASE,
 )
 _PIPE_VERIFY_RE = re.compile(
-    r"\b(?:py\.test|pytest|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|fitness_checks\.py|gen_reference\.py|"
-    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|\s*"
-    r"(?:tee|head|tail|grep|rg|sed|awk|cat)\b",
+    r"(?:-m(?:py\.test|pytest)\b|\b(?:py\.test|pytest|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|"
+    r"fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b)"
+    r"[^|\n]*\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b",
     re.IGNORECASE,
 )
 
 
 def _is_pytest_module(name: str) -> bool:
     return name.lower() in ("pytest", "py.test")
+
+
+def _python_m_invocation(tokens: list[str], j: int) -> tuple[str, list[str]] | None:
+    """Parse CPython `-m MODULE` or attached `-mMODULE`. Returns (module, remaining args)."""
+    if j >= len(tokens):
+        return None
+    tok = tokens[j]
+    if tok == "-m":
+        if j + 1 >= len(tokens):
+            return ("", [])
+        return (tokens[j + 1], tokens[j + 2 :])
+    if tok.startswith("-m") and len(tok) > 2:
+        return (tok[2:], tokens[j + 1 :])
+    return None
+
+
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
 _PYTHON_BIN_RE = re.compile(r"^(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
 _PYTEST_VALUE_FLAGS = frozenset(
@@ -993,8 +1009,10 @@ def _unwrap_coverage_run(tokens: list[str]) -> list[str]:
     j = 2
     while j < len(tokens):
         tok = tokens[j]
-        if tok == "-m":
-            return tokens[j:]
+        parsed_m = _python_m_invocation(tokens, j)
+        if parsed_m is not None:
+            mod_name, rest = parsed_m
+            return ["-m", mod_name, *rest]
         if tok in _COVERAGE_RUN_VALUE_FLAGS:
             j += 2
             continue
@@ -1073,9 +1091,11 @@ def _extract_pytest_invocations_from_stage(stage: str, depth: int = 0) -> list[l
         j = i + 1
         while j < len(tokens):
             tok = tokens[j]
-            if tok == "-m":
-                if j + 1 < len(tokens) and _is_pytest_module(tokens[j + 1]):
-                    invocations.append(tokens[j + 2 :])
+            parsed_m = _python_m_invocation(tokens, j)
+            if parsed_m is not None:
+                mod_name, rest = parsed_m
+                if _is_pytest_module(mod_name):
+                    invocations.append(rest)
                 return invocations
             if tok in _PY_VALUE_FLAGS:
                 j += 2
@@ -1901,13 +1921,9 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
             tok = rem[j]
             if tok in ("-c", "-") or tok.startswith("-c"):
                 return "disallowed inline python ('-c'/'-') on verification step"
-            if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
-                if tok == "-m":
-                    mod_name = rem[j + 1] if j + 1 < len(rem) else ""
-                    mod_args = rem[j + 2 :]
-                else:
-                    mod_name = tok[2:]
-                    mod_args = rem[j + 1 :]
+            parsed_m = _python_m_invocation(rem, j)
+            if parsed_m is not None:
+                mod_name, mod_args = parsed_m
                 if _is_pytest_module(mod_name):
                     return None
                 if mod_name.lower() == "pip":
@@ -2040,8 +2056,9 @@ def _stage_executes_verify(stage: str, depth: int = 0) -> bool:
         j = 1
         while j < len(rem):
             tok = rem[j]
-            if tok == "-m":
-                return j + 1 < len(rem) and _is_pytest_module(rem[j + 1])
+            parsed_m = _python_m_invocation(rem, j)
+            if parsed_m is not None:
+                return _is_pytest_module(parsed_m[0])
             if tok in _PY_VALUE_FLAGS:
                 j += 2
                 continue
