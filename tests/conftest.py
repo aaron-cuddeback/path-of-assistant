@@ -13,6 +13,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "exploit: reproduces an unpatched high-severity security bug.")
+    config.addinivalue_line("markers", "real_pob2: requires POA_POB2_DIR and POA_LUAJIT_LIB.")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--run-exploits"):
+        return
+    marker = pytest.mark.xfail(strict=True, reason="Known unpatched exploit on upstream-base (551689a).")
+    for item in items:
+        if "exploit" in item.keywords:
+            item.add_marker(marker)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_root_tmpdir(tmp_path_factory: pytest.TempPathFactory):
     isolated = str(tmp_path_factory.mktemp("poa_root_tmp"))

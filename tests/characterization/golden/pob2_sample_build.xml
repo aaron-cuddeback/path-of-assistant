@@ -1,0 +1,29 @@
+<PathOfBuilding2>
+  <Build level="60" targetVersion="0_1" className="Ranger" ascendClassName="Deadeye" mainSocketGroup="1"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="0_1" classId="4" ascendClassId="1" nodes="50459"/>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill slot="Body Armour" enabled="true" mainActiveSkill="1" label="">
+        <Gem nameSpec="Lightning Arrow" skillId="LightningArrowPlayer" level="14" quality="0" enabled="true" count="1"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" useSecondWeaponSet="false">
+    <Item id="1">Rarity: RARE
+Starter Bow
+Dualstring Bow
+Unique ID: 0000000000000001
+Item Level: 60
+Quality: 20
+Sockets: S S
+Physical Damage: 80-120
+Attacks per Second: 1.50
+Critical Chance: 5.00%
+</Item>
+    <ItemSet id="1" useSecondWeaponSet="false">
+      <Slot name="Weapon 1" itemId="1"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>
