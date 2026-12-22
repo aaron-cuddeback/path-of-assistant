@@ -363,16 +363,38 @@ def test_f12_catches_typing_mutants(
     err = fitness_checks._check_f12_test_typing_ratchet(snap)
     assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
     rc, out, _elapsed = _run_fitness(snap)
-    assert rc != 0, f"{case_id} was not caught by fitness_checks.py\n{out}"
+    assert rc == 1, f"{case_id} was not caught by fitness_checks.py\n{out}"
     assert "FAIL F12_test_typing_ratchet" in out, f"{case_id}: expected FAIL F12, got:\n{out}"
 
 
 @pytest.mark.parametrize(
-    "case_id, mutate, exact, prefix",
+    "case_id, mutate, exact, prefix, contains",
     [
-        ("missing_baseline", "delete", "missing policy/test-typing-baseline.json", None),
-        ("invalid_json", "invalid_json", None, "invalid policy/test-typing-baseline.json:"),
-        ("files_not_object", "files_array", "policy/test-typing-baseline.json must contain a files object", None),
+        ("missing_baseline", "delete", "missing policy/test-typing-baseline.json", None, None),
+        ("invalid_json", "invalid_json", None, "invalid policy/test-typing-baseline.json:", None),
+        ("files_not_object", "files_array", "policy/test-typing-baseline.json must contain a files object", None, None),
+        ("root_not_object", "root_array", None, "invalid policy/test-typing-baseline.json:", "baseline root must be an object"),
+        (
+            "files_entry_not_object",
+            "files_entry_int",
+            None,
+            "invalid policy/test-typing-baseline.json:",
+            "invalid files entry",
+        ),
+        (
+            "negative_count",
+            "negative_count",
+            None,
+            "invalid policy/test-typing-baseline.json:",
+            "must be a non-negative int",
+        ),
+        (
+            "string_count",
+            "string_count",
+            None,
+            "invalid policy/test-typing-baseline.json:",
+            "must be a non-negative int",
+        ),
     ],
 )
 def test_f12_baseline_fail_closed(
@@ -382,6 +404,7 @@ def test_f12_baseline_fail_closed(
     mutate: str,
     exact: str | None,
     prefix: str | None,
+    contains: str | None,
 ) -> None:
     fitness_checks = load_script("fitness_checks")
     snap = _f12_snapshot(tmp_path)
@@ -392,6 +415,20 @@ def test_f12_baseline_fail_closed(
         baseline.write_text("{", encoding="utf-8")
     elif mutate == "files_array":
         baseline.write_text('{"files": []}\n', encoding="utf-8")
+    elif mutate == "root_array":
+        baseline.write_text("[]\n", encoding="utf-8")
+    elif mutate == "files_entry_int":
+        baseline.write_text('{"files": {"backend/tests/test_updater.py": 1}}\n', encoding="utf-8")
+    elif mutate == "negative_count":
+        baseline.write_text(
+            '{"files": {"backend/tests/test_updater.py": {"untyped_param": -1, "missing_return": 0, "syntax_error": 0}}}\n',
+            encoding="utf-8",
+        )
+    elif mutate == "string_count":
+        baseline.write_text(
+            '{"files": {"backend/tests/test_updater.py": {"untyped_param": "1", "missing_return": 0, "syntax_error": 0}}}\n',
+            encoding="utf-8",
+        )
     else:
         raise AssertionError(f"unknown mutate {mutate}")
     err = fitness_checks._check_f12_test_typing_ratchet(snap)
@@ -400,6 +437,8 @@ def test_f12_baseline_fail_closed(
         assert err == exact, f"{case_id}: expected {exact!r}, got {err!r}"
     if prefix is not None:
         assert err.startswith(prefix), f"{case_id}: expected prefix {prefix!r}, got {err!r}"
+    if contains is not None:
+        assert contains in err, f"{case_id}: expected {contains!r} in {err!r}"
     rc, out, _elapsed = _run_fitness(snap)
-    assert rc != 0, f"{case_id} was not caught by fitness_checks.py\n{out}"
+    assert rc == 1, f"{case_id} was not caught by fitness_checks.py\n{out}"
     assert "FAIL F12_test_typing_ratchet" in out, f"{case_id}: expected FAIL F12, got:\n{out}"
