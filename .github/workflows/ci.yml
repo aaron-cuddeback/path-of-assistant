@@ -50,6 +50,9 @@ jobs:
       - name: Enforce diagnostic baseline ratchet
         run: python scripts/check_diagnostic_ratchet.py --check --python "$(which python)"
 
+      - name: Allow unprivileged user namespaces for sandbox test on Ubuntu 24.04
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run backend test suite
         run: python -m pytest -q backend/tests
 

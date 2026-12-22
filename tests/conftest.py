@@ -3,10 +3,6 @@ import tempfile
 
 import pytest
 
-XFAIL_EXPLOIT_TESTS = frozenset({
-    "test_exploit_4_pob2_luajit_escape_and_unsigned_updater",
-})
-
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
@@ -23,12 +19,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--run-exploits"):
-        return
-    marker = pytest.mark.xfail(strict=True, reason="Known unpatched exploit on upstream-base (551689a).")
-    for item in items:
-        if item.name in XFAIL_EXPLOIT_TESTS:
-            item.add_marker(marker)
+    del config, items
 
 
 @pytest.fixture(autouse=True, scope="session")
