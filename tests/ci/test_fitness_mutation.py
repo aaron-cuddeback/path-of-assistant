@@ -36,7 +36,7 @@ def _copy_repo_light(dst: Path) -> None:
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=10" in out
+    assert "FITNESS_PASSED rules=11" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -78,8 +78,12 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F06_pob_sandbox_and_jail", "backend/app/pob_engine/capability_jail.lua", "drop_package_path"),
         ("F07_trojan_source_bidi", "backend/app/config.py", "inject_bidi"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_quarantine"),
+        ("F08_release_exclusions", "installer/build_release.py", "drop_tests_excl"),
         ("F09_acyclic_security_ai", "backend/app/security/env_scrub.py", "add_cycle"),
         ("F10_escape_ceilings", "backend/app/security/http_guard.py", "add_type_ignore"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_or_true"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "drop_pytest_rs"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -103,12 +107,36 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         target.write_text(target.read_text(encoding="utf-8") + "# \u202e hidden\n", encoding="utf-8")
     elif mutate_kind == "drop_quarantine":
         target.write_text(target.read_text(encoding="utf-8").replace('".quarantine/",', ""), encoding="utf-8")
+    elif mutate_kind == "drop_tests_excl":
+        target.write_text(target.read_text(encoding="utf-8").replace('"backend/tests/",', ""), encoding="utf-8")
     elif mutate_kind == "add_cycle":
         target.write_text(target.read_text(encoding="utf-8") + "\nfrom app.security.pob_sandbox import PR_SET_NO_NEW_PRIVS\n", encoding="utf-8")
         pob_sb = snap / "backend" / "app" / "security" / "pob_sandbox.py"
         pob_sb.write_text(pob_sb.read_text(encoding="utf-8") + "\nfrom app.security.env_scrub import scrub_env\n", encoding="utf-8")
     elif mutate_kind == "add_type_ignore":
         target.write_text(target.read_text(encoding="utf-8") + "\nX = 1  # type: ignore\n", encoding="utf-8")
+    elif mutate_kind == "inject_or_true":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true",
+            ),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "drop_pytest_rs":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inject_unguarded_pipe":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "python scripts/fitness_checks.py",
+                "python scripts/fitness_checks.py | tee fitness.log",
+                1,
+            ),
+            encoding="utf-8",
+        )
 
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"
