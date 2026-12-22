@@ -221,43 +221,6 @@ def _check_f07_trojan_source_bidi(root: Path) -> str | None:
     return None
 
 
-ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (
-    "assets/",
-    "backend/app/",
-    "backend/data/",
-    "backend/evals/",
-    "backend/scripts/",
-    "frontend/",
-    "installer/",
-)
-ALLOWED_RELEASE_EXACT: frozenset[str] = frozenset(
-    {
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "LICENSE",
-        "LOCAL-AI-GUIDE.md",
-        "README.md",
-        "SECURITY.md",
-        "SETUP.md",
-        "backend/.env.example",
-        "backend/Dockerfile",
-        "backend/mcp_server.py",
-        "backend/overlay_app.py",
-        "backend/pytest.ini",
-        "backend/requirements.lock.txt",
-        "backend/requirements.txt",
-        "launch_app.ps1",
-        "launch_app.sh",
-        "launch_app.vbs",
-        "launch_overlay.ps1",
-        "launch_overlay.vbs",
-        "mcp-setup.md",
-        "stop_app.ps1",
-        "stop_app.sh",
-    }
-)
-
-
 def _check_f08_release_exclusions(root: Path) -> str | None:
     build_py = root / "installer" / "build_release.py"
     if not build_py.is_file():
@@ -277,6 +240,17 @@ def _check_f08_release_exclusions(root: Path) -> str | None:
     ):
         if req not in src:
             return f"installer/build_release.py missing exclusion entry {req!r}"
+    for wf_rel in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
+        wf_path = root / wf_rel
+        if not wf_path.is_file():
+            continue
+        wf_text = _read(wf_path)
+        if "build_release.py --verify-archive" not in wf_text:
+            return f"{wf_rel} must verify release bundles with 'python installer/build_release.py --verify-archive'"
+        if "zipfile.ZipFile(" in wf_text:
+            return f"{wf_rel} contains inline zipfile.ZipFile check; use 'python installer/build_release.py --verify-archive'"
+        if 'test ! -e "$TMP_CHECK/PathOfAssistant/.quarantine"' in wf_text:
+            return f"{wf_rel} contains inline tar exclusion checks; use 'python installer/build_release.py --verify-archive'"
     # Dynamically verify _should_include_tracked on HEAD (when backend/app/updater.py is loadable).
     spec = importlib.util.spec_from_file_location("_poa_build_release_check", build_py)
     if spec is None or spec.loader is None:
@@ -291,6 +265,13 @@ def _check_f08_release_exclusions(root: Path) -> str | None:
         sys.path.insert(0, str(root / "backend"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        allow_prefixes = getattr(mod, "ALLOWED_RELEASE_PREFIXES", None)
+        allow_exact = getattr(mod, "ALLOWED_RELEASE_EXACT", None)
+        verify_fn = getattr(mod, "verify_archive", None)
+        if not isinstance(allow_prefixes, tuple) or not isinstance(allow_exact, (set, frozenset)):
+            return "installer/build_release.py must define ALLOWED_RELEASE_PREFIXES and ALLOWED_RELEASE_EXACT"
+        if not callable(verify_fn):
+            return "installer/build_release.py must define verify_archive()"
         fn = mod._should_include_tracked
         must_exclude = (
             ".quarantine/agent-configs/CLAUDE.md",
@@ -314,7 +295,7 @@ def _check_f08_release_exclusions(root: Path) -> str | None:
         for rel in mod._list_repo_files():
             if not fn(rel):
                 continue
-            if rel in ALLOWED_RELEASE_EXACT or any(rel.startswith(p) for p in ALLOWED_RELEASE_PREFIXES):
+            if rel in allow_exact or any(rel.startswith(p) for p in allow_prefixes):
                 continue
             return f"_should_include_tracked allowed non-allowlisted path {rel!r}"
     finally:
