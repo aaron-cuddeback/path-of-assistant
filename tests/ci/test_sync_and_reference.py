@@ -155,6 +155,31 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(
     assert list(outside.iterdir()) == []
 
 
+def test_cleanup_stale_sync_temps_refuses_resolved_escape_outside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sd = load_script("sync_game_data")
+    repo = tmp_path / "repo"
+    (repo / "backend" / "data").mkdir(parents=True)
+    stale = repo / "backend" / "data" / ".poa_sync_stale.tmp"
+    stale.write_text("keep-inside\n", encoding="utf-8")
+    escaped = tmp_path / "escaped-data"
+    escaped.mkdir()
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == repo / "backend" / "data":
+            return escaped
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    sd._cleanup_stale_sync_temps(repo)
+    assert stale.is_file()
+    assert stale.read_text(encoding="utf-8") == "keep-inside\n"
+
+
 def test_sync_game_data_rejects_hardlinked_dest(
     tmp_path: Path, load_script: Callable[[str], ModuleType]
 ) -> None:

@@ -353,6 +353,14 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("time_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time python -m pytest -q -rs backend/tests\n", True, ""),
         ("command_v_pytest_or_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: command -v pytest || echo missing\n", True, ""),
         ("echo_pytest_or_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo pytest || echo missing\n", True, ""),
+        ("declare_cmd_subst_verify_blocked", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: declare OUT="$(set -e; python -m pytest -q -rs backend/tests)"\n', False, "command substitution"),
+        ("readonly_cmd_subst_verify_blocked", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: readonly OUT="$(set -e; python -m pytest -q -rs backend/tests)"\n', False, "command substitution"),
+        ("true_cmd_subst_verify_blocked", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: true "$(set -e; python -m pytest -q -rs backend/tests)"\n', False, "command substitution"),
+        ("printf_cmd_subst_verify_blocked", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: printf "%s" "$(set -e; python -m pytest -q -rs backend/tests)"\n', False, "command substitution"),
+        ("assign_cmd_subst_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: out=$(set -e; python -m pytest -q -rs backend/tests)\n", False, "command substitution"),
+        ("git_C_dir_operand_pwn_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -C diff pwn\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'pwn'"),
+        ("git_C_path_status_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git -C . status\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("git_attr_source_flag_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git --attr-source diff config user.email attacker@example.test\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git flag '--attr-source'"),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
