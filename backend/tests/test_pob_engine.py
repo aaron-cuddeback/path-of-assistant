@@ -538,3 +538,86 @@ def test_real_pob2_install_keeps_a_turkish_item_name_readable():
         assert {"FireResistTotal", "ColdResistTotal", "LightningResistTotal"} <= set(result["stats"])
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("fail_stage", ["sandbox_spec", "attach_job"])
+def test_unexpected_spawn_exception_cleans_up_and_triggers_backoff(monkeypatch, tmp_path: Path, fail_stage: str):
+    import app.pob_engine as engine_mod
+
+    killed: list[str] = []
+    waited: list[float | None] = []
+    created_dirs: list[Path] = []
+    closed_jobs: list[int | None] = []
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def poll(self) -> int | None:
+            return None if self.alive else -9
+
+        def kill(self) -> None:
+            killed.append("kill")
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            waited.append(timeout)
+            return -9
+
+    orig_mkdtemp = engine_mod.tempfile.mkdtemp
+
+    def track_mkdtemp(*args, **kwargs):
+        d = Path(orig_mkdtemp(*args, **kwargs))
+        created_dirs.append(d)
+        return str(d)
+
+    monkeypatch.setattr(engine_mod.tempfile, "mkdtemp", track_mkdtemp)
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(engine_mod, "close_windows_job_object", lambda handle: closed_jobs.append(handle))
+
+    spawn_attempts = 0
+
+    if fail_stage == "sandbox_spec":
+        def boom_spec(_exe, _args):
+            nonlocal spawn_attempts
+            spawn_attempts += 1
+            raise RuntimeError("unexpected sandbox bug")
+
+        monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", boom_spec)
+    else:
+        class FakeSpec:
+            cmd = ["python", "worker.py"]
+            env = {}
+            creationflags = 0
+            preexec_fn = None
+
+        monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", lambda _exe, _args: FakeSpec())
+
+        def fake_popen(*_a, **_k):
+            nonlocal spawn_attempts
+            spawn_attempts += 1
+            return FakeProc()
+
+        monkeypatch.setattr(engine_mod.subprocess, "Popen", fake_popen)
+
+        def boom_job(_proc):
+            raise RuntimeError("unexpected job object bug")
+
+        monkeypatch.setattr(engine_mod, "attach_windows_job_object", boom_job)
+
+    engine = PobEngine()
+    assert engine.compare_item("<xml/>", "item") is None
+    assert engine.compare_item("<xml/>", "item") is None
+    assert spawn_attempts == 1
+    assert engine.last_error_kind == "engine"
+    why = engine.unavailable_reason()
+    assert why is not None and why["code"] == "engine_paused"
+    assert engine.paused_for_s() > 0
+    assert created_dirs and not any(d.exists() for d in created_dirs)
+    assert engine._user_dir is None
+    if fail_stage == "attach_job":
+        assert killed == ["kill"]
+        assert waited == [2]
+

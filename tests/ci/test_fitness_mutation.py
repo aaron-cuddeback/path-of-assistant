@@ -79,10 +79,15 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F07_trojan_source_bidi", "backend/app/config.py", "inject_bidi"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_quarantine"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_tests_excl"),
+        ("F08_release_exclusions", ".github/workflows/release.yml", "drop_release_verify_archive"),
+        ("F08_release_exclusions", ".github/workflows/ci.yml", "inline_ci_zipfile"),
         ("F09_acyclic_security_ai", "backend/app/security/env_scrub.py", "add_cycle"),
         ("F10_escape_ceilings", "backend/app/security/http_guard.py", "add_type_ignore"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_or_true"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_or_colon"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "drop_pytest_rs"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "reportchars_without_s"),
+        ("F11_ci_no_exit_masking", ".github/workflows/release.yml", "drop_release_pytest_rs"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
     ],
 )
@@ -109,6 +114,16 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         target.write_text(target.read_text(encoding="utf-8").replace('".quarantine/",', ""), encoding="utf-8")
     elif mutate_kind == "drop_tests_excl":
         target.write_text(target.read_text(encoding="utf-8").replace('"backend/tests/",', ""), encoding="utf-8")
+    elif mutate_kind == "drop_release_verify_archive":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace("build_release.py --verify-archive", "echo skipped"),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inline_ci_zipfile":
+        target.write_text(
+            target.read_text(encoding="utf-8") + '\n          python -c "import zipfile; zipfile.ZipFile(\'x\')"\n',
+            encoding="utf-8",
+        )
     elif mutate_kind == "add_cycle":
         target.write_text(target.read_text(encoding="utf-8") + "\nfrom app.security.pob_sandbox import PR_SET_NO_NEW_PRIVS\n", encoding="utf-8")
         pob_sb = snap / "backend" / "app" / "security" / "pob_sandbox.py"
@@ -123,7 +138,27 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             ),
             encoding="utf-8",
         )
+    elif mutate_kind == "inject_or_colon":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || :",
+            ),
+            encoding="utf-8",
+        )
     elif mutate_kind == "drop_pytest_rs":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "reportchars_without_s":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "pytest -q -rs backend/tests", "pytest -q --reportchars=f backend/tests", 1
+            ),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "drop_release_pytest_rs":
         target.write_text(
             target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
             encoding="utf-8",

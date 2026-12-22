@@ -123,4 +123,4 @@ jobs:
         shell: pwsh
         run: |
           python installer/build_release.py --platform windows
-          python -c "import sys, zipfile; sys.path.insert(0, 'scripts'); import fitness_checks as fc; z=zipfile.ZipFile('dist/PathOfAssistant-win.zip'); names=z.namelist(); assert names and all(n.startswith('PathOfAssistant/') for n in names), [n for n in names if not n.startswith('PathOfAssistant/')]; rels=[n.split('/', 1)[1] for n in names]; excl_p=('.quarantine/', '.agents/', '.claude/', 'tests/', 'backend/tests/', 'scripts/', 'policy/'); excl_f=('CLAUDE.md', 'AGENTS.md', 'server_token', 'pyproject.toml', '.gitattributes'); bad_excl=[r for r in rels if r.startswith(excl_p) or any(r==f or r.endswith('/'+f) for f in excl_f)]; assert not bad_excl, bad_excl; bad_allow=[r for r in rels if r not in fc.ALLOWED_RELEASE_EXACT and not any(r.startswith(p) for p in fc.ALLOWED_RELEASE_PREFIXES)]; assert not bad_allow, bad_allow; print('WIN_ZIP_ALLOWLIST=OK', len(names))"
+          python installer/build_release.py --verify-archive dist/PathOfAssistant-win.zip

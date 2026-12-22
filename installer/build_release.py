@@ -75,6 +75,46 @@ EXCLUDED_EXACT = frozenset(
         "assets/screen-overlay-raw.png",
     }
 )
+ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (
+    "assets/",
+    "backend/app/",
+    "backend/data/",
+    "backend/evals/",
+    "backend/scripts/",
+    "frontend/",
+    "installer/",
+)
+ALLOWED_RELEASE_EXACT: frozenset[str] = frozenset(
+    {
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "LOCAL-AI-GUIDE.md",
+        "README.md",
+        "SECURITY.md",
+        "SETUP.md",
+        "backend/.env.example",
+        "backend/Dockerfile",
+        "backend/mcp_server.py",
+        "backend/overlay_app.py",
+        "backend/pytest.ini",
+        "backend/requirements.lock.txt",
+        "backend/requirements.txt",
+        "launch_app.ps1",
+        "launch_app.sh",
+        "launch_app.vbs",
+        "launch_overlay.ps1",
+        "launch_overlay.vbs",
+        "mcp-setup.md",
+        "stop_app.ps1",
+        "stop_app.sh",
+    }
+)
+REQUIRED_UNIX_EXEC_SCRIPTS: tuple[str, ...] = (
+    "launch_app.sh",
+    "stop_app.sh",
+    "installer/setup.sh",
+)
 
 
 def read_app_version() -> str:
@@ -188,6 +228,84 @@ def _file_bytes_for_archive(path: Path) -> bytes:
     return data
 
 
+def verify_archive_entries(
+    names: list[str],
+    *,
+    require_frontend_index: bool = True,
+    exec_modes: dict[str, int] | None = None,
+) -> int:
+    """Validate release archive entries against build_release.py rules."""
+    if not names:
+        raise ValueError("Release archive is empty.")
+    prefix = f"{BUNDLE_TOP_DIR}/"
+    bad_root = [n for n in names if not n.startswith(prefix)]
+    if bad_root:
+        raise ValueError(f"Release archive entries must start with {prefix!r}: {bad_root[:5]}")
+    rels = [n[len(prefix) :] for n in names if n != prefix and not n.endswith("/")]
+    bad_excl = [r for r in rels if not _should_include_tracked(r)]
+    if bad_excl:
+        raise ValueError(
+            "Release archive contains excluded or protected paths "
+            "(update installer/build_release.py EXCLUDED_PREFIXES/EXCLUDED_EXACT or "
+            f"backend/app/updater.py:is_protected_path): {bad_excl[:10]}"
+        )
+    bad_allow = [
+        r
+        for r in rels
+        if r not in ALLOWED_RELEASE_EXACT and not any(r.startswith(p) for p in ALLOWED_RELEASE_PREFIXES)
+    ]
+    if bad_allow:
+        raise ValueError(
+            "Release archive contains non-allowlisted paths "
+            "(update installer/build_release.py ALLOWED_RELEASE_PREFIXES/ALLOWED_RELEASE_EXACT): "
+            f"{bad_allow[:10]}"
+        )
+    rel_set = set(rels)
+    if require_frontend_index and "frontend/out/index.html" not in rel_set:
+        raise ValueError("Release archive is missing frontend/out/index.html.")
+    if exec_modes is not None:
+        missing_exec = [
+            script
+            for script in REQUIRED_UNIX_EXEC_SCRIPTS
+            if script not in rel_set or not (exec_modes.get(script, 0) & 0o111)
+        ]
+        if missing_exec:
+            raise ValueError(
+                f"Release tar.gz is missing executable Unix scripts ({missing_exec})."
+            )
+    return len(rels)
+
+
+def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -> int:
+    """Verify a .zip or .tar.gz release archive using the single-source rules."""
+    if not archive_path.is_file():
+        raise ValueError(f"Release archive not found: {archive_path}")
+    lower = archive_path.name.lower()
+    if lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            return verify_archive_entries(
+                zf.namelist(),
+                require_frontend_index=require_frontend_index,
+                exec_modes=None,
+            )
+    if lower.endswith((".tar.gz", ".tgz")):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = tf.getmembers()
+            names = [m.name for m in members]
+            prefix = f"{BUNDLE_TOP_DIR}/"
+            exec_modes = {
+                m.name[len(prefix) :]: m.mode
+                for m in members
+                if m.isfile() and m.name.startswith(prefix)
+            }
+            return verify_archive_entries(
+                names,
+                require_frontend_index=require_frontend_index,
+                exec_modes=exec_modes,
+            )
+    raise ValueError(f"Unsupported archive format: {archive_path.name}")
+
+
 def create_zip(stage_dir: Path) -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     zip_path = DIST_DIR / ZIP_NAME
@@ -208,6 +326,7 @@ def create_zip(stage_dir: Path) -> Path:
                 zf.writestr(info, _file_bytes_for_archive(f))
             else:
                 zf.write(f, arcname=arcname)
+    verify_archive(zip_path)
     return zip_path
 
 
@@ -233,6 +352,7 @@ def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
             info.uname = ""
             info.gname = ""
             tf.addfile(info, io.BytesIO(data))
+    verify_archive(tar_path)
     return tar_path
 
 
@@ -284,7 +404,22 @@ def main() -> int:
     )
     parser.add_argument("--build-frontend", action="store_true", help="Run npm run build before packaging.")
     parser.add_argument("--require-inno", action="store_true", help="Fail if Inno Setup (ISCC.exe) is not found.")
+    parser.add_argument(
+        "--verify-archive",
+        metavar="PATH",
+        help="Verify an existing .zip or .tar.gz release archive against single-source exclusions and allowlist.",
+    )
     args = parser.parse_args()
+
+    if args.verify_archive:
+        archive_path = Path(args.verify_archive)
+        try:
+            count = verify_archive(archive_path)
+        except ValueError as exc:
+            print(f"ARCHIVE_FAIL {archive_path.name}: {exc}", file=sys.stderr)
+            return 1
+        print(f"ARCHIVE_OK {archive_path.name} files={count}")
+        return 0
 
     version = read_app_version()
     print(f"Building Path of Assistant v{version} release package ({args.platform})...")

@@ -82,16 +82,15 @@ def _collect_data_tables(root: Path, tracked: list[str]) -> list[tuple[str, int,
     return rows
 
 
-def _collect_native_hooks(root: Path) -> list[tuple[str, list[str]]]:
+def _collect_native_hooks(root: Path, tracked: list[str]) -> list[tuple[str, list[str]]]:
     rows: list[tuple[str, list[str]]] = []
-    backend_dir = root / "backend"
-    if not backend_dir.is_dir():
-        return rows
-    for p in sorted(backend_dir.rglob("*.py")):
-        if ".venv" in p.parts or "__pycache__" in p.parts:
+    for rel in tracked:
+        if not rel.startswith("backend/") or not rel.endswith(".py"):
             continue
-        rel = p.relative_to(root).as_posix()
         if "/tests/" in f"/{rel}":
+            continue
+        p = root / rel
+        if not p.is_file():
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
         hits = [label for label, rx in NATIVE_PATTERNS if rx.search(text)]
@@ -100,25 +99,28 @@ def _collect_native_hooks(root: Path) -> list[tuple[str, list[str]]]:
     return rows
 
 
-def _collect_domains(root: Path) -> list[tuple[str, str, list[str]]]:
+DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+
+
+def _collect_domains(root: Path, tracked: list[str]) -> list[tuple[str, str, list[str]]]:
     by_domain: dict[str, set[str]] = {}
-    scan_dirs = [root / "backend" / "app", root / "frontend" / "src"]
-    for base in scan_dirs:
-        if not base.is_dir():
+    for rel in tracked:
+        if not rel.startswith(("backend/app/", "frontend/src/")):
             continue
-        for p in sorted(base.rglob("*")):
-            if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".js", ".jsx", ".lua"):
-                continue
-            rel = p.relative_to(root).as_posix()
-            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                for raw_url in URL_RE.findall(line):
-                    try:
-                        host = (urlsplit(raw_url).hostname or "").lower()
-                    except ValueError:
-                        continue
-                    if not host or host in ("127.0.0.1", "localhost", "0.0.0.0"):
-                        continue
-                    by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
+        p = root / rel
+        if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".js", ".jsx", ".lua"):
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            for raw_url in URL_RE.findall(line):
+                try:
+                    host = (urlsplit(raw_url).hostname or "").lower()
+                except ValueError:
+                    continue
+                if not host or host in ("127.0.0.1", "localhost", "0.0.0.0"):
+                    continue
+                if not DOMAIN_RE.match(host):
+                    continue
+                by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
     rows: list[tuple[str, str, list[str]]] = []
     for host in sorted(by_domain):
         refs = sorted(by_domain[host])
@@ -176,8 +178,8 @@ def generate_markdown(root: Path) -> str:
         groups[top] += 1
 
     data_rows = _collect_data_tables(root, tracked)
-    native_rows = _collect_native_hooks(root)
-    domain_rows = _collect_domains(root)
+    native_rows = _collect_native_hooks(root, tracked)
+    domain_rows = _collect_domains(root, tracked)
     excluded, protected = _collect_release_exclusions(root)
 
     fe_app = root / "frontend" / "src" / "app"

@@ -211,7 +211,8 @@ def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(tmp_path: Path):
     import build_release
 
     stage = tmp_path / "stage" / "PathOfAssistant"
-    stage.mkdir(parents=True)
+    (stage / "frontend" / "out").mkdir(parents=True)
+    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
     (stage / "launch_app.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
 
     old_dist = build_release.DIST_DIR
@@ -324,10 +325,14 @@ def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(tmp_path: Path):
     import build_release
 
     stage = tmp_path / "stage" / "PathOfAssistant"
-    stage.mkdir(parents=True)
+    (stage / "frontend" / "out").mkdir(parents=True)
+    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    (stage / "installer").mkdir(parents=True)
+    (stage / "installer" / "setup.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+    (stage / "stop_app.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
     (stage / "launch_app.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
-    (stage / "backend").mkdir()
-    (stage / "backend" / "main.py").write_bytes(b"print('ok')\n")
+    (stage / "backend" / "app").mkdir(parents=True)
+    (stage / "backend" / "app" / "main.py").write_bytes(b"print('ok')\n")
 
     old_dist = build_release.DIST_DIR
     try:
@@ -339,7 +344,7 @@ def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(tmp_path: Path):
     assert tar_path.name == "PathOfAssistant-linux.tar.gz"
     with tarfile.open(tar_path, "r:gz") as tf:
         sh_member = tf.getmember("PathOfAssistant/launch_app.sh")
-        py_member = tf.getmember("PathOfAssistant/backend/main.py")
+        py_member = tf.getmember("PathOfAssistant/backend/app/main.py")
         assert sh_member.mode == 0o755
         assert py_member.mode == 0o644
         sh_bytes = tf.extractfile(sh_member).read()
