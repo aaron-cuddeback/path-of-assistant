@@ -198,8 +198,8 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("non_string_run_and_list_jobs", "edge.yaml", "jobs:\n  - not_a_dict\n", False, "jobs must be a mapping"),
         ("non_string_run_step", "edge2.yaml", "jobs:\n  t:\n    steps:\n      - run: [echo, hi]\n", False, "run must be a string"),
         ("invalid_yaml", "broken.yml", "jobs: [unclosed\n", False, "invalid workflow YAML"),
-        ("non_mapping_workflow_list", "list.yml", "- jobs\n", False, "document must be a mapping"),
-        ("non_mapping_workflow_scalar", "scalar.yml", "just-a-string\n", False, "document must be a mapping"),
+        ("non_mapping_workflow_list", "list.yml", "- jobs\n", False, "root must be a mapping"),
+        ("non_mapping_workflow_scalar", "scalar.yml", "just-a-string\n", False, "root must be a mapping"),
         ("missing_jobs_mapping", "nojobs.yml", "name: orphan\n", False, "jobs must be a mapping"),
         ("job_value_not_mapping", "badjob.yml", "jobs:\n  t: oops\n", False, "jobs.t must be a mapping"),
         ("coe_string_true", "ci.yml", 'jobs:\n  t:\n    steps:\n      - continue-on-error: "true"\n        run: python -m pytest -q -rs backend/tests\n', False, "continue-on-error: true"),
@@ -288,6 +288,45 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("bash_ec_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec 'python -m pytest -q -rs backend/tests'\n", True, ""),
         ("bash_c_set_eo_pipefail_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -c 'set -eo pipefail; python -m pytest -q -rs backend/tests'\n", True, ""),
         ("and_rhs_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo ok && python -m pytest -q -rs backend/tests\n", True, ""),
+        ("bash_ec_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec \"python -m pytest -q -rs\" || echo failed\n", False, "exit-code masking"),
+        ("bash_ec_and_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec \"python -m pytest -q -rs\" && echo ok\n", False, "errexit suppressed"),
+        ("bash_ec_bg_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec \"python -m pytest -q -rs\" &\n", False, "backgrounded"),
+        ("bash_ec_if_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: if bash -ec \"python -m pytest -q -rs\"; then echo ok; fi\n", False, "conditional"),
+        ("bash_ec_negated_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '! bash -ec \"python -m pytest -q -rs\"'\n", False, "negated"),
+        ("eval_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: eval \"python -m pytest -q -rs\" || echo failed\n", False, "eval is disallowed"),
+        ("eval_set_plus_e_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          eval 'set +e'\n          python -m pytest -q -rs backend/tests\n          echo done\n", False, "eval is disallowed"),
+        ("env_bash_c_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: env bash -c 'python -m pytest -q -rs backend/tests; true'\n", False, "without errexit"),
+        ("timeout_bash_c_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout 60 bash -c 'python -m pytest -q -rs backend/tests; true'\n", False, "without errexit"),
+        ("nice_bash_c_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: nice -n 5 bash -c 'python -m pytest -q -rs backend/tests; true'\n", False, "without errexit"),
+        ("sudo_bash_c_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: sudo -E bash -c 'python -m pytest -q -rs backend/tests; true'\n", False, "without errexit"),
+        ("stdbuf_bash_c_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: stdbuf -oL bash -c 'python -m pytest -q -rs backend/tests; true'\n", False, "without errexit"),
+        ("shell_python_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: python\n        run: |\n          import subprocess\n          subprocess.call(['python', '-m', 'pytest', '-q', '-rs', 'backend/tests'])\n", False, "unsupported shell"),
+        ("python_c_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -c 'import subprocess; subprocess.call([\"pytest\", \"-q\", \"-rs\"])'\n", False, "inline python"),
+        ("process_subst_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: cat <(python -m pytest -q -rs backend/tests)\n", False, "process substitution"),
+        ("process_subst_write_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo ok > >(python -m pytest -q -rs backend/tests)\n", False, "process substitution"),
+        ("coproc_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: coproc python -m pytest -q -rs backend/tests\n", False, "coproc is disallowed"),
+        ("source_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          source ./mask.sh\n          python -m pytest -q -rs backend/tests\n", False, "source/'.' is disallowed"),
+        ("dot_source_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          . ./mask.sh\n          python -m pytest -q -rs backend/tests\n", False, "source/'.' is disallowed"),
+        ("hash_p_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          hash -p /bin/true pytest\n          pytest -q -rs backend/tests\n", False, "hash is disallowed"),
+        ("alias_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          alias pytest=true\n          pytest -q -rs backend/tests\n", False, "alias is disallowed"),
+        ("function_def_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          function pytest { true; }\n          pytest -q -rs backend/tests\n", False, "shell function definition"),
+        ("nested_shell_stdin_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -s <<< 'python -m pytest -q -rs backend/tests'\n", False, "nested shell stdin"),
+        ("non_mapping_yaml_rejected", "ci.yml", "- just\n- a\n- list\n", False, "root must be a mapping"),
+        ("relative_exec_verify_step_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          ./scripts/setup.sh\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("done_herestring_verify_step_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          while IFS= read -r p; do\n            echo \"$p\"\n          done <<< \"$CHANGED\"\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("bash_ec_non_verify_or_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: bash -ec \"echo hi\" || echo failed\n", True, ""),
+        ("pwsh_if_then_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: |\n          if ($env:CI) { Write-Host \"ok\" }\n          python -m pytest -q -rs backend/tests\n          npm run build\n", True, ""),
+        ("pwsh_if_condition_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: |\n          if (python -m pytest -q -rs backend/tests) { Write-Host \"ok\" }\n", False, "conditional"),
+        ("brace_group_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '{ python -m pytest -q -rs; } || echo failed'\n", False, "exit-code masking"),
+        ("brace_group_and_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '{ python -m pytest -q -rs; } && echo ok'\n", False, "errexit suppressed"),
+        ("subshell_or_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '( python -m pytest -q -rs ) || echo failed'\n", False, "exit-code masking"),
+        ("negated_brace_group_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '! { python -m pytest -q -rs; }'\n", False, "negated"),
+        ("brace_group_plain_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: '{ python -m pytest -q -rs; }'\n", True, ""),
+        ("time_negated_verify_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time ! python -m pytest -q -rs backend/tests\n", False, "negated"),
+        ("time_p_negated_verify_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time -p ! python -m pytest -q -rs backend/tests\n", False, "negated"),
+        ("time_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: time python -m pytest -q -rs backend/tests\n", True, ""),
+        ("command_v_pytest_or_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: command -v pytest || echo missing\n", True, ""),
+        ("echo_pytest_or_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo pytest || echo missing\n", True, ""),
     ],
 )
 def test_f11_pyyaml_bypass_cases(
@@ -313,17 +352,13 @@ def test_f11_pyyaml_bypass_cases(
 
 def test_parse_workflow_yaml_returns_typed_doc(load_script: Callable[[str], ModuleType]) -> None:
     fitness_checks = load_script("fitness_checks")
-    parsed, err = fitness_checks._parse_workflow_yaml(
+    parsed = fitness_checks._parse_workflow_yaml(
         "defaults:\n  run:\n    shell: bash\njobs:\n  t:\n    steps:\n      - run: echo hi\n        shell: bash\n",
         "ci.yml",
     )
-    assert err is None
-    assert parsed is not None
-    assert parsed.defaults is not None
-    assert parsed.defaults.shell == "bash"
+    assert parsed.default_shell == "bash"
     assert list(parsed.jobs) == ["t"]
     job = parsed.jobs["t"]
-    assert job.steps is not None
     assert job.steps[0].run == "echo hi"
     assert job.steps[0].shell == "bash"
 
