@@ -84,7 +84,10 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F09_acyclic_security_ai", "backend/app/security/env_scrub.py", "add_cycle"),
         ("F10_escape_ceilings", "backend/app/security/http_guard.py", "add_type_ignore"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_or_true"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_or_colon"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "drop_pytest_rs"),
+        ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "reportchars_without_s"),
+        ("F11_ci_no_exit_masking", ".github/workflows/release.yml", "drop_release_pytest_rs"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
     ],
 )
@@ -135,7 +138,27 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             ),
             encoding="utf-8",
         )
+    elif mutate_kind == "inject_or_colon":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+                "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || :",
+            ),
+            encoding="utf-8",
+        )
     elif mutate_kind == "drop_pytest_rs":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "reportchars_without_s":
+        target.write_text(
+            target.read_text(encoding="utf-8").replace(
+                "pytest -q -rs backend/tests", "pytest -q --reportchars=f backend/tests", 1
+            ),
+            encoding="utf-8",
+        )
+    elif mutate_kind == "drop_release_pytest_rs":
         target.write_text(
             target.read_text(encoding="utf-8").replace("pytest -q -rs backend/tests", "pytest -q backend/tests", 1),
             encoding="utf-8",

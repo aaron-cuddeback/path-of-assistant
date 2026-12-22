@@ -405,11 +405,14 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     return None
 
 
-_MASK_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true|:)\b")
+_MASK_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true\b|:(?=$|[\s;&|)#]))")
 _PIPE_VERIFY_RE = re.compile(
     r"\b(?:pytest|npm\s+run\s+build|fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py)\b[^|\n]*\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
 _PYTEST_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bpython(?:3(?:\.\d+)?)?\s+-m\s+)pytest\b([^\n;&|]*)")
+_PYTEST_RS_RE = re.compile(
+    r"(?:^|\s)(?:-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+[a-zA-Z]*s[a-zA-Z]*)|--reportchars(?:=|\s+)[a-zA-Z]*s[a-zA-Z]*)\b"
+)
 
 
 def _iter_workflow_run_blocks(yaml_text: str) -> list[str]:
@@ -455,15 +458,23 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 if not line or line.startswith("#"):
                     continue
                 if _MASK_OR_TRUE_RE.search(line):
-                    return f"exit-code masking ('|| true' or '|| :') found in {rel}: {line}"
+                    return (
+                        f"exit-code masking ('|| true' or '|| :') found in {rel}: {line} "
+                        "(remove the fallback so failures stop the job)"
+                    )
             has_pipefail = "pipefail" in block
             if not has_pipefail and _PIPE_VERIFY_RE.search(block):
-                return f"verification command piped without pipefail in {rel}"
-            if wf.name == "ci.yml":
-                for m in _PYTEST_CMD_RE.finditer(block):
-                    args_str = m.group(1)
-                    if not re.search(r"(?:^|\s)-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+s)\b|--reportchars=", args_str):
-                        return f"pytest call missing -rs skip summary in {rel}: pytest{args_str}"
+                return (
+                    f"verification command piped without pipefail in {rel} "
+                    "(remove the pipe or add 'set -eo pipefail')"
+                )
+            for m in _PYTEST_CMD_RE.finditer(block):
+                args_str = m.group(1)
+                if not _PYTEST_RS_RE.search(args_str):
+                    return (
+                        f"pytest call missing -rs skip summary in {rel}: pytest{args_str} "
+                        "(add '-rs' or include 's' in '--reportchars=...')"
+                    )
     return None
 
 
