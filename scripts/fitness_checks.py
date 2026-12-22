@@ -1430,11 +1430,6 @@ _BANNED_VERIFY_ENV_VARS = frozenset(
         "SHELLOPTS",
         "BASHOPTS",
         "PYTEST_ADDOPTS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_NOSYSTEM",
         "GIT_EXEC_PATH",
         "GIT_PAGER",
         "GIT_EXTERNAL_DIFF",
@@ -1482,7 +1477,6 @@ _ALLOWED_VERIFY_COMMANDS = frozenset(
         "dirname",
         "basename",
         "which",
-        "git",
         "write-host",
         "get-command",
         "test-path",
@@ -1510,11 +1504,13 @@ _PWSH_ENV_ASSIGN_RE = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=", re.IGNOR
 _PWSH_VAR_ASSIGN_RE = re.compile(r"^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*$", re.IGNORECASE)
 _PWSH_PROP_RE = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*$")
 _VAR_DECL_CMDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
+_ALLOWED_VERIFY_GIT_SUBCOMMANDS = frozenset({"diff", "ls-files", "status", "rev-parse"})
+_GIT_CONFIG_ENV_PREFIX = "GIT_CONFIG"
 
 
 def _check_banned_env_name(name: str) -> str | None:
     upper = name.upper()
-    if upper in _BANNED_VERIFY_ENV_VARS:
+    if upper in _BANNED_VERIFY_ENV_VARS or upper.startswith(_GIT_CONFIG_ENV_PREFIX):
         return f"disallowed env override '{name}' on verification step"
     return None
 
@@ -1688,7 +1684,7 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
                 return f"disallowed git flag '{arg}' on verification step"
             subcmd = arg
             break
-        if subcmd not in ("diff", "ls-files", "status", "rev-parse"):
+        if subcmd not in _ALLOWED_VERIFY_GIT_SUBCOMMANDS:
             return f"disallowed git subcommand '{subcmd or ''}' on verification step"
         return None
     if cmd_base == "java":
@@ -2411,12 +2407,20 @@ def _is_obj_list(val: object) -> TypeGuard[list[object]]:
     return isinstance(val, list)
 
 
+def _env_mapping_keys(val: object) -> tuple[str, ...]:
+    parsed = _as_str_dict(val)
+    if parsed is None:
+        return ()
+    return tuple(parsed)
+
+
 @dataclass(frozen=True)
 class WorkflowStep:
     index: int
     run: str | None
     shell: str | None
     continue_on_error: bool
+    env_keys: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -2424,12 +2428,14 @@ class WorkflowJob:
     job_id: str
     default_shell: str | None
     continue_on_error: bool
+    env_keys: tuple[str, ...]
     steps: tuple[WorkflowStep, ...]
 
 
 @dataclass(frozen=True)
 class WorkflowDoc:
     default_shell: str | None
+    env_keys: tuple[str, ...]
     jobs: dict[str, WorkflowJob]
 
 
@@ -2469,9 +2475,10 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
         else:
             raise ValueError(f"invalid workflow YAML in {rel}: non-string root key {k!r}")
     wf_shell = _default_shell_from_container(doc_dict)
+    wf_env_keys = _env_mapping_keys(doc_dict.get("env"))
     raw_jobs = doc_dict.get("jobs")
     if not _is_obj_dict(raw_jobs):
-        return WorkflowDoc(default_shell=wf_shell, jobs={})
+        return WorkflowDoc(default_shell=wf_shell, env_keys=wf_env_keys, jobs={})
     jobs: dict[str, WorkflowJob] = {}
     for raw_job_id, raw_job in raw_jobs.items():
         if isinstance(raw_job_id, str):
@@ -2486,6 +2493,7 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
         job_shell = _default_shell_from_container(job_dict)
         if job_shell is None:
             job_shell = wf_shell
+        job_env_keys = _env_mapping_keys(job_dict.get("env"))
         raw_steps = job_dict.get("steps")
         steps: list[WorkflowStep] = []
         if _is_obj_list(raw_steps):
@@ -2502,15 +2510,17 @@ def _parse_workflow_yaml(text: str, rel: str) -> WorkflowDoc:
                         run=raw_run if isinstance(raw_run, str) else None,
                         shell=step_shell,
                         continue_on_error=_is_continue_on_error_enabled(step_dict.get("continue-on-error")),
+                        env_keys=_env_mapping_keys(step_dict.get("env")),
                     )
                 )
         jobs[job_id] = WorkflowJob(
             job_id=job_id,
             default_shell=job_shell,
             continue_on_error=_is_continue_on_error_enabled(job_dict.get("continue-on-error")),
+            env_keys=job_env_keys,
             steps=tuple(steps),
         )
-    return WorkflowDoc(default_shell=wf_shell, jobs=jobs)
+    return WorkflowDoc(default_shell=wf_shell, env_keys=wf_env_keys, jobs=jobs)
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
@@ -2531,6 +2541,15 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
                 logical_lines = _join_line_continuations(_strip_shell_comments(step.run))
                 cleaned = "\n".join(logical_lines)
                 has_verify_kw = bool(_VERIFY_KW_RE.search(cleaned))
+                is_verify_step = has_verify_kw or _script_has_verify(
+                    cleaned, 0, is_pwsh=_is_pwsh_shell(step.shell)
+                )
+                if is_verify_step:
+                    for env_name in (*doc.env_keys, *job.env_keys, *step.env_keys):
+                        if env_name.upper().startswith(_GIT_CONFIG_ENV_PREFIX):
+                            env_err = _check_banned_env_name(env_name)
+                            if env_err:
+                                return f"{env_err} in {rel} ({job_id}#{step.index})"
                 if (job.continue_on_error or step.continue_on_error) and has_verify_kw:
                     scope = "job" if job.continue_on_error else "step"
                     return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{step.index})"

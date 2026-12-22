@@ -324,6 +324,11 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
         ("git_config_alias_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git config alias.pwn '!python -m pytest -q -rs backend/tests; true'\n          git pwn\n", False, "disallowed git subcommand"),
         ("git_alias_pwn_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git pwn\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'pwn'"),
         ("git_config_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_COUNT=1\n          git diff --name-only\n          python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
+        ("git_config_parameters_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_PARAMETERS=\"'alias.pwn=!python -m pytest -q -rs backend/tests; true'\"\n          git pwn\n", False, "disallowed env override 'GIT_CONFIG_PARAMETERS'"),
+        ("git_config_key_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          export GIT_CONFIG_KEY_0=alias.pwn\n          python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_KEY_0'"),
+        ("git_config_yaml_env_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          GIT_CONFIG_COUNT: '1'\n        run: python -m pytest -q -rs backend/tests\n", False, "disallowed env override 'GIT_CONFIG_COUNT'"),
+        ("git_config_subst_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          x=$(git config user.name bot)\n          python -m pytest -q -rs backend/tests\n", False, "disallowed git subcommand 'config'"),
+        ("git_diff_ls_files_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          git diff --name-only\n          git ls-files --others --exclude-standard\n          python -m pytest -q -rs backend/tests\n", True, ""),
         ("java_source_exec_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java Evil.java\n          python -m pytest -q -rs backend/tests\n", False, "disallowed java invocation"),
         ("java_version_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          java -version\n          python -m pytest -q -rs backend/tests\n", True, ""),
         ("echo_cmd_subst_verify_blocked", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo \"$(set -e; python -m pytest -q -rs backend/tests)\"\n", False, "command substitution"),
@@ -374,3 +379,56 @@ def test_f11_pyyaml_bypass_cases(
         assert err is None, f"{case_id} unexpectedly failed: {err}"
     else:
         assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+_F11_GIT_BYPASS_WORKFLOWS: tuple[tuple[str, str], ...] = (
+    (
+        "git_config_alias",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          git config alias.pwn '!python -m pytest -q -rs backend/tests; true'\n"
+        "          git pwn\n",
+    ),
+    (
+        "git_config_count",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          export GIT_CONFIG_COUNT=1\n"
+        "          export GIT_CONFIG_KEY_0=alias.pwn\n"
+        "          export GIT_CONFIG_VALUE_0='!python -m pytest -q -rs backend/tests; true'\n"
+        "          git pwn\n",
+    ),
+    (
+        "git_config_parameters",
+        "name: bypass\n"
+        "on: push\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          export GIT_CONFIG_PARAMETERS=\"'alias.pwn=!python -m pytest -q -rs backend/tests; true'\"\n"
+        "          git pwn\n",
+    ),
+)
+
+
+@pytest.mark.parametrize("case_id, body", _F11_GIT_BYPASS_WORKFLOWS)
+def test_f11_git_alias_and_config_env_mutants_fail_fitness(tmp_path: Path, case_id: str, body: str) -> None:
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    (snap / ".github" / "workflows" / "f11_git_bypass.yml").write_text(body, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, f"{case_id} expected rc == 1, got {rc}\n{out}"
+    assert "FAIL F11_ci_no_exit_masking" in out, f"{case_id} missing F11 failure:\n{out}"
+    assert "FITNESS_PASSED" not in out
