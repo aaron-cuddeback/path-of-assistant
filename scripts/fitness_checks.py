@@ -1507,16 +1507,38 @@ def _is_pytest_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return any(_decorator_basename(dec) == "fixture" for dec in node.decorator_list)
 
 
-def _iter_test_typing_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+def _iter_stmt_functions(
+    stmts: list[ast.stmt], *, in_class: bool
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    for node in getattr(tree, "body", []):
+    for node in stmts:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             found.append(node)
-        elif isinstance(node, ast.ClassDef):
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    found.append(item)
+        elif isinstance(node, ast.ClassDef) and not in_class:
+            found.extend(_iter_stmt_functions(node.body, in_class=True))
+        elif isinstance(node, ast.If):
+            found.extend(_iter_stmt_functions(node.body, in_class=in_class))
+            found.extend(_iter_stmt_functions(node.orelse, in_class=in_class))
+        elif isinstance(node, (ast.Try, ast.TryStar)):
+            found.extend(_iter_stmt_functions(node.body, in_class=in_class))
+            for handler in node.handlers:
+                found.extend(_iter_stmt_functions(handler.body, in_class=in_class))
+            found.extend(_iter_stmt_functions(node.orelse, in_class=in_class))
+            found.extend(_iter_stmt_functions(node.finalbody, in_class=in_class))
+        elif isinstance(node, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            found.extend(_iter_stmt_functions(node.body, in_class=in_class))
+            found.extend(_iter_stmt_functions(getattr(node, "orelse", []), in_class=in_class))
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                found.extend(_iter_stmt_functions(case.body, in_class=in_class))
     return found
+
+
+def _iter_test_typing_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    body = getattr(tree, "body", [])
+    if not isinstance(body, list):
+        return []
+    return _iter_stmt_functions(body, in_class=False)
 
 
 def _annotation_is_none(annotation: ast.AST | None) -> bool:

@@ -340,6 +340,12 @@ def _f12_snapshot(tmp_path: Path) -> Path:
             "\n\ndef test_untyped_scripts_helper(tmp_path):\n    assert tmp_path\n",
             "tests/ci/test_scripts_invariants.py",
         ),
+        (
+            "conditional_module_test",
+            "backend/tests/test_updater.py",
+            "\n\nif True:\n    def test_conditional_untyped(tmp_path):\n        assert tmp_path\n",
+            "test_conditional_untyped",
+        ),
     ],
 )
 def test_f12_catches_typing_mutants(
