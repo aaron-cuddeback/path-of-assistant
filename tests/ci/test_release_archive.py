@@ -447,4 +447,46 @@ def test_create_archive_handles_four_concurrent_processes(
         assert rc == 0, f"concurrent {kind} worker failed rc={rc}: stdout={out!r} stderr={err!r}"
     archive_path = dist_dir / (br.ZIP_NAME if kind == "zip" else br.TAR_NAME)
     assert br.verify_archive(archive_path) == 4
+    if sys.platform != "win32":
+        assert (archive_path.stat().st_mode & 0o777) == 0o644
+
+
+def test_build_release_exclusive_lock_times_out_when_held_by_peer(
+    tmp_path: Path,
+    load_installer: Callable[[str], ModuleType],
+) -> None:
+    br = load_installer("build_release")
+    lock_path = tmp_path / "dist.lock"
+    holder_code = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "script, lock_s = sys.argv[1:]\n"
+        "spec = importlib.util.spec_from_file_location('br_hold', script)\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "with mod._exclusive_file_lock(Path(lock_s), timeout_s=5.0):\n"
+        "    sys.stdout.write('LOCKED\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stdin.readline()\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(BUILD_SCRIPT), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+        with pytest.raises(TimeoutError, match="Timed out waiting for lock"):
+            with br._exclusive_file_lock(lock_path, timeout_s=0.15):
+                pass
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.stdin.close()
+        assert holder.wait(timeout=5) == 0
+
 

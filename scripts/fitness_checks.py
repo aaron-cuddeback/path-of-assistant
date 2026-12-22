@@ -415,7 +415,7 @@ _MASK_EXIT_RE = re.compile(
 )
 _SEMI_EXIT_ZERO_RE = re.compile(r";\s*exit\s+[\"']?0+[\"']?\s*;?\s*$")
 _VERIFY_KW_RE = re.compile(
-    r"\b(?:pytest|npm\s+(?:test|run\s+build)|test:mutate|fitness_checks\.py|gen_reference\.py|"
+    r"\b(?:pytest|py\.test|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|fitness_checks\.py|gen_reference\.py|"
     r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
 )
 _PIPE_VERIFY_RE = re.compile(
@@ -1430,6 +1430,18 @@ _BANNED_VERIFY_ENV_VARS = frozenset(
         "SHELLOPTS",
         "BASHOPTS",
         "PYTEST_ADDOPTS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_PAGER",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH_COMMAND",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EDITOR",
+        "PAGER",
     }
 )
 _ALLOWED_VERIFY_COMMANDS = frozenset(
@@ -1464,7 +1476,6 @@ _ALLOWED_VERIFY_COMMANDS = frozenset(
         "head",
         "tail",
         "grep",
-        "rg",
         "sort",
         "uniq",
         "wc",
@@ -1472,7 +1483,6 @@ _ALLOWED_VERIFY_COMMANDS = frozenset(
         "basename",
         "which",
         "git",
-        "java",
         "write-host",
         "get-command",
         "test-path",
@@ -1659,12 +1669,22 @@ def _check_allowed_verify_stage(stage: str, *, is_pwsh: bool, in_case_pattern: b
                 return err
         return None
     if cmd_base == "git":
+        subcmd: str | None = None
         for arg in rem[1:]:
-            if arg in ("-c", "--config-env") or arg.startswith("--config-env="):
-                return "disallowed 'git -c/--config-env' on verification step"
+            if arg in ("-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix") or arg.startswith(
+                ("--config-env=", "--exec-path=", "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=")
+            ):
+                return f"disallowed git flag '{arg}' on verification step"
             if not arg.startswith("-"):
+                subcmd = arg
                 break
+        if subcmd not in ("diff", "ls-files", "status", "rev-parse"):
+            return f"disallowed git subcommand '{subcmd or ''}' on verification step"
         return None
+    if cmd_base == "java":
+        if rem[1:] in (["-version"], ["--version"]):
+            return None
+        return "disallowed java invocation on verification step (only '-version'/'--version' allowed)"
     if cmd_base in ("pytest", "py.test"):
         return None
     if _PYTHON_BIN_RE.match(cmd_base) or cmd_base == "py":
@@ -1959,7 +1979,11 @@ def _check_f11_script_body(
 ) -> str | None:
     if depth > _MAX_SHELL_DEPTH:
         return None
-    is_verify_block = outer_verify or bool(_VERIFY_KW_RE.search(script))
+    is_verify_block = (
+        outer_verify
+        or bool(_VERIFY_KW_RE.search(script))
+        or _script_has_verify(script, depth, is_pwsh=is_pwsh)
+    )
     if depth == 0:
         for pytest_args in _scan_shell_script_for_pytest(script, 0):
             if not _has_pytest_rs_flag(pytest_args):

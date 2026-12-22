@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import io
 import os
 import posixpath
@@ -474,7 +475,17 @@ def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[
         else:
             import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+                    time.sleep(0.02)
             try:
                 yield
             finally:
@@ -505,6 +516,8 @@ def create_zip(stage_dir: Path) -> Path:
                     info.external_attr = (mode & 0xFFFF) << 16
                     zf.writestr(info, _file_bytes_for_archive(f))
             verify_archive(tmp_path)
+            if sys.platform != "win32":
+                os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, zip_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -540,6 +553,8 @@ def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
                     info.gname = ""
                     tf.addfile(info, io.BytesIO(data))
             verify_archive(tmp_path)
+            if sys.platform != "win32":
+                os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, tar_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
