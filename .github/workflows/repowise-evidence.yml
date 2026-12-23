@@ -35,16 +35,47 @@ jobs:
           cache: "pip"
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install hash-locked runtime dependencies and test runner
+      - name: Install hash-locked runtime dependencies, profilers, and test runner
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/hyperfine-bin"
+          case "$(uname -m)" in
+            x86_64)
+              hf_arch="x86_64-unknown-linux-musl"
+              hf_sha="825287143f397774093539ca2458854ab3735c0e8a1aaf075c22edce7d261556"
+              ;;
+            aarch64|arm64)
+              hf_arch="aarch64-unknown-linux-gnu"
+              hf_sha="7f9c0522e1acf869e0558e085c43f2cea3e30e4f7a4b7bc3d5540cbdee7b4273"
+              ;;
+            *)
+              echo "unsupported architecture for hyperfine: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-${hf_arch}.tar.gz" \
+            -o "${RUNNER_TEMP}/hyperfine.tar.gz"
+          printf '%s  %s\n' "$hf_sha" "${RUNNER_TEMP}/hyperfine.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/hyperfine.tar.gz" -C "${RUNNER_TEMP}/hyperfine-bin" --strip-components=1
+          rm -f "${RUNNER_TEMP}/hyperfine.tar.gz"
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1
+          cat > "${RUNNER_TEMP}/pyspy-req.txt" <<'REQ'
+          py-spy==0.4.1 \
+              --hash=sha256:6a80ec05eb8a6883863a367c6a4d4f2d57de68466f7956b6367d4edd5c61bb29 \
+              --hash=sha256:ee776b9d512a011d1ad3907ed53ae32ce2f3d9ff3e1782236554e22103b5c084 \
+              --hash=sha256:e53aa53daa2e47c2eef97dd2455b47bb3a7e7f962796a86cc3e7dbde8e6f4db4
+          REQ
+          python -m venv "${RUNNER_TEMP}/pyspy-venv"
+          "${RUNNER_TEMP}/pyspy-venv/bin/pip" install --require-hashes -r "${RUNNER_TEMP}/pyspy-req.txt"
 
       - name: Enable unprivileged user namespaces for sandbox tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Profile offline poe2_tool.py tree-search CLI and capture backend JUnit timings
+      - name: Profile passive tree search, benchmark CLI, and capture backend JUnit timings
         id: collect
         env:
           OUT_DIR: ${{ runner.temp }}/repowise-evidence
@@ -52,54 +83,87 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$OUT_DIR"
-          TREE_OUT="${RUNNER_TEMP}/poe2-tree-search.json"
-          PYTHONPATH=backend python -s - \
-            "${OUT_DIR}/poe2-tool-tree-search.prof" \
-            "$TREE_OUT" \
-            backend/scripts/poe2_tool.py \
-            tree-search --query Life --class-origin Ranger --limit 25 <<'PY'
-          import contextlib
-          import cProfile
+          DRIVER_PY="${RUNNER_TEMP}/poe2-tree-driver.py"
+          DRIVER_STATUS="${RUNNER_TEMP}/poe2-tree-driver.status"
+          cat > "$DRIVER_PY" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "backend")
+          from app.passive_tree import get_passive_tree
+
+          queries = [
+              "Life",
+              "Mana",
+              "Attack",
+              "Spell",
+              "Chaos",
+              "Fire",
+              "Cold",
+              "Lightning",
+              "Armour",
+              "Evasion",
+          ]
+          tree = get_passive_tree()
+          for _ in range(120):
+              for q in queries:
+                  res = tree.search_nodes(query=q, class_origin="Ranger", limit=25)
+                  if not res or (isinstance(res, dict) and res.get("error")):
+                      raise SystemExit(f"search_nodes failed for {q!r}: {res!r}")
+
+          Path(os.environ["DRIVER_STATUS_FILE"]).write_text("0\n", encoding="utf-8")
+          PY
+          printf 'pending\n' > "$DRIVER_STATUS"
+          DRIVER_STATUS_FILE="$DRIVER_STATUS" "${RUNNER_TEMP}/pyspy-venv/bin/py-spy" record \
+            --rate 50 \
+            --format speedscope \
+            --output "${OUT_DIR}/poe2-passive-tree.speedscope.json" \
+            -- python -s "$DRIVER_PY"
+          python3 -s - "$DRIVER_STATUS" "${OUT_DIR}/poe2-passive-tree.speedscope.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          status_text = Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+          if status_text != "0":
+              raise SystemExit(f"driver did not exit cleanly: status={status_text!r}")
+          data = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          total_samples = sum(len(p.get("samples", [])) for p in data.get("profiles", []))
+          if total_samples < 100:
+              raise SystemExit(f"speedscope total_samples={total_samples} < 100")
+          print(f"speedscope verified: total_samples={total_samples}")
+          PY
+          BENCH_CMD_PY="${RUNNER_TEMP}/poe2-bench-cmd.py"
+          cat > "$BENCH_CMD_PY" <<'PY'
           import io
           import json
           import runpy
           import sys
-          from pathlib import Path
+          from contextlib import redirect_stdout
 
-          out_prof, out_json, script, *args = sys.argv[1:]
-          sys.argv = [script, *args]
-          sys.path.insert(0, str(Path(script).resolve().parent))
+          sys.path.insert(0, "backend")
+          sys.argv = [
+              "backend/scripts/poe2_tool.py",
+              "tree-search",
+              "--query",
+              "Life",
+              "--class-origin",
+              "Ranger",
+              "--limit",
+              "25",
+          ]
           buf = io.StringIO()
-          prof = cProfile.Profile()
-          exit_code = 0
-          try:
-              prof.enable()
-              try:
-                  with contextlib.redirect_stdout(buf):
-                      runpy.run_path(script, run_name="__main__")
-              except SystemExit as exc:
-                  code = exc.code
-                  if code is None:
-                      exit_code = 0
-                  elif isinstance(code, int):
-                      exit_code = code
-                  else:
-                      sys.stderr.write(f"{code}\n")
-                      exit_code = 1
-          finally:
-              prof.disable()
-          if exit_code != 0:
-              raise SystemExit(exit_code)
-          raw = buf.getvalue()
-          payload = json.loads(raw)
-          if isinstance(payload, dict) and payload.get("error"):
-              raise SystemExit(f"poe2_tool returned error payload: {payload!r}")
-          if not payload:
-              raise SystemExit("poe2_tool returned empty payload")
-          Path(out_json).write_text(raw, encoding="utf-8")
-          prof.dump_stats(out_prof)
+          with redirect_stdout(buf):
+              runpy.run_path("backend/scripts/poe2_tool.py", run_name="__main__")
+          payload = json.loads(buf.getvalue())
+          if not payload or (isinstance(payload, dict) and payload.get("error")):
+              raise SystemExit(f"poe2_tool tree-search returned error or empty output: {payload!r}")
           PY
-          python -m pytest -q -rs --junitxml="${OUT_DIR}/junit-backend.xml" backend/tests
+          "${RUNNER_TEMP}/hyperfine-bin/hyperfine" --warmup 1 --runs 7 --command-name poe2-tree-search \
+            --export-json "${OUT_DIR}/poe2-cli-hyperfine.json" \
+            "python -s ${BENCH_CMD_PY}"
+          PYTHONPATH=backend python -m pytest -q -rs --junitxml="${OUT_DIR}/junit-backend.xml" backend/tests
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
       - name: Upload evidence artifact
@@ -116,7 +180,7 @@ jobs:
     permissions:
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Download evidence artifact
         # tag v8.0.2 commit 9000827ccba6bdab643e8b6fd33ac0654aef8333 verified against actions/download-artifact
@@ -138,20 +202,15 @@ jobs:
           HDR_FILE="$(mktemp "${RUNNER_TEMP}/rw-hdr.XXXXXX")"
           RESP_FILE="$(mktemp "${RUNNER_TEMP}/rw-resp.XXXXXX")"
           trap 'rm -f "$HDR_FILE" "$RESP_FILE"' EXIT
-          python3 -s - "$OUT_DIR" "$HDR_FILE" "$WORKSPACE_DIR" <<'PY'
-          import json
-          import os
+          python3 -s - "$OUT_DIR" "$WORKSPACE_DIR" <<'PY'
           import sys
-          import urllib.parse
-          import urllib.request
           from pathlib import Path
 
           out_dir = Path(sys.argv[1])
-          hdr_file = Path(sys.argv[2])
-          workspace_dir = sys.argv[3]
+          workspace_dir = sys.argv[2]
           if not workspace_dir.startswith("/"):
               raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
-          allowed = {"poe2-tool-tree-search.prof", "junit-backend.xml"}
+          allowed = {"poe2-passive-tree.speedscope.json", "poe2-cli-hyperfine.json", "junit-backend.xml"}
           total = 0
           entries = sorted(out_dir.iterdir())
           if {e.name for e in entries} != allowed:
@@ -165,7 +224,17 @@ jobs:
               total += size
           if total > 64 * 1024 * 1024:
               raise SystemExit(f"total evidence payload exceeds 64 MiB: {total}")
+          PY
+          mint_oidc_header() {
+            python3 -s - "$HDR_FILE" <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
 
+          hdr_file = Path(sys.argv[1])
           req_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
           req_bearer = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
           parsed = urllib.parse.urlsplit(req_url)
@@ -183,11 +252,15 @@ jobs:
           print(f"::add-mask::{jwt_val}", flush=True)
           hdr_file.write_text(f"Authorization: Bearer {jwt_val}\n", encoding="utf-8")
           PY
+          }
+          LAST_STALE="false"
           upload_one() {
             local workload="$1"
             local ev_class="$2"
             local fmt="$3"
             local ev_file="$4"
+            shift 4
+            mint_oidc_header
             local http_code
             http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
               -o "$RESP_FILE" -w '%{http_code}' \
@@ -200,13 +273,55 @@ jobs:
               -F "environment=linux-ci" \
               -F "input_format=${fmt}" \
               -F "checkout_root=${WORKSPACE_DIR}" \
-              -F "evidence=@${ev_file}")"
+              -F "evidence=@${ev_file}" \
+              "$@")"
             head -c 4096 "$RESP_FILE"
             printf '\n'
             if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
               echo "Repowise evidence upload (${workload}) failed with HTTP ${http_code}" >&2
               exit 1
             fi
+            LAST_STALE="$(python3 -s - "$RESP_FILE" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          try:
+              data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              print("false")
+          else:
+              res_obj = data.get("result") if isinstance(data, dict) else None
+              is_stale = isinstance(data, dict) and (
+                  data.get("stale") is True or (isinstance(res_obj, dict) and res_obj.get("stale") is True)
+              )
+              print("true" if is_stale else "false")
+          PY
+          )"
           }
-          upload_one "poe2-tool-tree-search" "entry_point" "pstats" "${OUT_DIR}/poe2-tool-tree-search.prof"
-          upload_one "pytest-backend" "unit_test" "junit" "${OUT_DIR}/junit-backend.xml"
+          MAX_RETRIES=5
+          RETRY_SLEEP=30
+          for attempt in $(seq 0 "$MAX_RETRIES"); do
+            ANY_STALE="false"
+            upload_one "poe2-passive-tree" "entry_point" "speedscope" "${OUT_DIR}/poe2-passive-tree.speedscope.json" -F "value_kind=cpu"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            upload_one "poe2-cli-hyperfine" "benchmark" "hyperfine" "${OUT_DIR}/poe2-cli-hyperfine.json"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            upload_one "pytest-backend" "unit_test" "junit" "${OUT_DIR}/junit-backend.xml"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            if [[ "$ANY_STALE" != "true" ]]; then
+              break
+            fi
+            if [[ "$attempt" -lt "$MAX_RETRIES" ]]; then
+              echo "Repowise reported stale=true (attempt $((attempt + 1))/$((MAX_RETRIES + 1))); sleeping ${RETRY_SLEEP}s before retry..."
+              sleep "$RETRY_SLEEP"
+            else
+              echo "Repowise still reported stale=true after ${MAX_RETRIES} retries; proceeding without failing advisory job." >&2
+            fi
+          done

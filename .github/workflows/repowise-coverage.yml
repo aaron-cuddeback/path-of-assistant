@@ -66,22 +66,67 @@ jobs:
         id: collect
         env:
           COV_DATA_DIR: ${{ runner.temp }}/repowise-cov-data
-          COVERAGE_CORE: sysmon
+          EVENT_NAME: ${{ github.event_name }}
           OUT_DIR: ${{ runner.temp }}/repowise-coverage
         run: |
           set -euo pipefail
           mkdir -p "$COV_DATA_DIR" "$OUT_DIR"
           export COVERAGE_FILE="${COV_DATA_DIR}/.coverage"
-          python -m coverage run --parallel-mode \
-            --source=backend,scripts \
-            --omit='backend/tests/*' \
-            -m pytest -q -rs backend/tests
-          python -m coverage run --parallel-mode \
-            --source=backend,scripts \
-            --omit='backend/tests/*' \
-            -m pytest -q -rs tests/security tests/characterization tests/differential tests/ci
-          python -m coverage combine
-          python -m coverage xml -o "${OUT_DIR}/coverage.xml"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            mkdir -p "${COV_DATA_DIR}/pyplugin"
+            cat > "${COV_DATA_DIR}/pyplugin/_rw_ctx_plugin.py" <<'PY'
+          import os
+          from pathlib import Path
+          import coverage
+
+          _ROOT = Path(os.environ["RW_REPO_ROOT"]).resolve()
+
+          def pytest_runtest_protocol(item, nextitem):
+              cov = coverage.Coverage.current()
+              if cov is not None:
+                  raw_path, _, rest = item.nodeid.partition("::")
+                  try:
+                      rel = (Path(item.config.rootpath) / raw_path).resolve().relative_to(_ROOT).as_posix()
+                  except ValueError:
+                      rel = raw_path
+                  nodeid = f"{rel}::{rest}" if rest else rel
+                  cov.switch_context(f"{nodeid}|run")
+              return None
+          PY
+            cat > "${COV_DATA_DIR}/.coveragerc" <<'INI'
+          [run]
+          relative_files = true
+          parallel = true
+          source =
+              backend
+              scripts
+          omit =
+              backend/tests/*
+              tests/*
+          INI
+            export COVERAGE_CORE=ctrace
+            export RW_REPO_ROOT="${PWD}"
+            export PYTHONPATH="${COV_DATA_DIR}/pyplugin${PYTHONPATH:+:${PYTHONPATH}}"
+            python -m coverage run --rcfile="${COV_DATA_DIR}/.coveragerc" \
+              -m pytest -q -rs -p _rw_ctx_plugin backend/tests
+            python -m coverage run --rcfile="${COV_DATA_DIR}/.coveragerc" \
+              -m pytest -q -rs -p _rw_ctx_plugin tests/security tests/characterization tests/differential tests/ci
+            python -m coverage combine --rcfile="${COV_DATA_DIR}/.coveragerc"
+            python -m coverage xml --rcfile="${COV_DATA_DIR}/.coveragerc" -o "${OUT_DIR}/coverage.xml"
+            cp "${COV_DATA_DIR}/.coverage" "${OUT_DIR}/coverage-contexts.sqlite"
+          else
+            export COVERAGE_CORE=sysmon
+            python -m coverage run --parallel-mode \
+              --source=backend,scripts \
+              --omit='backend/tests/*' \
+              -m pytest -q -rs backend/tests
+            python -m coverage run --parallel-mode \
+              --source=backend,scripts \
+              --omit='backend/tests/*' \
+              -m pytest -q -rs tests/security tests/characterization tests/differential tests/ci
+            python -m coverage combine
+            python -m coverage xml -o "${OUT_DIR}/coverage.xml"
+          fi
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
       - name: Upload coverage artifact
@@ -138,6 +183,8 @@ jobs:
           if not workspace_dir.startswith("/"):
               raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
           allowed = {"coverage.xml"}
+          if os.environ.get("EVENT_NAME") == "push":
+              allowed.add("coverage-contexts.sqlite")
           total = 0
           entries = sorted(out_dir.iterdir())
           if not entries:
@@ -179,6 +226,9 @@ jobs:
           )
           if [[ -n "${PR_NUMBER}" ]]; then
             FORM_ARGS+=(-F "pr_number=${PR_NUMBER}")
+          fi
+          if [[ -f "${OUT_DIR}/coverage-contexts.sqlite" ]]; then
+            FORM_ARGS+=(-F "report=@${OUT_DIR}/coverage-contexts.sqlite;filename=.coverage")
           fi
           HTTP_CODE="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
             -o "$RESP_FILE" -w '%{http_code}' \
