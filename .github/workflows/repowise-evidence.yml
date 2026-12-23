@@ -40,8 +40,27 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hyperfine
+          mkdir -p "${RUNNER_TEMP}/hyperfine-bin"
+          case "$(uname -m)" in
+            x86_64)
+              hf_arch="x86_64-unknown-linux-musl"
+              hf_sha="825287143f397774093539ca2458854ab3735c0e8a1aaf075c22edce7d261556"
+              ;;
+            aarch64|arm64)
+              hf_arch="aarch64-unknown-linux-gnu"
+              hf_sha="7f9c0522e1acf869e0558e085c43f2cea3e30e4f7a4b7bc3d5540cbdee7b4273"
+              ;;
+            *)
+              echo "unsupported architecture for hyperfine: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-${hf_arch}.tar.gz" \
+            -o "${RUNNER_TEMP}/hyperfine.tar.gz"
+          printf '%s  %s\n' "$hf_sha" "${RUNNER_TEMP}/hyperfine.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/hyperfine.tar.gz" -C "${RUNNER_TEMP}/hyperfine-bin" --strip-components=1
+          rm -f "${RUNNER_TEMP}/hyperfine.tar.gz"
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1
           cat > "${RUNNER_TEMP}/pyspy-req.txt" <<'REQ'
@@ -115,9 +134,35 @@ jobs:
               raise SystemExit(f"speedscope total_samples={total_samples} < 100")
           print(f"speedscope verified: total_samples={total_samples}")
           PY
-          hyperfine --warmup 1 --runs 7 --command-name poe2-tree-search \
+          BENCH_CMD_PY="${RUNNER_TEMP}/poe2-bench-cmd.py"
+          cat > "$BENCH_CMD_PY" <<'PY'
+          import io
+          import json
+          import runpy
+          import sys
+          from contextlib import redirect_stdout
+
+          sys.path.insert(0, "backend")
+          sys.argv = [
+              "backend/scripts/poe2_tool.py",
+              "tree-search",
+              "--query",
+              "Life",
+              "--class-origin",
+              "Ranger",
+              "--limit",
+              "25",
+          ]
+          buf = io.StringIO()
+          with redirect_stdout(buf):
+              runpy.run_path("backend/scripts/poe2_tool.py", run_name="__main__")
+          payload = json.loads(buf.getvalue())
+          if not payload or (isinstance(payload, dict) and payload.get("error")):
+              raise SystemExit(f"poe2_tool tree-search returned error or empty output: {payload!r}")
+          PY
+          "${RUNNER_TEMP}/hyperfine-bin/hyperfine" --warmup 1 --runs 7 --command-name poe2-tree-search \
             --export-json "${OUT_DIR}/poe2-cli-hyperfine.json" \
-            "PYTHONPATH=backend python -s backend/scripts/poe2_tool.py tree-search --query Life --class-origin Ranger --limit 25"
+            "python -s ${BENCH_CMD_PY}"
           PYTHONPATH=backend python -m pytest -q -rs --junitxml="${OUT_DIR}/junit-backend.xml" backend/tests
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
@@ -215,6 +260,7 @@ jobs:
             local fmt="$3"
             local ev_file="$4"
             shift 4
+            mint_oidc_header
             local http_code
             http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
               -o "$RESP_FILE" -w '%{http_code}' \
@@ -256,7 +302,6 @@ jobs:
           MAX_RETRIES=5
           RETRY_SLEEP=30
           for attempt in $(seq 0 "$MAX_RETRIES"); do
-            mint_oidc_header
             ANY_STALE="false"
             upload_one "poe2-passive-tree" "entry_point" "speedscope" "${OUT_DIR}/poe2-passive-tree.speedscope.json" -F "value_kind=cpu"
             if [[ "$LAST_STALE" == "true" ]]; then
