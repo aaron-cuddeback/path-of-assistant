@@ -5,13 +5,13 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `251`.
+Total tracked files `253`.
 
 | Area | Files |
 | --- | ---: |
 | `(root)` | 21 |
 | `.agents` | 7 |
-| `.github` | 9 |
+| `.github` | 11 |
 | `.quarantine` | 4 |
 | `assets` | 6 |
 | `backend` | 103 |
