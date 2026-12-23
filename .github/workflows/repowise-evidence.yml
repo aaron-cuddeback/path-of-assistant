@@ -44,16 +44,61 @@ jobs:
       - name: Enable unprivileged user namespaces for sandbox tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Profile offline poe2_tool.py CLI and capture backend JUnit timings
+      - name: Profile offline poe2_tool.py tree-search CLI and capture backend JUnit timings
         id: collect
         env:
           OUT_DIR: ${{ runner.temp }}/repowise-evidence
+          RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
           mkdir -p "$OUT_DIR"
-          PYTHONPATH=backend python -s -m cProfile \
-            -o "${OUT_DIR}/poe2-tool-items.prof" \
-            backend/scripts/poe2_tool.py items --rarity Unique
+          TREE_OUT="${RUNNER_TEMP}/poe2-tree-search.json"
+          PYTHONPATH=backend python -s - \
+            "${OUT_DIR}/poe2-tool-tree-search.prof" \
+            "$TREE_OUT" \
+            backend/scripts/poe2_tool.py \
+            tree-search --query Life --class-origin Ranger --limit 25 <<'PY'
+          import contextlib
+          import cProfile
+          import io
+          import json
+          import runpy
+          import sys
+          from pathlib import Path
+
+          out_prof, out_json, script, *args = sys.argv[1:]
+          sys.argv = [script, *args]
+          sys.path.insert(0, str(Path(script).resolve().parent))
+          buf = io.StringIO()
+          prof = cProfile.Profile()
+          exit_code = 0
+          try:
+              prof.enable()
+              try:
+                  with contextlib.redirect_stdout(buf):
+                      runpy.run_path(script, run_name="__main__")
+              except SystemExit as exc:
+                  code = exc.code
+                  if code is None:
+                      exit_code = 0
+                  elif isinstance(code, int):
+                      exit_code = code
+                  else:
+                      sys.stderr.write(f"{code}\n")
+                      exit_code = 1
+          finally:
+              prof.disable()
+          if exit_code != 0:
+              raise SystemExit(exit_code)
+          raw = buf.getvalue()
+          payload = json.loads(raw)
+          if isinstance(payload, dict) and payload.get("error"):
+              raise SystemExit(f"poe2_tool returned error payload: {payload!r}")
+          if not payload:
+              raise SystemExit("poe2_tool returned empty payload")
+          Path(out_json).write_text(raw, encoding="utf-8")
+          prof.dump_stats(out_prof)
+          PY
           python -m pytest -q -rs --junitxml="${OUT_DIR}/junit-backend.xml" backend/tests
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
@@ -106,7 +151,7 @@ jobs:
           workspace_dir = sys.argv[3]
           if not workspace_dir.startswith("/"):
               raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
-          allowed = {"poe2-tool-items.prof", "junit-backend.xml"}
+          allowed = {"poe2-tool-tree-search.prof", "junit-backend.xml"}
           total = 0
           entries = sorted(out_dir.iterdir())
           if {e.name for e in entries} != allowed:
@@ -163,5 +208,5 @@ jobs:
               exit 1
             fi
           }
-          upload_one "poe2-tool-items" "entry_point" "pstats" "${OUT_DIR}/poe2-tool-items.prof"
+          upload_one "poe2-tool-tree-search" "entry_point" "pstats" "${OUT_DIR}/poe2-tool-tree-search.prof"
           upload_one "pytest-backend" "unit_test" "junit" "${OUT_DIR}/junit-backend.xml"

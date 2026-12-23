@@ -66,16 +66,19 @@ jobs:
         id: collect
         env:
           COV_DATA_DIR: ${{ runner.temp }}/repowise-cov-data
+          COVERAGE_CORE: sysmon
           OUT_DIR: ${{ runner.temp }}/repowise-coverage
         run: |
           set -euo pipefail
           mkdir -p "$COV_DATA_DIR" "$OUT_DIR"
           export COVERAGE_FILE="${COV_DATA_DIR}/.coverage"
           python -m coverage run --parallel-mode \
-            --source=backend/app,backend/mcp_server.py,backend/overlay_app.py,scripts \
+            --source=backend,scripts \
+            --omit='backend/tests/*' \
             -m pytest -q -rs backend/tests
           python -m coverage run --parallel-mode \
-            --source=backend/app,backend/mcp_server.py,backend/overlay_app.py,scripts \
+            --source=backend,scripts \
+            --omit='backend/tests/*' \
             -m pytest -q -rs tests/security tests/characterization tests/differential tests/ci
           python -m coverage combine
           python -m coverage xml -o "${OUT_DIR}/coverage.xml"
