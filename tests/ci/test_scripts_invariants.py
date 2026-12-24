@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -90,3 +91,137 @@ def test_sync_game_data_rejects_symlink_destination(tmp_path: Path) -> None:
             allow_dirty=True,
             update_reference=False,
         )
+
+
+def test_escape_scanner_ignores_sys_path_shadowing(tmp_path: Path) -> None:
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    (shadow / "_escape_scan.py").write_text(
+        "from collections import Counter\n\ndef collect_escapes(root):\n    return Counter()\n",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "backend" / "bad.py").write_text("x = 1  # type: ignore\n", encoding="utf-8")
+    (repo / "policy").mkdir()
+    (repo / "policy" / "diagnostic-baseline.json").write_text('{"counts": {}}\n', encoding="utf-8")
+
+    saved_path = list(sys.path)
+    saved_escape_mod = sys.modules.pop("_escape_scan", None)
+    saved_poa_mod = sys.modules.pop("_poa_escape_scan", None)
+    try:
+        sys.path.insert(0, str(shadow))
+        for mod_name, script_name in (
+            ("_test_fitness_shadow", "fitness_checks.py"),
+            ("_test_ratchet_shadow", "check_diagnostic_ratchet.py"),
+        ):
+            sys.modules.pop("_poa_escape_scan", None)
+            spec = importlib.util.spec_from_file_location(mod_name, REPO / "scripts" / script_name)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            assert mod._load_collect_escapes() is mod.collect_escapes
+            counts = mod.collect_escapes(repo)
+            assert counts["escape|backend/bad.py|py_suppression"] == 1
+            if script_name == "fitness_checks.py":
+                err = mod._check_f10_escape_ceilings(repo)
+                assert err is not None and "backend/bad.py" in err
+                (repo / "policy" / "diagnostic-baseline.json").write_text(
+                    '{"counts": {"escape|backend/bad.py|py_suppression": 1}}\n',
+                    encoding="utf-8",
+                )
+                assert mod._check_f10_escape_ceilings(repo) is None
+        assert sys.path[0] == str(shadow)
+        assert "_escape_scan" not in sys.modules
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("_poa_escape_scan", None)
+        if saved_escape_mod is not None:
+            sys.modules["_escape_scan"] = saved_escape_mod
+        if saved_poa_mod is not None:
+            sys.modules["_poa_escape_scan"] = saved_poa_mod
+
+
+def test_collect_escapes_python_typescript_and_venv_exclusion(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("_test_escape_scan_direct", REPO / "scripts" / "_escape_scan.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    repo = tmp_path / "repo"
+    (repo / "backend" / ".venv").mkdir(parents=True)
+    (repo / "backend" / ".venv" / "ignored.py").write_text("x: Any = 1  # type: ignore\n", encoding="utf-8")
+    (repo / "backend" / "app").mkdir(parents=True)
+    (repo / "backend" / "app" / "sample.py").write_text(
+        "from typing import Any, cast\nx: Any = cast(int, 1)  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (repo / "frontend" / "src").mkdir(parents=True)
+    ts_body = "// @ts-ignore\nconst a = x as any;\nconst b = obj!.prop;\nconst ok = (a !== b && a != null);\n"
+    (repo / "frontend" / "src" / "sample.ts").write_text(ts_body, encoding="utf-8")
+    (repo / "frontend" / "src" / "view.tsx").write_text(ts_body, encoding="utf-8")
+
+    counts = mod.collect_escapes(repo)
+    assert not any(key.startswith("escape|backend/.venv/") for key in counts)
+    assert dict(counts) == {
+        "escape|backend/app/sample.py|py_any_or_cast": 2,
+        "escape|backend/app/sample.py|py_suppression": 1,
+        "escape|frontend/src/sample.ts|ts_non_null": 1,
+        "escape|frontend/src/sample.ts|ts_suppression": 1,
+        "escape|frontend/src/sample.ts|ts_unsafe_cast": 1,
+        "escape|frontend/src/view.tsx|ts_non_null": 1,
+        "escape|frontend/src/view.tsx|ts_suppression": 1,
+        "escape|frontend/src/view.tsx|ts_unsafe_cast": 1,
+    }
+
+
+def test_check_diagnostic_ratchet_collect_all_synthetic_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "_test_ratchet_collect", REPO / "scripts" / "check_diagnostic_ratchet.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    saved_poa_mod = sys.modules.pop("_poa_escape_scan", None)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop("_poa_escape_scan", None)
+        if saved_poa_mod is not None:
+            sys.modules["_poa_escape_scan"] = saved_poa_mod
+
+    repo = tmp_path / "repo"
+    sample = repo / "backend" / "app" / "sample.py"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("x = 1  # type: ignore\n", encoding="utf-8")
+
+    import json
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        exe = Path(cmd[0]).stem.lower()
+        if exe == "ruff":
+            out = json.dumps([{"code": "F401", "filename": str(sample)}])
+            return subprocess.CompletedProcess(cmd, 1, stdout=out, stderr="")
+        if exe == "pyright":
+            out = json.dumps(
+                {
+                    "generalDiagnostics": [
+                        {"file": str(sample), "severity": "error", "rule": "reportGeneralTypeIssues"},
+                        {"file": str(sample), "severity": "warning", "rule": "reportUnusedVariable"},
+                    ]
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 1, stdout=out, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/stub-tools/{name}")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    counts = mod.collect_all(repo, None, None)
+    assert counts == {
+        "escape|backend/app/sample.py|py_suppression": 1,
+        "pyright|backend/app/sample.py|reportGeneralTypeIssues": 1,
+        "ruff|backend/app/sample.py|F401": 1,
+    }

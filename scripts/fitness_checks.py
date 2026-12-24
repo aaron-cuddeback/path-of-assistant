@@ -1,9 +1,3 @@
-"""Fast (<2.0s) CI architectural fitness checks for path-of-assistant.
-
-Supports ``--root <path>`` so mutation tests can run every rule against detached
-``upstream-base`` (551689a) and single-file regression mutants.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -14,7 +8,26 @@ import re
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+
+
+def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
+    path = Path(__file__).resolve().with_name("_escape_scan.py")
+    existing = sys.modules.get("_poa_escape_scan")
+    existing_file = getattr(existing, "__file__", None)
+    if existing is not None and isinstance(existing_file, str) and Path(existing_file).resolve() == path:
+        return existing.collect_escapes
+    spec = importlib.util.spec_from_file_location("_poa_escape_scan", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.modules["_poa_escape_scan"] = mod
+    return mod.collect_escapes
+
+
+collect_escapes = _load_collect_escapes()
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -36,12 +49,6 @@ BIDI_CHARS_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 TEXT_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".mjs", ".lua", ".sh", ".ps1", ".yml", ".yaml", ".json", ".iss"})
 SKIP_DIRS = frozenset({".git", "node_modules", ".next", "out", ".venv", "__pycache__", ".quarantine", "dist"})
 
-PY_SUP_RE = re.compile(r"#\s*(?:type:\s*ignore|noqa)\b")
-PY_ANY_RE = re.compile(r"(?::\s*Any\b|->\s*Any\b|\bcast\s*\()")
-TS_SUP_RE = re.compile(r"@ts-ignore|@ts-expect-error|eslint-disable")
-TS_CAST_RE = re.compile(r"\bas any\b|\bas unknown as\b")
-TS_NN_RE = re.compile(r"[A-Za-z0-9_\)\]][!][.\[]")
-
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
@@ -58,7 +65,6 @@ def _check_f01_routes_auth(root: Path) -> str | None:
     if "install_security_middleware(" not in main_src:
         return "main.py does not call install_security_middleware()"
 
-    # Verify middleware registration order in AST: LocalhostSecurityMiddleware must be added LAST (outermost).
     guard_tree = ast.parse(_read(guard_py), filename=str(guard_py))
     cors_line = -1
     local_line = -1
@@ -214,8 +220,6 @@ def _check_f07_trojan_source_bidi(root: Path) -> str | None:
             rel = p.relative_to(root).as_posix()
             if rel.startswith("backend/data/") and rel.endswith(".json"):
                 continue
-            if rel == "scripts/fitness_checks.py":
-                continue
             if BIDI_CHARS_RE.search(_read(p)):
                 return f"Trojan Source bidi control character found in {rel}"
     return None
@@ -251,7 +255,6 @@ def _check_f08_release_exclusions(root: Path) -> str | None:
             return f"{wf_rel} contains inline zipfile.ZipFile check; use 'python installer/build_release.py --verify-archive'"
         if 'test ! -e "$TMP_CHECK/PathOfAssistant/.quarantine"' in wf_text:
             return f"{wf_rel} contains inline tar exclusion checks; use 'python installer/build_release.py --verify-archive'"
-    # Dynamically verify _should_include_tracked on HEAD (when backend/app/updater.py is loadable).
     spec = importlib.util.spec_from_file_location("_poa_build_release_check", build_py)
     if spec is None or spec.loader is None:
         return "could not load installer/build_release.py"
@@ -374,30 +377,7 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     if not baseline_path.is_file():
         return "missing policy/diagnostic-baseline.json"
     baseline = json.loads(_read(baseline_path)).get("counts", {})
-    counts: Counter[str] = Counter()
-    backend_dir = root / "backend"
-    if backend_dir.is_dir():
-        for p in sorted(backend_dir.rglob("*.py")):
-            if ".venv" in p.parts:
-                continue
-            rel = p.relative_to(root).as_posix()
-            for line in _read(p).splitlines():
-                for _ in PY_SUP_RE.findall(line):
-                    counts[f"escape|{rel}|py_suppression"] += 1
-                for _ in PY_ANY_RE.findall(line):
-                    counts[f"escape|{rel}|py_any_or_cast"] += 1
-    fe_src = root / "frontend" / "src"
-    if fe_src.is_dir():
-        for p in sorted(list(fe_src.rglob("*.ts")) + list(fe_src.rglob("*.tsx"))):
-            rel = p.relative_to(root).as_posix()
-            for line in _read(p).splitlines():
-                if TS_SUP_RE.search(line):
-                    counts[f"escape|{rel}|ts_suppression"] += 1
-                if TS_CAST_RE.search(line):
-                    counts[f"escape|{rel}|ts_unsafe_cast"] += 1
-                cleaned = line.replace("!==", "").replace("!=", "")
-                if TS_NN_RE.search(cleaned):
-                    counts[f"escape|{rel}|ts_non_null"] += 1
+    counts = collect_escapes(root)
     for key, val in sorted(counts.items()):
         limit = int(baseline.get(key, 0))
         if val > limit:

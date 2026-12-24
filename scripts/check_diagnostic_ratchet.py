@@ -1,28 +1,36 @@
-"""Diagnostic baseline ratchet for ruff, pyright, tsc, suppressions, and unsafe casts.
-
-Fails non-zero if any (tool, file, code) count exceeds policy/diagnostic-baseline.json
-or if a new diagnostic key appears. Supports --write-baseline and --check.
-"""
-
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import shutil
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+
+
+def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
+    path = Path(__file__).resolve().with_name("_escape_scan.py")
+    existing = sys.modules.get("_poa_escape_scan")
+    existing_file = getattr(existing, "__file__", None)
+    if existing is not None and isinstance(existing_file, str) and Path(existing_file).resolve() == path:
+        return existing.collect_escapes
+    spec = importlib.util.spec_from_file_location("_poa_escape_scan", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.modules["_poa_escape_scan"] = mod
+    return mod.collect_escapes
+
+
+collect_escapes = _load_collect_escapes()
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = ROOT / "policy" / "diagnostic-baseline.json"
-
-PY_SUP_RE = re.compile(r"#\s*(?:type:\s*ignore|noqa)\b")
-PY_ANY_RE = re.compile(r"(?::\s*Any\b|->\s*Any\b|\bcast\s*\()")
-TS_SUP_RE = re.compile(r"@ts-ignore|@ts-expect-error|eslint-disable")
-TS_CAST_RE = re.compile(r"\bas any\b|\bas unknown as\b")
-TS_NN_RE = re.compile(r"[A-Za-z0-9_\)\]][!][.\[]")
 
 
 def _rel(root: Path, raw_path: str) -> str:
@@ -102,39 +110,12 @@ def _collect_tsc(root: Path, frontend_dir: Path) -> Counter[str]:
     return counts
 
 
-def _collect_escapes(root: Path) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    py_files = sorted(p for p in (root / "backend").rglob("*.py") if ".venv" not in p.parts)
-    for p in py_files:
-        rel = p.relative_to(root).as_posix()
-        txt = p.read_text(encoding="utf-8", errors="ignore")
-        for line in txt.splitlines():
-            for _ in PY_SUP_RE.findall(line):
-                counts[f"escape|{rel}|py_suppression"] += 1
-            for _ in PY_ANY_RE.findall(line):
-                counts[f"escape|{rel}|py_any_or_cast"] += 1
-
-    ts_files = sorted(list((root / "frontend" / "src").rglob("*.ts")) + list((root / "frontend" / "src").rglob("*.tsx")))
-    for p in ts_files:
-        rel = p.relative_to(root).as_posix()
-        txt = p.read_text(encoding="utf-8", errors="ignore")
-        for line in txt.splitlines():
-            if TS_SUP_RE.search(line):
-                counts[f"escape|{rel}|ts_suppression"] += 1
-            if TS_CAST_RE.search(line):
-                counts[f"escape|{rel}|ts_unsafe_cast"] += 1
-            cleaned = line.replace("!==", "").replace("!=", "")
-            if TS_NN_RE.search(cleaned):
-                counts[f"escape|{rel}|ts_non_null"] += 1
-    return counts
-
-
 def collect_all(root: Path, explicit_python: str | None, frontend_dir: Path | None) -> dict[str, int]:
     merged: Counter[str] = Counter()
     merged.update(_collect_ruff(root, explicit_python))
     merged.update(_collect_pyright(root, explicit_python))
     merged.update(_collect_tsc(root, frontend_dir or (root / "frontend")))
-    merged.update(_collect_escapes(root))
+    merged.update(collect_escapes(root))
     return dict(sorted(merged.items()))
 
 
