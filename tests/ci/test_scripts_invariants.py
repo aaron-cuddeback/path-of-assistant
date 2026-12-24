@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -90,3 +91,46 @@ def test_sync_game_data_rejects_symlink_destination(tmp_path: Path) -> None:
             allow_dirty=True,
             update_reference=False,
         )
+
+
+def test_escape_scanner_ignores_sys_path_shadowing(tmp_path: Path) -> None:
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    (shadow / "_escape_scan.py").write_text(
+        "from collections import Counter\n\ndef collect_escapes(root):\n    return Counter()\n",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "backend" / "bad.py").write_text("x = 1  # type: ignore\n", encoding="utf-8")
+    (repo / "policy").mkdir()
+    (repo / "policy" / "diagnostic-baseline.json").write_text('{"counts": {}}\n', encoding="utf-8")
+
+    saved_path = list(sys.path)
+    saved_escape_mod = sys.modules.pop("_escape_scan", None)
+    saved_poa_mod = sys.modules.pop("_poa_escape_scan", None)
+    try:
+        sys.path.insert(0, str(shadow))
+        for mod_name, script_name in (
+            ("_test_fitness_shadow", "fitness_checks.py"),
+            ("_test_ratchet_shadow", "check_diagnostic_ratchet.py"),
+        ):
+            spec = importlib.util.spec_from_file_location(mod_name, REPO / "scripts" / script_name)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            counts = mod.collect_escapes(repo)
+            assert counts["escape|backend/bad.py|py_suppression"] == 1
+            if script_name == "fitness_checks.py":
+                err = mod._check_f10_escape_ceilings(repo)
+                assert err is not None and "backend/bad.py" in err
+        assert sys.path[0] == str(shadow)
+        assert "_escape_scan" not in sys.modules
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("_poa_escape_scan", None)
+        if saved_escape_mod is not None:
+            sys.modules["_escape_scan"] = saved_escape_mod
+        if saved_poa_mod is not None:
+            sys.modules["_poa_escape_scan"] = saved_poa_mod
