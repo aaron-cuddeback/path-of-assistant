@@ -77,6 +77,7 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F06_pob_sandbox_and_jail", "backend/app/pob_engine/capability_jail.lua", "break_dotdot"),
         ("F06_pob_sandbox_and_jail", "backend/app/pob_engine/capability_jail.lua", "drop_package_path"),
         ("F07_trojan_source_bidi", "backend/app/config.py", "inject_bidi"),
+        ("F07_trojan_source_bidi", "scripts/fitness_checks.py", "inject_bidi"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_quarantine"),
         ("F08_release_exclusions", "installer/build_release.py", "drop_tests_excl"),
         ("F08_release_exclusions", ".github/workflows/release.yml", "drop_release_verify_archive"),
@@ -176,3 +177,5 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"
     assert f"FAIL {expected_rule}" in out, f"Expected FAIL {expected_rule}, got:\n{out}"
+    if mutate_kind == "inject_bidi":
+        assert f"Trojan Source bidi control character found in {rel_path}" in out
