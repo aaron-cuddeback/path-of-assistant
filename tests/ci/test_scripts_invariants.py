@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -178,7 +176,9 @@ def test_collect_escapes_python_typescript_and_venv_exclusion(tmp_path: Path) ->
     }
 
 
-def test_check_diagnostic_ratchet_collect_all_synthetic_repo(tmp_path: Path) -> None:
+def test_check_diagnostic_ratchet_collect_all_synthetic_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     spec = importlib.util.spec_from_file_location(
         "_test_ratchet_collect", REPO / "scripts" / "check_diagnostic_ratchet.py"
     )
@@ -193,40 +193,35 @@ def test_check_diagnostic_ratchet_collect_all_synthetic_repo(tmp_path: Path) -> 
             sys.modules["_poa_escape_scan"] = saved_poa_mod
 
     repo = tmp_path / "repo"
-    (repo / "backend" / "app").mkdir(parents=True)
-    shutil.copy2(REPO / "backend" / "pyproject.toml", repo / "backend" / "pyproject.toml")
-    (repo / "backend" / "app" / "sample.py").write_text("x = 1  # type: ignore\n", encoding="utf-8")
+    sample = repo / "backend" / "app" / "sample.py"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("x = 1  # type: ignore\n", encoding="utf-8")
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    explicit_python = bin_dir / "python"
-    explicit_python.write_text("", encoding="utf-8")
+    import json
 
-    real_ruff = Path(sys.executable).with_name("ruff")
-    if not real_ruff.is_file():
-        which_ruff = shutil.which("ruff")
-        assert which_ruff is not None
-        real_ruff = Path(which_ruff)
-    (bin_dir / "ruff").symlink_to(real_ruff)
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        exe = Path(cmd[0]).stem.lower()
+        if exe == "ruff":
+            out = json.dumps([{"code": "F401", "filename": str(sample)}])
+            return subprocess.CompletedProcess(cmd, 1, stdout=out, stderr="")
+        if exe == "pyright":
+            out = json.dumps(
+                {
+                    "generalDiagnostics": [
+                        {"file": str(sample), "severity": "error", "rule": "reportGeneralTypeIssues"},
+                        {"file": str(sample), "severity": "warning", "rule": "reportUnusedVariable"},
+                    ]
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 1, stdout=out, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
 
-    fake_pyright = bin_dir / "pyright"
-    fake_pyright.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        "args = sys.argv[1:]\n"
-        "proj = pathlib.Path(args[args.index('--project') + 1])\n"
-        "sample = proj.parent / 'app' / 'sample.py'\n"
-        "print(json.dumps({'generalDiagnostics': ["
-        "{'file': str(sample), 'severity': 'error', 'rule': 'reportGeneralTypeIssues'},"
-        "{'file': str(sample), 'severity': 'warning', 'rule': 'reportUnusedVariable'}"
-        "]}))\n"
-        "raise SystemExit(1)\n",
-        encoding="utf-8",
-    )
-    fake_pyright.chmod(fake_pyright.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/stub-tools/{name}")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
 
-    counts = mod.collect_all(repo, str(explicit_python), None)
+    counts = mod.collect_all(repo, None, None)
     assert counts == {
         "escape|backend/app/sample.py|py_suppression": 1,
         "pyright|backend/app/sample.py|reportGeneralTypeIssues": 1,
+        "ruff|backend/app/sample.py|F401": 1,
     }
