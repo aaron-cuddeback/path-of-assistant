@@ -477,47 +477,44 @@ def _is_route_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-def _collect_loaded_names(tree: ast.Module, self_guarded: set[str]) -> set[str]:
-    loaded: set[str] = set()
-    aliases: list[tuple[str, str]] = []
-    stack: list[tuple[ast.AST, str | None]] = []
-    for stmt in tree.body:
-        guard = (
-            stmt.name
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in self_guarded
-            else None
-        )
-        stack.append((stmt, guard))
-    while stack:
-        node, guard = stack.pop()
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.id != guard:
-                loaded.add(node.id)
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
-            if node.attr != guard:
-                loaded.add(node.attr)
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name != "*" and alias.asname is not None:
-                    aliases.append((alias.name, alias.asname))
-        for child in ast.iter_child_nodes(node):
-            stack.append((child, guard))
-    for orig, asname in aliases:
-        if asname in loaded:
-            loaded.add(orig)
-    return loaded
+def _module_from_rel(rel: str) -> str:
+    if rel.startswith("backend/"):
+        rel = rel[len("backend/") :]
+    if rel.endswith("/__init__.py"):
+        rel = rel[: -len("/__init__.py")]
+    elif rel.endswith(".py"):
+        rel = rel[:-3]
+    return rel.replace("/", ".")
+
+
+def _resolve_import_from_module(cur_mod: str, is_pkg: bool, node: ast.ImportFrom) -> str:
+    base = node.module or ""
+    if node.level == 0:
+        return base[len("backend.") :] if base.startswith("backend.") else base
+    parts = cur_mod.split(".") if cur_mod else []
+    trim = node.level if not is_pkg else (node.level - 1)
+    if trim > 0:
+        parts = parts[: max(0, len(parts) - trim)]
+    if base:
+        parts.extend(base.split("."))
+    return ".".join(p for p in parts if p)
 
 
 def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
     import os
+    from collections import deque
 
-    candidates: list[tuple[str, int, str]] = []
+    scan_dirs = ("backend", "scripts", "installer", "tests")
+    candidates: dict[tuple[str, str], tuple[str, int]] = {}
+    cand_files: set[str] = set()
+    cand_mods: set[str] = set()
     for pkg in ("ai", "security"):
         pkg_dir = root / "backend" / "app" / pkg
         if not pkg_dir.is_dir():
             continue
         for p in sorted(pkg_dir.rglob("*.py")):
             rel = p.relative_to(root).as_posix()
+            mod = _module_from_rel(rel)
             tree = ast.parse(_read(p), filename=str(p))
             for node in tree.body:
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -526,30 +523,148 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                     continue
                 if (rel, node.name) in ALLOWED_EXPORT_HELPERS:
                     continue
-                candidates.append((rel, node.lineno, node.name))
+                candidates[(mod, node.name)] = (rel, node.lineno)
+                cand_files.add(rel)
+                cand_mods.add(mod)
     if not candidates:
         return None
 
-    candidate_names = {name for _, _, name in candidates}
-    by_file: dict[str, set[str]] = {}
-    for rel, _lineno, name in candidates:
-        by_file.setdefault(rel, set()).add(name)
+    cand_names = {name for _mod, name in candidates}
+    py_files: list[tuple[str, Path, str]] = []
+    for sdir in scan_dirs:
+        base = root / sdir
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and d != ".pytest_cache")
+            dp = Path(dirpath)
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                p = dp / fname
+                rel = p.relative_to(root).as_posix()
+                text = _read(p)
+                if rel in cand_files or any(tok in text for tok in ("app.ai", "app.security", "backend.app", "from .", "from ..")) or any(n in text for n in cand_names):
+                    py_files.append((rel, p, text))
 
-    referenced: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and d != ".pytest_cache")
-        dp = Path(dirpath)
-        for fname in sorted(filenames):
-            if not fname.endswith(".py"):
+    # Build per-module import bindings and symbol-to-candidate re-export map
+    mod_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
+    mod_aliases: dict[str, dict[str, str]] = {}
+    parsed_trees: list[tuple[str, str, ast.Module]] = []
+    for rel, p, text in py_files:
+        mod = _module_from_rel(rel)
+        is_pkg = rel.endswith("/__init__.py")
+        tree = ast.parse(text, filename=str(p))
+        parsed_trees.append((rel, mod, tree))
+        sym_map: dict[str, tuple[str, str]] = {}
+        alias_map: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    mname = al.name[len("backend.") :] if al.name.startswith("backend.") else al.name
+                    local = al.asname or mname.split(".")[0]
+                    alias_map[local] = mname
+                    if al.asname is None and "." in mname:
+                        alias_map[mname] = mname
+            elif isinstance(node, ast.ImportFrom):
+                src_mod = _resolve_import_from_module(mod, is_pkg, node)
+                for al in node.names:
+                    if al.name == "*":
+                        continue
+                    local = al.asname or al.name
+                    sub_mod = f"{src_mod}.{al.name}" if src_mod else al.name
+                    if sub_mod in cand_mods:
+                        alias_map[local] = sub_mod
+                    else:
+                        sym_map[local] = (src_mod, al.name)
+        mod_sym_imports[mod] = sym_map
+        mod_aliases[mod] = alias_map
+
+    # Propagate cross-file re-exports (e.g. from app.ai.mod import fn as pub -> from reexp import pub)
+    resolved_sym: dict[tuple[str, str], tuple[str, str]] = {k: k for k in candidates}
+    for _ in range(len(mod_sym_imports) + 1):
+        changed = False
+        for mod, sym_map in mod_sym_imports.items():
+            for local_sym, target in sym_map.items():
+                if (mod, local_sym) in resolved_sym:
+                    continue
+                if target in resolved_sym:
+                    resolved_sym[(mod, local_sym)] = resolved_sym[target]
+                    changed = True
+        if not changed:
+            break
+
+    def _attr_chain(expr: ast.expr) -> str | None:
+        parts: list[str] = []
+        cur: ast.expr = expr
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return ".".join(reversed(parts))
+        return None
+
+    roots: set[tuple[str, str]] = set()
+    edges: dict[tuple[str, str], set[tuple[str, str]]] = {k: set() for k in candidates}
+
+    def _scan_scope(mod: str, node: ast.AST, owner: tuple[str, str] | None) -> None:
+        sym_map = mod_sym_imports.get(mod, {})
+        alias_map = mod_aliases.get(mod, {})
+        for cur in ast.walk(node):
+            target_cand: tuple[str, str] | None = None
+            if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+                if (mod, cur.id) in candidates:
+                    target_cand = (mod, cur.id)
+                elif cur.id in sym_map:
+                    target_cand = resolved_sym.get(sym_map[cur.id])
+            elif isinstance(cur, ast.Attribute) and isinstance(cur.ctx, ast.Load):
+                chain = _attr_chain(cur.value)
+                if chain is not None:
+                    resolved_mod = alias_map.get(chain)
+                    if resolved_mod is None and "." in chain:
+                        head, rest = chain.split(".", 1)
+                        if head in alias_map:
+                            resolved_mod = f"{alias_map[head]}.{rest}"
+                    if resolved_mod is not None:
+                        target_cand = resolved_sym.get((resolved_mod, cur.attr))
+            if target_cand is not None:
+                if owner is None:
+                    roots.add(target_cand)
+                elif owner != target_cand:
+                    edges[owner].add(target_cand)
+
+    for _rel, mod, tree in parsed_trees:
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 continue
-            p = dp / fname
-            rel = p.relative_to(root).as_posix()
-            tree = ast.parse(_read(p), filename=str(p))
-            referenced.update(_collect_loaded_names(tree, by_file.get(rel, set())) & candidate_names)
-            if referenced == candidate_names:
-                return None
+            owner: tuple[str, str] | None = None
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (mod, stmt.name) in candidates:
+                owner = (mod, stmt.name)
+                for dec in stmt.decorator_list:
+                    _scan_scope(mod, dec, None)
+                for child in stmt.body:
+                    _scan_scope(mod, child, owner)
+            else:
+                _scan_scope(mod, stmt, None)
 
-    unused = [(rel, lineno, name) for rel, lineno, name in candidates if name not in referenced]
+    live: set[tuple[str, str]] = set()
+    q = deque(roots)
+    while q:
+        item = q.popleft()
+        if item in live:
+            continue
+        live.add(item)
+        for nxt in edges.get(item, ()):
+            if nxt not in live:
+                q.append(nxt)
+
+    unused = sorted(
+        (rel, lineno, name)
+        for key, (rel, lineno) in candidates.items()
+        if key not in live
+        for name in (key[1],)
+    )
     if not unused:
         return None
     details = [

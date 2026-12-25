@@ -224,3 +224,41 @@ def test_f12_passes_when_synthetic_helper_is_called_or_removed(tmp_path: Path):
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 0, out
     assert "PASS F12_no_unreferenced_ai_security_exports" in out
+
+
+def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_path: Path):
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / "backend" / "app" / "security" / "updater_guard.py"
+    original = target.read_text(encoding="utf-8")
+
+    # 1. Dead mutual recursion must fail
+    target.write_text(
+        original + "\n\ndef cycle_a() -> int:\n    return cycle_b()\n\ndef cycle_b() -> int:\n    return cycle_a()\n",
+        encoding="utf-8",
+    )
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "cycle_a" in out and "cycle_b" in out, out
+
+    # 2. Same-named method on unrelated object must NOT mask dead export
+    target.write_text(
+        original + "\n\ndef dead_method_helper() -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    caller = snap / "backend" / "app" / "updater.py"
+    caller_orig = caller.read_text(encoding="utf-8")
+    caller.write_text(caller_orig + "\nclass _Dummy:\n    def dead_method_helper(self):\n        return 1\n_ = _Dummy().dead_method_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "dead_method_helper" in out, out
+
+    # 3. Cross-file re-export alias used by a third module must PASS
+    target.write_text(
+        original + "\n\ndef reexported_helper() -> str:\n    return 'ok'\n",
+        encoding="utf-8",
+    )
+    reexp = snap / "backend" / "app" / "reexport_tmp.py"
+    reexp.write_text("from app.security.updater_guard import reexported_helper as public_alias\n", encoding="utf-8")
+    caller.write_text(caller_orig + "\nfrom app.reexport_tmp import public_alias\n_ = public_alias()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
