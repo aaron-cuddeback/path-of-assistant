@@ -1,8 +1,8 @@
 {
   "workflows": {
-    ".github/workflows/ci.yml": "1106efe70a8f2adc1366b271da53bdb19c430a181911e4aca6783d98cd1e5474",
+    ".github/workflows/ci.yml": "9f26199829662c95ec57bc4ec56cb7d99af782b879ed983c44652b17ccfbb3be",
     ".github/workflows/release.yml": "d565b400f3bf1d4bc1c179b63d2c896faca8fc4b5768961179aec3d63e044747",
-    ".github/workflows/repowise-coverage.yml": "bfdd95e5e34c2831c1ac7c29a81d0ee02c48b3efe3114bcba3cad317eefb0cef",
+    ".github/workflows/repowise-coverage.yml": "ffc159e2b1bb5bb14a5da3b8f2981e0414cd46a491e7644b71d700215a8910a1",
     ".github/workflows/repowise-evidence.yml": "c8efebe77bb57bd177f8154c1fcee87febeb51dde12b88d64824a6add2dae203",
     ".github/workflows/sync-game-data.yml": "478cc5911825f33e423ede0926a75af853abfd1f64ae73ce372cca250b7db2cf",
     ".github/workflows/update-stats.yml": "54bf50da233f31ad2b85e2581bc88f80fca30a490d856cf7f88f9aed429dcfcb"

@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,3 +115,23 @@ def spawn_module_subprocess() -> Callable[..., subprocess.Popen[str]]:
 @pytest.fixture
 def hold_exclusive_lock() -> Callable[..., AbstractContextManager[subprocess.Popen[str]]]:
     return _SUPPORT.hold_exclusive_lock
+
+
+def _resolve_java_bin() -> Path | None:
+    java_raw = os.environ.get("JAVA")
+    if java_raw:
+        return Path(java_raw)
+    found = shutil.which("java")
+    return Path(found) if found else None
+
+
+@pytest.fixture
+def tla_runtime() -> tuple[Path, Path]:
+    if sys.platform == "win32":
+        pytest.skip("POSIX SIGINT trace scenario is skipped on Windows")
+    tla_jar = Path(os.environ.get("TLA2TOOLS", ""))
+    java_bin = _resolve_java_bin()
+    if not tla_jar.is_file() or java_bin is None:
+        pytest.skip("TLA2TOOLS jar or java executable is not configured on this platform")
+    return tla_jar, java_bin
+
