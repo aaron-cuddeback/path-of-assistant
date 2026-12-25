@@ -222,7 +222,7 @@ _DYN_DISPATCH_RE = re.compile(r"\b(?:getattr|__import__|import_module)\b")
 def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
     text = src if src is not None else _read(py_path)
     if _EXEC_PREFILTER_RE.search(text) is None and not (
-        _ESCAPED_CALL_RE.search(text) and _DYN_DISPATCH_RE.search(text)
+        _DYN_DISPATCH_RE.search(text) and ("asyncio" in text or _ESCAPED_CALL_RE.search(text))
     ):
         return []
     tree = _parse_py(text, str(py_path))
@@ -369,7 +369,7 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
             if expr.id in os_aliases:
                 return ("os", OS_EXEC_FUNCS, False)
             if expr.id in asyncio_aliases:
-                return ("asyncio", ASYNCIO_SUBPROCESS_FUNCS, False)
+                return ("asyncio", ASYNCIO_SUBPROCESS_FUNCS, True)
             if expr.id in asyncio_sub_aliases:
                 return ("asyncio.subprocess", ASYNCIO_SUBPROCESS_FUNCS, True)
             if expr.id in pty_aliases:
