@@ -1091,3 +1091,135 @@ def test_worker_main_recovers_from_argument_error_on_boot_and_request(
         {"ok": True, "ready": True},
         {"ok": False, "error": "bad arg on poa_audit"},
     ]
+
+
+
+
+def test_stale_reader_and_stderr_threads_do_not_poison_restarted_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import threading
+    from collections.abc import Callable, Iterable, Mapping
+
+    from app.pob_engine import PobEngine
+    from app.security.pob_sandbox import SandboxSpawnSpec
+
+    release_proc0 = threading.Event()
+    proc0_stdout_started = threading.Event()
+    proc0_stderr_started = threading.Event()
+    created_threads: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    def _tracking_thread(
+        *,
+        target: Callable[..., object] | None = None,
+        args: Iterable[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+        daemon: bool | None = None,
+    ) -> threading.Thread:
+        t = real_thread(target=target, args=args, kwargs=kwargs, daemon=daemon)
+        created_threads.append(t)
+        return t
+
+    class _BlockedIter:
+        def __init__(self, started: threading.Event, lines: list[str]) -> None:
+            self._started = started
+            self._lines = lines
+
+        def __iter__(self):
+            self._started.set()
+            release_proc0.wait(timeout=5.0)
+            yield from self._lines
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self, stdout: object, stderr: object) -> None:
+            self.stdout = stdout
+            self.stderr = stderr
+            self.stdin = io.StringIO()
+            self.alive = True
+            self.pid = 12345
+
+        def poll(self) -> int | None:
+            return None if self.alive else 1
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.alive = False
+            return 1
+
+        def kill(self) -> None:
+            self.alive = False
+
+    class _Proc1Stdout:
+        def __init__(self) -> None:
+            self._items = iter(['{"ok": true, "ready": true}\n', '{"ok": true, "audit": "fresh"}\n'])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            return next(self._items)
+
+        def close(self) -> None:
+            pass
+
+    procs = [
+        _FakeProc(
+            stdout=_BlockedIter(proc0_stdout_started, ['{"ok": true, "ready": true}\n']),
+            stderr=_BlockedIter(proc0_stderr_started, ["stale stderr from proc0\n"]),
+        ),
+        _FakeProc(
+            stdout=_Proc1Stdout(),
+            stderr=io.StringIO(""),
+        ),
+    ]
+    spawn_idx = 1
+
+    def _fake_popen(*_a: object, **_k: object) -> _FakeProc:
+        nonlocal spawn_idx
+        proc = procs[spawn_idx]
+        spawn_idx += 1
+        return proc
+
+    monkeypatch.setattr("app.pob_engine.find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr("app.pob_engine.find_luajit_library", lambda _install: None)
+    monkeypatch.setattr("app.pob_engine.build_linux_fs_args", lambda *_a, **_k: [])
+    monkeypatch.setattr("app.pob_engine.sandbox_spawn_spec", lambda exe, args: SandboxSpawnSpec(cmd=[exe, *args], env={}, creationflags=0, preexec_fn=None))
+    monkeypatch.setattr("app.pob_engine.attach_windows_job_object", lambda _proc: None)
+    monkeypatch.setattr("app.pob_engine.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr("app.pob_engine.threading.Thread", _tracking_thread)
+
+    eng = PobEngine()
+    proc0 = procs[0]
+    line_q0 = eng._lines
+    setattr(eng, "_proc", proc0)
+    t_out = real_thread(target=eng._reader, args=(proc0, line_q0), daemon=True)
+    t_err = real_thread(target=eng._stderr_reader, args=(proc0, eng._stderr_tail), daemon=True)
+    t_out.start()
+    t_err.start()
+    assert proc0_stdout_started.wait(timeout=2.0)
+    assert proc0_stderr_started.wait(timeout=2.0)
+
+    proc0.alive = False
+    eng._ensure_started()
+    assert eng._proc is procs[1]
+    assert eng._lines is not line_q0
+
+    release_proc0.set()
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    assert not t_out.is_alive()
+    assert not t_err.is_alive()
+
+    assert "stale stderr from proc0" not in list(eng._stderr_tail)
+    reply = eng._read_json(timeout=2.0)
+    assert reply == {"ok": True, "audit": "fresh"}
+    eng.shutdown()
+    for t in created_threads:
+        t.join(timeout=2.0)

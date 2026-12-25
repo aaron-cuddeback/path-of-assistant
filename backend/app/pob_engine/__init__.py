@@ -212,20 +212,24 @@ class PobEngine:
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
 
     # -- process management -------------------------------------------------
-    def _reader(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            self._lines.put(line)
-        self._lines.put(None)
+    def _reader(self, proc: subprocess.Popen[str], line_queue: queue.Queue[str | None]) -> None:
+        if proc.stdout is None:
+            line_queue.put(None)
+            return
+        try:
+            for line in proc.stdout:
+                line_queue.put(line)
+        finally:
+            line_queue.put(None)
 
-    def _stderr_reader(self, proc: subprocess.Popen[str]) -> None:
+    def _stderr_reader(self, proc: subprocess.Popen[str], stderr_tail: collections.deque[str]) -> None:
         """Log what the worker (or PoB2's Lua) writes to stderr instead of throwing it away."""
         if proc.stderr is None:
             return
         for line in proc.stderr:
             line = line.rstrip()
             if line:
-                self._stderr_tail.append(line)
+                stderr_tail.append(line)
                 logger.info("PoB2 worker stderr: %s", line[:500])
 
     def _fail(self, kind: str, message: object) -> None:
@@ -261,9 +265,11 @@ class PobEngine:
         install = find_pob2_install()
         if not install:
             raise PobEngineError("Path of Building 2 is not installed")
-        self._lines = queue.Queue()
+        line_queue: queue.Queue[str | None] = queue.Queue()
+        stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
+        self._lines = line_queue
         self._loaded_key = None
-        self._stderr_tail.clear()
+        self._stderr_tail = stderr_tail
         proc: subprocess.Popen[str] | None = None
         job_handle: int | None = None
         try:
@@ -296,8 +302,8 @@ class PobEngine:
             job_handle = attach_windows_job_object(proc)
             self._proc = proc
             self._job_handle = job_handle
-            threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
-            threading.Thread(target=self._stderr_reader, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._reader, args=(proc, line_queue), daemon=True).start()
+            threading.Thread(target=self._stderr_reader, args=(proc, stderr_tail), daemon=True).start()
             ready = self._read_json(BOOT_TIMEOUT_S)
         except BaseException as exc:
             self._cleanup_resources(proc, job_handle)
