@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -93,16 +93,34 @@ def read_server_token() -> str | None:
     return None
 
 
+_FORBIDDEN_HEADER_CHARS = frozenset("\t\r\n?#@")
+
+
+def _has_forbidden_header_chars(val: str) -> bool:
+    return any(ch in _FORBIDDEN_HEADER_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+
+
+def _has_url_extra_parts(parts: SplitResult) -> bool:
+    if parts.path or parts.query or parts.fragment:
+        return True
+    return bool(parts.username or parts.password)
+
+
+def _is_testclient_host(hostname: str) -> bool:
+    return hostname == "testserver" and os.environ.get("POA_ALLOW_TESTCLIENT") == "1"
+
+
 def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    if not raw_host or _has_forbidden_header_chars(raw_host):
+        return None
     val = raw_host.strip().lower()
     if not val:
         return None
     try:
         parts = urlsplit(f"http://{val}")
-        if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+        if _has_url_extra_parts(parts):
             return None
-        hostname = (parts.hostname or "").lower()
-        return hostname, parts.port
+        return (parts.hostname or "").lower(), parts.port
     except ValueError:
         return None
 
@@ -112,42 +130,43 @@ def _is_allowed_host(raw_host: str, server_port: int | None) -> bool:
     if parsed is None:
         return False
     hostname, port = parsed
-    if hostname == "testserver" and os.environ.get("POA_ALLOW_TESTCLIENT") == "1":
+    if _is_testclient_host(hostname):
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    if server_port is not None and server_port != 80 and port != server_port:
-        return False
-    return True
+    return server_port is None or server_port == 80 or port == server_port
+
+
+def _parse_origin_url(raw_origin: str) -> tuple[str, int | None] | None:
+    if not raw_origin or _has_forbidden_header_chars(raw_origin):
+        return None
+    val = raw_origin.strip()
+    if not val:
+        return None
+    try:
+        parts = urlsplit(val)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "http" or _has_url_extra_parts(parts):
+        return None
+    return (parts.hostname or "").lower(), port
 
 
 def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
-    val = raw_origin.strip()
-    if not val:
+    parsed = _parse_origin_url(raw_origin)
+    if parsed is None:
         return False
-    try:
-        parts = urlsplit(val)
-    except ValueError:
-        return False
-    if parts.scheme != "http" or parts.path not in ("", "/") or parts.query or parts.fragment:
-        return False
-    if parts.username or parts.password:
-        return False
-    hostname = (parts.hostname or "").lower()
-    if hostname == "testserver" and os.environ.get("POA_ALLOW_TESTCLIENT") == "1":
+    hostname, port = parsed
+    if _is_testclient_host(hostname):
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    if server_port is not None and parts.port != server_port:
-        return False
-    return True
+    return server_port is None or port == server_port
 
 
-def _get_header(headers: list[tuple[bytes, bytes]], target: bytes) -> str | None:
-    for k, v in headers:
-        if k.lower() == target:
-            return v.decode("latin-1")
-    return None
+def _get_header_values(headers: list[tuple[bytes, bytes]], target: bytes) -> list[str]:
+    return [v.decode("latin-1") for k, v in headers if k.lower() == target]
 
 
 async def _send_json_error(send: Send, status: int, detail: str) -> None:
@@ -170,13 +189,59 @@ def verify_token_header(provided: str | None) -> bool:
     if not provided:
         return False
     expected = get_server_token()
-    return hmac.compare_digest(provided.strip(), expected)
+    return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def _has_valid_token(headers: list[tuple[bytes, bytes]]) -> bool:
+    tokens = _get_header_values(headers, TOKEN_HEADER.encode("ascii"))
+    return len(tokens) == 1 and verify_token_header(tokens[0])
 
 
 def require_auth(request: Request) -> None:
     """FastAPI dependency enforcing X-POA-Token on protected routes."""
-    if not verify_token_header(request.headers.get(TOKEN_HEADER)):
+    raw_headers: list[tuple[bytes, bytes]] = list(request.scope.get("headers") or [])
+    if not _has_valid_token(raw_headers):
         raise HTTPException(status_code=401, detail="Missing or invalid X-POA-Token.")
+
+
+def _extract_server_port(scope: Scope) -> int | None:
+    server: tuple[str, int | None] | None = scope.get("server")
+    if not server:
+        return None
+    port = server[1]
+    return port if isinstance(port, int) and port > 0 else None
+
+
+def _has_valid_host(headers: list[tuple[bytes, bytes]], server_port: int | None) -> bool:
+    hosts = _get_header_values(headers, b"host")
+    return len(hosts) == 1 and _is_allowed_host(hosts[0], server_port)
+
+
+def _has_valid_origin(headers: list[tuple[bytes, bytes]], server_port: int | None) -> bool:
+    origins = _get_header_values(headers, b"origin")
+    if not origins:
+        return True
+    return len(origins) == 1 and _is_allowed_origin(origins[0], server_port)
+
+
+def _requires_api_token(scope: Scope) -> bool:
+    path: str = scope.get("path") or ""
+    if not path.startswith("/api/") or path in _EXEMPT_API_PATHS:
+        return False
+    method: str = (scope.get("method") or "GET").upper()
+    return method != "OPTIONS"
+
+
+def _reject_reason(scope: Scope) -> tuple[int, str] | None:
+    headers: list[tuple[bytes, bytes]] = list(scope.get("headers") or [])
+    server_port = _extract_server_port(scope)
+    if not _has_valid_host(headers, server_port):
+        return 403, "Rejected non-loopback or wrong-port Host header."
+    if not _has_valid_origin(headers, server_port):
+        return 403, "Rejected cross-origin or cross-port Origin header."
+    if _requires_api_token(scope) and not _has_valid_token(headers):
+        return 401, "Missing or invalid X-POA-Token."
+    return None
 
 
 class LocalhostSecurityMiddleware:
@@ -189,29 +254,10 @@ class LocalhostSecurityMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
-        headers: list[tuple[bytes, bytes]] = list(scope.get("headers") or [])
-        server: tuple[str, int | None] | None = scope.get("server")
-        server_port = server[1] if server and isinstance(server[1], int) and server[1] > 0 else None
-
-        host = _get_header(headers, b"host") or ""
-        if not _is_allowed_host(host, server_port):
-            await _send_json_error(send, 403, "Rejected non-loopback or wrong-port Host header.")
+        rejection = _reject_reason(scope)
+        if rejection is not None:
+            await _send_json_error(send, rejection[0], rejection[1])
             return
-
-        origin = _get_header(headers, b"origin")
-        if origin is not None and not _is_allowed_origin(origin, server_port):
-            await _send_json_error(send, 403, "Rejected cross-origin or cross-port Origin header.")
-            return
-
-        path: str = scope.get("path") or ""
-        method: str = (scope.get("method") or "GET").upper()
-        if path.startswith("/api/") and path not in _EXEMPT_API_PATHS and method != "OPTIONS":
-            provided = _get_header(headers, TOKEN_HEADER.encode("ascii"))
-            if not verify_token_header(provided):
-                await _send_json_error(send, 401, "Missing or invalid X-POA-Token.")
-                return
-
         await self.app(scope, receive, send)
 
 
