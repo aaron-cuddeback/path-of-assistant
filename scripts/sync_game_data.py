@@ -116,7 +116,10 @@ def _wait_for_lock(
 def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
     if sys.platform != "win32":
         raise RuntimeError("win32 file lock requires Windows")
-    import msvcrt
+    try:
+        import msvcrt
+    except ImportError as exc:
+        raise RuntimeError("win32 file lock requires Windows") from exc
 
     fh.seek(0, os.SEEK_END)
     if fh.tell() == 0:

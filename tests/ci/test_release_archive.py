@@ -512,12 +512,16 @@ def test_build_release_win32_and_wait_lock(
     br = load_installer("build_release")
     with pytest.raises(OSError, match="bad fd"):
         br._wait_for_lock(lambda: (_ for _ in ()).throw(OSError(errno.EBADF, "bad fd")), tmp_path / "x.lock", 0.1, (errno.EAGAIN,))
-    with (
-        open(tmp_path / "w.lock", "a+b") as fh,
-        pytest.raises(RuntimeError, match="requires Windows"),
-        br._win32_file_lock(fh, tmp_path / "w.lock", 0.1),
-    ):
-        pass
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "msvcrt", None)
+        for plat in ("linux", "win32"):
+            mp.setattr(br.sys, "platform", plat)
+            with (
+                open(tmp_path / "w.lock", "a+b") as fh,
+                pytest.raises(RuntimeError, match="requires Windows"),
+                br._win32_file_lock(fh, tmp_path / "w.lock", 0.1),
+            ):
+                pass
 
     calls: list[tuple[int, int]] = []
     fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda _fd, m, n: calls.append((m, n)))
@@ -614,4 +618,93 @@ def test_build_release_frontend_and_archive_edge_helpers(
     monkeypatch.setattr(br.importlib, "import_module", lambda _n: object())
     with pytest.raises(TypeError, match="must export is_protected_path"):
         br.is_protected_path("backend/data/x.json")
+
+
+@pytest.mark.parametrize("special_mode", [0o4755, 0o2755, 0o1755])
+def test_verify_archive_rejects_tar_special_mode_bits(
+    tmp_path: Path,
+    load_installer: Callable[[str], ModuleType],
+    special_mode: int,
+) -> None:
+    br = load_installer("build_release")
+    tar_path = _make_tar(
+        tmp_path / f"special_{oct(special_mode)}.tar.gz",
+        [
+            ("PathOfAssistant/frontend/out/index.html", 0o644),
+            ("PathOfAssistant/launch_app.sh", special_mode),
+            ("PathOfAssistant/stop_app.sh", 0o755),
+            ("PathOfAssistant/installer/setup.sh", 0o755),
+        ],
+    )
+    with pytest.raises(ValueError, match="setuid/setgid/sticky"):
+        br.verify_archive(tar_path)
+
+    dir_member = tarfile.TarInfo("PathOfAssistant/backend/app/")
+    dir_member.type = tarfile.DIRTYPE
+    dir_member.mode = special_mode
+    dir_tar = _make_tar(tmp_path / f"special_dir_{oct(special_mode)}.tar.gz", _base_tar_entries(), extra_members=[dir_member])
+    with pytest.raises(ValueError, match="setuid/setgid/sticky"):
+        br.verify_archive(dir_tar)
+
+
+def test_stage_bundle_rejects_symlinks_in_allowlisted_or_parent_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_installer: Callable[[str], ModuleType],
+) -> None:
+    import os
+
+    if os.name == "nt":
+        return
+    br = load_installer("build_release")
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("SECRET=1\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "leak.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    for d in ("backend/app", "frontend/out", "installer"):
+        (repo / d).mkdir(parents=True)
+    (repo / "backend" / "app" / "main.py").write_text('version="1.2.3"\n', encoding="utf-8")
+    (repo / "backend" / "app" / "updater.py").write_text(
+        "def is_protected_path(rel_posix: str) -> bool:\n    return rel_posix.endswith('.env')\n",
+        encoding="utf-8",
+    )
+    (repo / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    for s in ("installer/setup.sh", "launch_app.sh", "stop_app.sh"):
+        (repo / s).write_bytes(b"#!/bin/sh\n")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    monkeypatch.setattr(br, "ROOT", repo)
+    monkeypatch.setattr(br, "DIST_DIR", repo / "dist")
+    monkeypatch.setattr(br, "STAGE_ROOT", repo / "dist" / "stage")
+
+    sym_file = repo / "installer" / "leak.sh"
+    sym_file.symlink_to(repo / ".env")
+    with pytest.raises(ValueError, match="symlink"):
+        br.stage_bundle()
+    sym_file.unlink()
+
+    sym_outside = repo / "installer" / "out_leak.sh"
+    sym_outside.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        br.stage_bundle()
+    sym_outside.unlink()
+
+    sym_parent = repo / "installer" / "linked_sub"
+    sym_parent.symlink_to(outside_dir)
+    monkeypatch.setattr(br, "_list_repo_files", lambda: ["installer/linked_sub/leak.sh"])
+    with pytest.raises(ValueError, match="symlink"):
+        br.stage_bundle()
+    sym_parent.unlink()
+    monkeypatch.undo()
+
+    monkeypatch.setattr(br, "ROOT", repo)
+    monkeypatch.setattr(br, "DIST_DIR", repo / "dist")
+    monkeypatch.setattr(br, "STAGE_ROOT", repo / "dist" / "stage")
+    sym_fe = repo / "frontend" / "out" / "leak.txt"
+    sym_fe.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        br.stage_bundle()
 

@@ -162,13 +162,28 @@ def _should_include_tracked(rel_posix: str) -> bool:
     return "/__pycache__/" not in f"/{rel_cf}" and not rel_cf.endswith((".pyc", ".pyo"))
 
 
+def _collect_untracked_installer_files(merged: set[str]) -> None:
+    installer_dir = ROOT / "installer"
+    if installer_dir.is_symlink():
+        raise ValueError("Refusing symlink in release staging path: 'installer'")
+    if not installer_dir.is_dir():
+        return
+    for f in installer_dir.rglob("*"):
+        rel = f.relative_to(ROOT).as_posix()
+        if f.is_symlink():
+            raise ValueError(f"Refusing symlink in release staging path: {rel!r}")
+        if f.is_file():
+            merged.add(rel)
+
+
 def _add_untracked_release_files(tracked: list[str]) -> list[str]:
     merged = set(tracked)
-    installer_dir = ROOT / "installer"
-    if installer_dir.is_dir():
-        merged.update(f.relative_to(ROOT).as_posix() for f in installer_dir.rglob("*") if f.is_file())
+    _collect_untracked_installer_files(merged)
     for root_script in ("launch_app.sh", "stop_app.sh"):
-        if (ROOT / root_script).is_file():
+        script_path = ROOT / root_script
+        if script_path.is_symlink():
+            raise ValueError(f"Refusing symlink in release staging path: {root_script!r}")
+        if script_path.is_file():
             merged.add(root_script)
     return sorted(merged)
 
@@ -199,12 +214,32 @@ def _copy_stage_file(src: Path, dst: Path) -> Path:
     return dst
 
 
+def _validate_stage_source(rel: str, resolved_root: Path) -> Path | None:
+    cur = ROOT
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink in release staging path: {rel!r}")
+    if not cur.is_file():
+        return None
+    resolved_src = cur.resolve()
+    if not resolved_src.is_relative_to(resolved_root):
+        raise ValueError(f"Refusing release source outside repo root: {rel!r}")
+    resolved_rel = resolved_src.relative_to(resolved_root).as_posix()
+    if is_protected_path(resolved_rel) or not _should_include_tracked(resolved_rel):
+        raise ValueError(f"Refusing protected or excluded release source: {rel!r}")
+    return cur
+
+
 def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
     staged: list[Path] = []
     seen: set[str] = set()
+    resolved_root = ROOT.resolve()
     for rel in _list_repo_files():
-        src = ROOT / rel
-        if not _should_include_tracked(rel) or not src.is_file():
+        if not _should_include_tracked(rel):
+            continue
+        src = _validate_stage_source(rel, resolved_root)
+        if src is None:
             continue
         seen.add(rel)
         staged.append(_copy_stage_file(src, stage_dir / rel))
@@ -213,20 +248,22 @@ def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
 
 def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> list[Path]:
     staged: list[Path] = []
+    resolved_root = ROOT.resolve()
     for f in sorted(frontend_out.rglob("*")):
-        if not f.is_file():
-            continue
         rel = f.relative_to(ROOT).as_posix()
         if rel in seen or is_protected_path(rel):
             continue
+        src = _validate_stage_source(rel, resolved_root)
+        if src is None:
+            continue
         seen.add(rel)
-        staged.append(_copy_stage_file(f, stage_dir / rel))
+        staged.append(_copy_stage_file(src, stage_dir / rel))
     return staged
 
 
 def stage_bundle() -> tuple[Path, list[Path]]:
     frontend_out = ROOT / "frontend" / "out"
-    if not (frontend_out / "index.html").is_file():
+    if _validate_stage_source("frontend/out/index.html", ROOT.resolve()) is None:
         raise RuntimeError(
             "frontend/out/index.html is missing. Run with --build-frontend or build the frontend first."
         )
@@ -454,11 +491,17 @@ def _verify_zip_archive(archive_path: Path, require_frontend_index: bool) -> int
     return verify_archive_entries(names, require_frontend_index=require_frontend_index, exec_modes=exec_modes)
 
 
-def _collect_tar_member(member: tarfile.TarInfo, prefix: str) -> tuple[str | None, int | None]:
+def _check_tar_member_safety(member: tarfile.TarInfo) -> None:
     if member.issym() or member.islnk():
         raise ValueError(f"Release archive contains forbidden link member: {member.name!r}")
     if member.type == tarfile.GNUTYPE_SPARSE:
         raise ValueError(f"Release archive contains forbidden sparse tar member: {member.name!r}")
+    if member.mode & 0o7000:
+        raise ValueError(f"Release tar entry has forbidden setuid/setgid/sticky bits: {member.name!r}")
+
+
+def _collect_tar_member(member: tarfile.TarInfo, prefix: str) -> tuple[str | None, int | None]:
+    _check_tar_member_safety(member)
     if member.isdir():
         rel, _ = _normalize_archive_rel(member.name, prefix)
         return (f"{prefix}{rel}/", None) if rel else (None, None)
@@ -521,7 +564,10 @@ def _wait_for_lock(
 def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
     if sys.platform != "win32":
         raise RuntimeError("win32 file lock requires Windows")
-    import msvcrt
+    try:
+        import msvcrt
+    except ImportError as exc:
+        raise RuntimeError("win32 file lock requires Windows") from exc
 
     fh.seek(0, os.SEEK_END)
     if fh.tell() == 0:

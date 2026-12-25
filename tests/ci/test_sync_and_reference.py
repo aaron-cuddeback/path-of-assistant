@@ -516,12 +516,16 @@ def test_sync_game_data_atomic_write_cleanup_and_lock_edge_cases(
     assert list((repo / "backend" / "data").glob(".poa_sync_*")) == []
     monkeypatch.undo()
 
-    with (
-        open(tmp_path / "l.lock", "a+b") as lock_fh,
-        pytest.raises(RuntimeError, match="requires Windows"),
-        sd._win32_file_lock(lock_fh, tmp_path / "l.lock", 0.1),
-    ):
-        pass
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "msvcrt", None)
+        for plat in ("linux", "win32"):
+            mp.setattr(sd.sys, "platform", plat)
+            with (
+                open(tmp_path / "l.lock", "a+b") as lock_fh,
+                pytest.raises(RuntimeError, match="requires Windows"),
+                sd._win32_file_lock(lock_fh, tmp_path / "l.lock", 0.1),
+            ):
+                pass
 
     def _raise_ebadf() -> None:
         raise OSError(errno.EBADF, "bad fd")
