@@ -506,7 +506,6 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
 
     scan_dirs = ("backend", "scripts", "installer", "tests")
     candidates: dict[tuple[str, str], tuple[str, int]] = {}
-    cand_files: set[str] = set()
     cand_mods: set[str] = set()
     for pkg in ("ai", "security"):
         pkg_dir = root / "backend" / "app" / pkg
@@ -524,13 +523,16 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 if (rel, node.name) in ALLOWED_EXPORT_HELPERS:
                     continue
                 candidates[(mod, node.name)] = (rel, node.lineno)
-                cand_files.add(rel)
                 cand_mods.add(mod)
     if not candidates:
         return None
 
-    cand_names = {name for _mod, name in candidates}
     py_files: list[tuple[str, Path, str]] = []
+    known_mods: set[str] = set()
+    for mod in cand_mods:
+        parts = mod.split(".")
+        for i in range(1, len(parts) + 1):
+            known_mods.add(".".join(parts[:i]))
     for sdir in scan_dirs:
         base = root / sdir
         if not base.is_dir():
@@ -544,8 +546,11 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 p = dp / fname
                 rel = p.relative_to(root).as_posix()
                 text = _read(p)
-                if rel in cand_files or any(tok in text for tok in ("app.ai", "app.security", "backend.app", "from .", "from ..")) or any(n in text for n in cand_names):
-                    py_files.append((rel, p, text))
+                py_files.append((rel, p, text))
+                mod = _module_from_rel(rel)
+                parts = mod.split(".")
+                for i in range(1, len(parts) + 1):
+                    known_mods.add(".".join(parts[:i]))
 
     # Build per-module import bindings and symbol-to-candidate re-export map
     mod_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
@@ -562,10 +567,13 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
             if isinstance(node, ast.Import):
                 for al in node.names:
                     mname = al.name[len("backend.") :] if al.name.startswith("backend.") else al.name
-                    local = al.asname or mname.split(".")[0]
-                    alias_map[local] = mname
-                    if al.asname is None and "." in mname:
-                        alias_map[mname] = mname
+                    if al.asname is not None:
+                        alias_map[al.asname] = mname
+                    else:
+                        parts = mname.split(".")
+                        for i in range(1, len(parts) + 1):
+                            prefix = ".".join(parts[:i])
+                            alias_map[prefix] = prefix
             elif isinstance(node, ast.ImportFrom):
                 src_mod = _resolve_import_from_module(mod, is_pkg, node)
                 for al in node.names:
@@ -573,10 +581,9 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                         continue
                     local = al.asname or al.name
                     sub_mod = f"{src_mod}.{al.name}" if src_mod else al.name
-                    if sub_mod in cand_mods:
+                    if sub_mod in known_mods:
                         alias_map[local] = sub_mod
-                    else:
-                        sym_map[local] = (src_mod, al.name)
+                    sym_map[local] = (src_mod, al.name)
         mod_sym_imports[mod] = sym_map
         mod_aliases[mod] = alias_map
 
@@ -621,6 +628,8 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
             elif isinstance(cur, ast.Attribute) and isinstance(cur.ctx, ast.Load):
                 chain = _attr_chain(cur.value)
                 if chain is not None:
+                    if chain.startswith("backend."):
+                        chain = chain[len("backend.") :]
                     resolved_mod = alias_map.get(chain)
                     if resolved_mod is None and "." in chain:
                         head, rest = chain.split(".", 1)
@@ -643,6 +652,9 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 owner = (mod, stmt.name)
                 for dec in stmt.decorator_list:
                     _scan_scope(mod, dec, None)
+                _scan_scope(mod, stmt.args, owner)
+                if stmt.returns is not None:
+                    _scan_scope(mod, stmt.returns, owner)
                 for child in stmt.body:
                     _scan_scope(mod, child, owner)
             else:

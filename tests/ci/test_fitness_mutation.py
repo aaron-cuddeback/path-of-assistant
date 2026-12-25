@@ -29,7 +29,7 @@ def _copy_repo_light(dst: Path) -> None:
     shutil.copytree(
         REPO,
         dst,
-        ignore=shutil.ignore_patterns(".git", "node_modules", ".next", "out", ".venv", "__pycache__", "dist", ".pytest_cache", ".ruff_cache"),
+        ignore=shutil.ignore_patterns(".git", "node_modules", ".next", "out", ".venv", "__pycache__", "dist", ".pytest_cache", ".ruff_cache", ".hypothesis"),
     )
 
 
@@ -261,4 +261,39 @@ def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_p
     caller.write_text(caller_orig + "\nfrom app.reexport_tmp import public_alias\n_ = public_alias()\n", encoding="utf-8")
     rc, out, _ = _run_fitness(snap)
     assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+    # 3b. Caller importing only the re-exported alias (no app.ai/app.security/reexported_helper text) must PASS
+    reexp_caller = snap / "backend" / "app" / "reexp_consumer_tmp.py"
+    reexp_caller.write_text("from .reexport_tmp import public_alias\nVALUE = public_alias()\n", encoding="utf-8")
+    caller.write_text(caller_orig, encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+    reexp_caller.unlink()
+    reexp.unlink()
+
+    # 4. Helper referenced only in another live candidate function's default arg must PASS,
+    #    while helper referenced only in a dead candidate's default arg must FAIL
+    target.write_text(
+        original
+        + "\n\ndef default_live_helper() -> int:\n    return 7\n"
+        + "\ndef live_default_owner(x: int = default_live_helper()) -> int:\n    return x\n"
+        + "\ndef default_dead_helper() -> int:\n    return 9\n"
+        + "\ndef dead_default_owner(x: int = default_dead_helper()) -> int:\n    return x\n",
+        encoding="utf-8",
+    )
+    caller.write_text(caller_orig + "\nfrom app.security.updater_guard import live_default_owner\n_ = live_default_owner()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "default_dead_helper" in out and "default_live_helper" not in out, out
+
+    # 5. import app.security + app.security.updater_guard.helper() must PASS
+    target.write_text(original + "\n\ndef parent_pkg_helper() -> int:\n    return 1\n", encoding="utf-8")
+    caller.write_text(caller_orig + "\nimport app.security\n_ = app.security.updater_guard.parent_pkg_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+    # 6. from app import security + security.updater_guard.helper() must PASS
+    caller.write_text(caller_orig + "\nfrom app import security\n_ = security.updater_guard.parent_pkg_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
 
