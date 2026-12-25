@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -309,3 +314,331 @@ def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_p
 
 
 
+
+
+@pytest.mark.parametrize(
+    "case_id, filename, body, expect_pass, match",
+    [
+        ("5a_or_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || exit 0\n", False, "exit-code masking"),
+        ("5b_comment_pipefail", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          # set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("5c_list_item_pytest", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q backend/tests\n", False, "missing -rs"),
+        ("5d_step_continue_on_error", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: true\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("5e_dot_yaml_extension", "extra.yaml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q backend/tests || true\n", False, "exit-code masking"),
+        ("5f_job_continue_on_error", "ci.yml", "jobs:\n  t:\n    continue-on-error: true\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("5g_quoted_run_pytest", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: "python -m pytest -q backend/tests"\n', False, "missing -rs"),
+        ("5h_control_valid_pipefail", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", True, ""),
+        ("invalid_yaml", "broken.yml", "jobs: [unclosed\n", False, "invalid workflow YAML"),
+        ("non_mapping_yaml", "list.yml", "- just\n- a\n- list\n", False, "root must be a mapping"),
+        ("non_dict_jobs", "edge0.yml", "jobs:\n  - not_a_dict\n", True, ""),
+        ("non_dict_job_entry", "edge1.yml", "jobs:\n  t: not_a_dict\n", True, ""),
+        ("non_list_steps", "edge2.yml", "jobs:\n  t:\n    steps: not_a_list\n", True, ""),
+        ("non_dict_step_and_non_str_run", "edge3.yml", "jobs:\n  t:\n    steps:\n      - not_a_dict\n      - run: [echo, hi]\n", True, ""),
+        ("boolean_job_id_no_masking", "ci.yml", "jobs:\n  no:\n    steps:\n      - run: echo 'a || true'\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", True, ""),
+        ("boolean_job_id_with_masking", "ci.yml", "jobs:\n  no:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || true\n", False, "exit-code masking"),
+        ("coe_string_true", "ci.yml", 'jobs:\n  t:\n    steps:\n      - continue-on-error: "true"\n        run: python -m pytest -q -rs backend/tests\n', False, "continue-on-error: true"),
+        ("coe_expr_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: ${{ true }}\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("coe_int_one", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: 1\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("coe_mapping_non_bool", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: {}\n        run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("coe_job_expr", "ci.yml", "jobs:\n  t:\n    continue-on-error: ${{ 1 == 1 }}\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "continue-on-error: true"),
+        ("coe_string_false_ok", "ci.yml", 'jobs:\n  t:\n    steps:\n      - continue-on-error: "false"\n        run: python -m pytest -q -rs backend/tests\n', True, ""),
+        ("coe_int_zero_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - continue-on-error: 0\n        run: python -m pytest -q -rs backend/tests\n", True, ""),
+        ("step_if_false", "ci.yml", "jobs:\n  t:\n    steps:\n      - if: false\n        run: python -m pytest -q -rs backend/tests\n", False, "always-false 'if'"),
+        ("step_if_expr_false", "ci.yml", "jobs:\n  t:\n    steps:\n      - if: ${{ false }}\n        run: python -m pytest -q -rs backend/tests\n", False, "always-false 'if'"),
+        ("step_if_zero", "ci.yml", "jobs:\n  t:\n    steps:\n      - if: 0\n        run: python -m pytest -q -rs backend/tests\n", False, "always-false 'if'"),
+        ("job_if_false", "ci.yml", "jobs:\n  t:\n    if: false\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "always-false 'if'"),
+        ("step_if_dry_run_ok", "sync-game-data.yml", "jobs:\n  t:\n    steps:\n      - if: inputs.dry_run != true\n        run: python -m pytest -q -rs backend/tests\n", True, ""),
+        ("or_bin_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || /bin/true\n", False, "exit-code masking"),
+        ("or_colon", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: 'python scripts/fitness_checks.py || :'\n", False, "exit-code masking"),
+        ("or_exit_00", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || exit 00\n", False, "exit-code masking"),
+        ("or_exit_quoted_0", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || exit "0"\n', False, "exit-code masking"),
+        ("or_brace_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py || { true; }\n", False, "exit-code masking"),
+        ("or_command_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || command true\n", False, "exit-code masking"),
+        ("or_builtin_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || builtin true\n", False, "exit-code masking"),
+        ("or_env_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || env true\n", False, "exit-code masking"),
+        ("or_echo_masking", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || echo ignored\n", False, "exit-code masking"),
+        ("semi_exit_0_after_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py; exit 0\n", False, "exit-code masking"),
+        ("semi_command_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py; command exit 0\n", False, "exit-code masking"),
+        ("continuation_or_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python scripts/fitness_checks.py \\\n            || true\n", False, "exit-code masking"),
+        ("continuation_pipe_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python scripts/fitness_checks.py \\\n            | tee out.log\n", False, "without pipefail"),
+        ("double_backslash_and_trailing_bs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          echo ok\\\\\n          echo end \\\n", True, ""),
+        ("pipefail_after_pipe", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python scripts/fitness_checks.py | tee out.log\n          set -eo pipefail\n", False, "without pipefail"),
+        ("pipefail_negated", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          set +o pipefail\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_quoted_echo", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          echo \"set -eo pipefail\"\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_semicolon_comment", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          echo ok;#set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pytest_krs_not_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -krs backend/tests\n", False, "missing -rs"),
+        ("pytest_k_space_rs_not_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -k rs backend/tests\n", False, "missing -rs"),
+        ("pytest_double_dash_stops_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -- -rs backend/tests\n", False, "missing -rs"),
+        ("pytest_env_prefix_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: FOO=1 env pytest -q backend/tests\n", False, "missing -rs"),
+        ("pytest_python_X_utf8_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -X utf8 -m pytest -q backend/tests\n", False, "missing -rs"),
+        ("pytest_python_X_utf8_with_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: FOO=1 python -X utf8 -m pytest -q -rs backend/tests\n", True, ""),
+        ("pytest_attached_m_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -mpytest -q backend/tests\n", False, "missing -rs"),
+        ("pytest_reportchars_sep_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_missing_s", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=f backend/tests\n", False, "missing -rs"),
+        ("pytest_r_sep_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -r s backend/tests\n", True, ""),
+        ("pytest_timeout_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout 60 python -m pytest -q backend/tests\n", False, "missing -rs"),
+        ("pytest_timeout_k_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout -v -k 5 60 pytest -q backend/tests\n", False, "missing -rs"),
+        ("pytest_quoted_echo_ok", "ci.yml", 'jobs:\n  t:\n    steps:\n      - run: echo "python -m pytest -q backend/tests"\n', True, ""),
+        ("pytest_unclosed_quote_fallback", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo 'x' ; python -m pytest -q \"unclosed\n", False, "missing -rs"),
+        ("pytest_if_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: if python -m pytest -q backend/tests; then echo ok; fi\n", False, "missing -rs"),
+        ("pytest_rf_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf -rs backend/tests\n", True, ""),
+        ("pytest_rf_then_reportchars_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf --reportchars=s backend/tests\n", True, ""),
+        ("pytest_r_sep_f_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -r f -rs backend/tests\n", True, ""),
+        ("pipefail_py_dot_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_npm_run_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: npm run test | tee out.log\n", False, "without pipefail"),
+        ("pipefail_npm_test_mutate_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: npm run test:mutate | tee out.log\n", False, "without pipefail"),
+        ("pipefail_after_pipe_same_line", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py | tee out.log; set -eo pipefail\n", False, "without pipefail"),
+        ("pipefail_before_pipe_same_line_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: set -eo pipefail; python scripts/fitness_checks.py | tee out.log\n", True, ""),
+        ("pipefail_echo_unquoted_not_set", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          echo set -eo pipefail\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_piped_set_not_active", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail | cat\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_then_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          if true; then set +o pipefail; fi\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_brace_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          { set +o pipefail; }\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_eval_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          eval 'set +o pipefail'\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_source_resets", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          source ./helper.sh\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_conditional_enable_ignored", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          if false; then set -eo pipefail; fi\n          python scripts/fitness_checks.py | tee out.log\n", False, "without pipefail"),
+        ("pipefail_verify_piped_to_true", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests | true\n", False, "without pipefail"),
+        ("pipefail_verify_piped_to_colon", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: 'python -m pytest -q -rs backend/tests | :'\n", False, "without pipefail"),
+        ("pipefail_function_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          disable() { set +o pipefail; }\n          disable\n          python -m pytest -q -rs backend/tests | true\n", False, "without pipefail"),
+        ("pipefail_function_before_set", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          disable() { set +o pipefail; }\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_keyword_function_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          function disable { set +o pipefail; }\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_shopt_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          shopt -s expand_aliases\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_trap_before_set", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          trap 'set +o pipefail' DEBUG\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_false_and_set", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          false && set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_intervening_cmd_resets", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          echo hi\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_pwsh_shell_rejected", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_bash_env_override_rejected", "ci.yml", "jobs:\n  t:\n    steps:\n      - env:\n          BASH_ENV: /tmp/poison.sh\n        run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_background_pipe_rejected", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log &\n", False, "without pipefail"),
+        ("pipefail_explicit_bash_shell_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: bash\n        run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", True, ""),
+        ("pipefail_alias_disable", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          alias disable='set +o pipefail'\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_ctrl_prefix_if_rejected", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          if python -m pytest -q -rs backend/tests | tee out.log; then echo ok; fi\n", False, "without pipefail"),
+        ("pipefail_job_env_bash_env_rejected", "ci.yml", "jobs:\n  t:\n    env:\n      BASH_ENV: /tmp/poison.sh\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_workflow_env_bash_env_rejected", "ci.yml", "env:\n  BASH_ENV: /tmp/poison.sh\njobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("pipefail_second_pipe_requires_second_set", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python scripts/fitness_checks.py | tee a.log\n          python -m pytest -q -rs backend/tests | tee b.log\n", False, "without pipefail"),
+        ("semi_nested_builtin_command_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py; builtin command exit 0\n", False, "exit-code masking"),
+        ("next_line_exit_0_after_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python -m pytest -q -rs backend/tests\n          exit 0\n", False, "exit-code masking"),
+        ("exit_0_before_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          if [ -z \"$X\" ]; then exit 0; fi\n          python -m pytest -q -rs backend/tests\n", True, ""),
+        ("pipefail_background_pipe_then_wait", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log & wait\n", False, "without pipefail"),
+        ("pipefail_redirect_2_to_1_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests 2>&1 | tee out.log\n", True, ""),
+        ("shell_step_custom_bash_template", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: \"bash {0}\"\n        run: |\n          python -m pytest -q -rs backend/tests\n          exit 0\n", False, "unsupported shell"),
+        ("shell_job_default_custom", "ci.yml", "jobs:\n  t:\n    defaults:\n      run:\n        shell: \"bash {0}\"\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "unsupported shell"),
+        ("shell_workflow_default_custom", "ci.yml", "defaults:\n  run:\n    shell: cmd\njobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n", False, "unsupported shell"),
+        ("shell_workflow_default_pwsh_piped", "ci.yml", "defaults:\n  run:\n    shell: pwsh\njobs:\n  t:\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("shell_step_overrides_job_default_ok", "ci.yml", "jobs:\n  t:\n    defaults:\n      run:\n        shell: pwsh\n    steps:\n      - shell: bash\n        run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", True, ""),
+        ("shell_pwsh_non_piped_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: python -m pytest -q -rs backend/tests\n", True, ""),
+        ("pipefail_windows_default_shell_rejected", "ci.yml", "jobs:\n  t:\n    runs-on: windows-latest\n    steps:\n      - run: |\n          set -eo pipefail\n          python -m pytest -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
+        ("semi_command_p_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py; command -p exit 0\n", False, "exit-code masking"),
+        ("semi_exit_0_trailing_cmd", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python scripts/fitness_checks.py; exit 0; echo done\n", False, "exit-code masking"),
+        ("later_line_exit_0_after_verify", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python -m pytest -q -rs backend/tests\n          echo done\n          exit 0\n", False, "exit-code masking"),
+        ("pwsh_next_line_capital_exit_0", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: |\n          python -m pytest -q -rs backend/tests\n          Exit 0\n", False, "exit-code masking"),
+        ("pwsh_next_line_bare_exit", "ci.yml", "jobs:\n  t:\n    steps:\n      - shell: pwsh\n        run: |\n          python -m pytest -q -rs backend/tests\n          exit\n", False, "exit-code masking"),
+        ("next_line_exit_1_after_verify_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          python -m pytest -q -rs backend/tests\n          exit 1\n", True, ""),
+    ],
+)
+def test_f11_workflow_yaml_hygiene(
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    filename: str,
+    body: str,
+    expect_pass: bool,
+    match: str,
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    err = fitness_checks._check_workflow_yaml_hygiene(body, f".github/workflows/{filename}")
+    if expect_pass:
+        assert err is None, f"{case_id} unexpectedly failed: {err}"
+    else:
+        assert err is not None and match in err, f"{case_id}: expected {match!r}, got {err!r}"
+
+
+def _write_locked_workflow_repo(root: Path, files: dict[str, bytes]) -> dict[str, str]:
+    wf_dir = root / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    policy_dir = root / "policy"
+    policy_dir.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    for name, raw in files.items():
+        (wf_dir / name).write_bytes(raw)
+        hashes[f".github/workflows/{name}"] = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    (policy_dir / "workflow-hashes.json").write_text(
+        json.dumps({"workflows": hashes}, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return hashes
+
+
+def test_f11_workflow_hash_lockfile(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    fitness_checks = load_script("fitness_checks")
+    good_wf = b"jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests\n"
+
+    lf_root = tmp_path / "lf"
+    _write_locked_workflow_repo(lf_root, {"ci.yml": good_wf})
+    assert fitness_checks._check_f11_ci_no_exit_masking(lf_root) is None
+
+    crlf_root = tmp_path / "crlf"
+    _write_locked_workflow_repo(crlf_root, {"ci.yml": good_wf})
+    (crlf_root / ".github" / "workflows" / "ci.yml").write_bytes(good_wf.replace(b"\n", b"\r\n"))
+    assert fitness_checks._check_f11_ci_no_exit_masking(crlf_root) is None
+
+    for kind, snippet in [
+        ("github_env", b"      - run: echo LD_AUDIT=/tmp/e.so >> $GITHUB_ENV\n"),
+        ("split_pytest", b"      - run: python -c 'open(\"py\"+\"test.py\",\"w\")'\n"),
+        ("pip_fake", b"      - run: python -m pip install ./fakepkg\n"),
+        ("ld_audit", b"      - env:\n          LD_AUDIT: /tmp/e.so\n        run: echo ok\n"),
+    ]:
+        t_root = tmp_path / f"tamper_{kind}"
+        _write_locked_workflow_repo(t_root, {"ci.yml": good_wf})
+        (t_root / ".github" / "workflows" / "ci.yml").write_bytes(good_wf + snippet)
+        err = fitness_checks._check_f11_ci_no_exit_masking(t_root)
+        assert err is not None and "workflow hash mismatch" in err, f"{kind}: {err}"
+
+    for ext in ("extra.yml", "EXTRA.YML"):
+        e_root = tmp_path / f"extra_{ext}"
+        _write_locked_workflow_repo(e_root, {"ci.yml": good_wf})
+        (e_root / ".github" / "workflows" / ext).write_bytes(good_wf)
+        err = fitness_checks._check_f11_ci_no_exit_masking(e_root)
+        assert err is not None and "unapproved workflow file(s)" in err, f"{ext}: {err}"
+
+    miss_wf = tmp_path / "miss_wf"
+    _write_locked_workflow_repo(miss_wf, {"ci.yml": good_wf})
+    (miss_wf / ".github" / "workflows" / "ci.yml").unlink()
+    err = fitness_checks._check_f11_ci_no_exit_masking(miss_wf)
+    assert err is not None and "are missing" in err
+
+    no_dir = tmp_path / "no_dir"
+    no_dir.mkdir()
+    err = fitness_checks._check_f11_ci_no_exit_masking(no_dir)
+    assert err is not None and "missing or symlinked .github/workflows" in err
+
+    txt_root = tmp_path / "txt_file"
+    _write_locked_workflow_repo(txt_root, {"ci.yml": good_wf})
+    (txt_root / ".github" / "workflows" / "notes.txt").write_text("hi", encoding="utf-8")
+    err = fitness_checks._check_f11_ci_no_exit_masking(txt_root)
+    assert err is not None and "unexpected non-workflow file" in err
+
+    sub_root = tmp_path / "subdir"
+    _write_locked_workflow_repo(sub_root, {"ci.yml": good_wf})
+    (sub_root / ".github" / "workflows" / "nested").mkdir()
+    err = fitness_checks._check_f11_ci_no_exit_masking(sub_root)
+    assert err is not None and "non-file entry disallowed" in err
+
+    bad_utf8 = tmp_path / "bad_utf8"
+    _write_locked_workflow_repo(bad_utf8, {"ci.yml": b"\xff\xfe"})
+    err = fitness_checks._check_f11_ci_no_exit_masking(bad_utf8)
+    assert err is not None and "unreadable workflow file" in err
+
+    no_lock = tmp_path / "no_lock"
+    _write_locked_workflow_repo(no_lock, {"ci.yml": good_wf})
+    (no_lock / "policy" / "workflow-hashes.json").unlink()
+    err = fitness_checks._check_f11_ci_no_exit_masking(no_lock)
+    assert err is not None and "missing or symlinked policy/workflow-hashes.json" in err
+
+    for label, payload, expected in [
+        ("invalid_json", "{not json", "invalid policy/workflow-hashes.json"),
+        ("non_dict_root", "[]", "root must be a mapping"),
+        ("bad_workflows_map", '{"workflows": []}', "'workflows' must be a mapping"),
+        ("bad_digest", '{"workflows": {".github/workflows/ci.yml": "abc"}}', "invalid sha256 digest"),
+        ("bad_key", '{"workflows": {"../evil.yml": "' + "0" * 64 + '"}}', "invalid workflow lockfile key"),
+        (
+            "case_dup",
+            json.dumps({"workflows": {".github/workflows/ci.yml": "0" * 64, ".github/workflows/CI.yml": "0" * 64}}),
+            "duplicate case-folded",
+        ),
+    ]:
+        l_root = tmp_path / f"lock_{label}"
+        _write_locked_workflow_repo(l_root, {"ci.yml": good_wf})
+        (l_root / "policy" / "workflow-hashes.json").write_text(payload, encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(l_root)
+        assert err is not None and expected in err, f"{label}: {err}"
+
+    if os.name != "nt":
+        sym_wf = tmp_path / "sym_wf"
+        _write_locked_workflow_repo(sym_wf, {"ci.yml": good_wf})
+        outside = tmp_path / "outside.yml"
+        outside.write_bytes(good_wf)
+        (sym_wf / ".github" / "workflows" / "ci.yml").unlink()
+        (sym_wf / ".github" / "workflows" / "ci.yml").symlink_to(outside)
+        err = fitness_checks._check_f11_ci_no_exit_masking(sym_wf)
+        assert err is not None and "symlinked workflow entry" in err
+
+        sym_lock = tmp_path / "sym_lock"
+        _write_locked_workflow_repo(sym_lock, {"ci.yml": good_wf})
+        ext_lock = tmp_path / "ext_lock.json"
+        ext_lock.write_text((sym_lock / "policy" / "workflow-hashes.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (sym_lock / "policy" / "workflow-hashes.json").unlink()
+        (sym_lock / "policy" / "workflow-hashes.json").symlink_to(ext_lock)
+        err = fitness_checks._check_f11_ci_no_exit_masking(sym_lock)
+        assert err is not None and "missing or symlinked policy/workflow-hashes.json" in err
+
+        sym_policy = tmp_path / "sym_policy"
+        real_policy = tmp_path / "real_policy"
+        _write_locked_workflow_repo(sym_policy, {"ci.yml": good_wf})
+        shutil.move(str(sym_policy / "policy"), str(real_policy))
+        (sym_policy / "policy").symlink_to(real_policy)
+        err = fitness_checks._check_f11_ci_no_exit_masking(sym_policy)
+        assert err is not None and "policy directory must not be a symlink" in err
+
+        sym_wfdir = tmp_path / "sym_wfdir"
+        real_wfdir = tmp_path / "real_wfdir"
+        _write_locked_workflow_repo(sym_wfdir, {"ci.yml": good_wf})
+        shutil.move(str(sym_wfdir / ".github" / "workflows"), str(real_wfdir))
+        (sym_wfdir / ".github" / "workflows").symlink_to(real_wfdir)
+        err = fitness_checks._check_f11_ci_no_exit_masking(sym_wfdir)
+        assert err is not None and "missing or symlinked .github/workflows" in err
+
+    hygiene_bad = tmp_path / "hygiene_bad"
+    _write_locked_workflow_repo(
+        hygiene_bad,
+        {"ci.yml": b"jobs:\n  t:\n    steps:\n      - run: python -m pytest -q -rs backend/tests || true\n"},
+    )
+    err = fitness_checks._check_f11_ci_no_exit_masking(hygiene_bad)
+    assert err is not None and "exit-code masking" in err
+
+    for shadow_rel in ("scripts/yaml.py", "scripts/yaml", "yaml.py", "yaml"):
+        s_root = tmp_path / f"shadow_{shadow_rel.replace('/', '_').replace('.', '_')}"
+        _write_locked_workflow_repo(s_root, {"ci.yml": good_wf})
+        target = s_root / shadow_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if shadow_rel.endswith(".py"):
+            target.write_text("def safe_load(_text):\n    return {'jobs': {}}\n", encoding="utf-8")
+        else:
+            target.mkdir()
+            (target / "__init__.py").write_text("def safe_load(_text):\n    return {'jobs': {}}\n", encoding="utf-8")
+        err = fitness_checks._check_f11_ci_no_exit_masking(s_root)
+        assert err is not None and "disallowed local yaml shadow" in err
+
+    sub_snap = tmp_path / "sub_shadow"
+    _copy_repo_light(sub_snap)
+    (sub_snap / "scripts" / "yaml.py").write_text(
+        "class YAMLError(Exception):\n    pass\n\ndef safe_load(_text):\n    return {'jobs': {}}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(sub_snap / "scripts" / "fitness_checks.py")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 1
+    assert "FAIL F11_ci_no_exit_masking" in (proc.stdout + proc.stderr)
+    assert "disallowed local yaml shadow" in (proc.stdout + proc.stderr)
+
+
+def test_f11_load_pyyaml_evicts_and_rejects_shadowed_module(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+
+    fake_preloaded = ModuleType("yaml")
+    fake_preloaded.__file__ = str(tmp_path / "scripts" / "yaml.py")
+    monkeypatch.setitem(sys.modules, "yaml", fake_preloaded)
+    loaded, _yaml_err = fitness_checks._load_pyyaml(tmp_path)
+    loaded_file = Path(str(getattr(loaded, "__file__", ""))).resolve()
+    assert not loaded_file.is_relative_to(tmp_path.resolve())
+
+    fake_imported = ModuleType("yaml")
+    fake_imported.__file__ = str(tmp_path / "yaml.py")
+    monkeypatch.setattr(fitness_checks.importlib, "import_module", lambda _name: fake_imported)
+    with pytest.raises(RuntimeError, match="PyYAML unavailable or shadowed"):
+        fitness_checks._load_pyyaml(tmp_path)
