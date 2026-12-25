@@ -536,3 +536,10 @@ def test_warmup_backoff_blocks_queued_item_op_under_lock(monkeypatch, tmp_path: 
     assert eng._run_item_op("<PathOfBuilding2/>", {"op": "compare", "item": SAMPLE_RING}, 5.0, "compare") is None
     assert sandbox_calls["n"] == 0
 
+
+def test_preserved_mount_flags_returns_zero_on_win32(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from app.security import pob_sandbox
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert pob_sandbox._preserved_mount_flags(tmp_path) == 0
+

@@ -97,6 +97,10 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
         ("F12_no_unreferenced_ai_security_exports", "backend/app/ai/mcp_chat.py", "inject_unused_ai_export"),
         ("F12_no_unreferenced_ai_security_exports", "backend/app/security/updater_guard.py", "inject_unused_security_export"),
+        ("F03_no_banned_cli_or_env", "backend/app/pob_engine/__init__.py", "inject_pob_init_s603_ignored"),
+        ("F03_no_banned_cli_or_env", "installer/build_release.py", "inject_build_release_s603_ignored"),
+        ("F03_no_banned_cli_or_env", "backend/app/security/http_guard.py", "inject_http_guard_alias_import"),
+        ("F03_no_banned_cli_or_env", "backend/app/security/env_scrub.py", "inject_env_scrub_os_system"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -188,6 +192,20 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
     elif mutate_kind == "inject_unused_security_export":
         target.write_text(
             target.read_text(encoding="utf-8") + "\n\ndef unused_synthetic_security_helper() -> bool:\n    return True\n",
+        )
+    elif mutate_kind in ("inject_pob_init_s603_ignored", "inject_build_release_s603_ignored"):
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\ndef _extra():\n    return subprocess.run(['true'], check=False)\n",
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inject_http_guard_alias_import":
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\nfrom subprocess import run as _r\ndef _extra():\n    return _r(['true'], check=False)\n",
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inject_env_scrub_os_system":
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\nimport os as _os\ndef _extra():\n    return _os.system('true')\n",
             encoding="utf-8",
         )
 
@@ -314,6 +332,271 @@ def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_p
 
 
 
+
+
+def _prepare_mutated_snapshot(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    rel_path: str,
+    snippet: str,
+    tamper_keys: tuple[str, ...],
+    *,
+    replace_pair: tuple[str, str] | None = None,
+) -> tuple[Path, Path]:
+    import json
+
+    ratchet_mod = load_script("check_diagnostic_ratchet")
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / rel_path
+    content = target.read_text(encoding="utf-8")
+    if replace_pair is not None:
+        old_text, new_text = replace_pair
+        assert old_text in content
+        target.write_text(content.replace(old_text, new_text, 1), encoding="utf-8")
+    else:
+        target.write_text(content + snippet, encoding="utf-8")
+    baseline_path = snap / "policy" / "diagnostic-baseline.json"
+    baseline = ratchet_mod.parse_diagnostic_baseline(baseline_path.read_text(encoding="utf-8"))
+    for key in tamper_keys:
+        baseline["counts"][key] = 99
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    return snap, baseline_path
+
+
+def test_f08_rejects_non_string_allowed_release_prefix(
+    tmp_path: Path, load_script: Callable[[str], ModuleType]
+) -> None:
+    snap, _ = _prepare_mutated_snapshot(
+        tmp_path,
+        load_script,
+        "installer/build_release.py",
+        "",
+        (),
+        replace_pair=(
+            "ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (",
+            "ALLOWED_RELEASE_PREFIXES: tuple[object, ...] = (123, ",
+        ),
+    )
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F08_release_exclusions: installer/build_release.py ALLOWED_RELEASE_PREFIXES entries must be strings" in out.splitlines()
+
+
+@pytest.mark.parametrize(
+    "rel_path, snippet, tamper_key",
+    [
+        ("backend/app/security/http_guard.py", "\n# noqa: BLE001\n", "escape|backend/app/security/http_guard.py|py_suppression"),
+        ("backend/app/security/http_guard.py", "\n# ruff: noqa: S603\n", "escape|backend/app/security/http_guard.py|py_suppression"),
+        ("backend/app/security/http_guard.py", "\n# flake8: noqa: S603\n", "escape|backend/app/security/http_guard.py|py_suppression"),
+        ("backend/app/security/http_guard.py", "\n_x = 1  # type: ignore[assignment]\n", "escape|backend/app/security/http_guard.py|py_suppression"),
+        ("backend/app/security/http_guard.py", "\n_x = 1  # pyright: ignore[reportReturnType]\n", "escape|backend/app/security/http_guard.py|py_suppression"),
+        ("backend/app/security/http_guard.py", "\ndef _probe_any(x: Any) -> int:\n    return 1\n", "escape|backend/app/security/http_guard.py|py_any_or_cast"),
+        ("backend/app/security/http_guard.py", "\nfrom typing import cast as c\n", "escape|backend/app/security/http_guard.py|py_any_or_cast"),
+        ("backend/app/security/http_guard.py", "\nX = Any\n", "escape|backend/app/security/http_guard.py|py_any_or_cast"),
+        ("installer/build_release.py", "\n# noqa: BLE001\n", "escape|installer/build_release.py|py_suppression"),
+        ("scripts/fitness_checks.py", "\n# noqa: BLE001\n", "escape|scripts/fitness_checks.py|py_suppression"),
+        ("backend/app/pob_engine/capability_jail.lua", "\n-- # noqa: F001\n", "escape|backend/app/pob_engine/capability_jail.lua|py_suppression"),
+    ],
+)
+def test_f10_tcb_zero_debt_ignores_tampered_baseline(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    rel_path: str,
+    snippet: str,
+    tamper_key: str,
+) -> None:
+    snap, _ = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, (tamper_key,))
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    expected = f"FAIL F10_escape_ceilings: TCB zero-debt escape violated: {tamper_key} 1 > 0"
+    assert expected in out.splitlines(), out
+
+
+@pytest.mark.parametrize(
+    "case_id, code, expected_hits",
+    [
+        ("os_posix_spawn", "import os\nos.posix_spawn('/bin/true', ['/bin/true'], {})\n", [(2, "os.posix_spawn")]),
+        ("os_posix_spawnp", "import os\nos.posix_spawnp('true', ['true'], {})\n", [(2, "os.posix_spawnp")]),
+        ("os_fork", "import os\nos.fork()\n", [(2, "os.fork")]),
+        ("os_forkpty", "import os\nos.forkpty()\n", [(2, "os.forkpty")]),
+        ("dotted_os_path_system", "import os.path\nos.system('true')\n", [(2, "os.system")]),
+        ("importlib_subprocess", "import importlib\nimportlib.import_module('subprocess')\n", [(2, "dynamic_import:subprocess")]),
+        ("from_importlib_subprocess", "from importlib import import_module\nimport_module('subprocess')\n", [(2, "dynamic_import:subprocess")]),
+        ("dunder_import_subprocess", "__import__('subprocess')\n", [(1, "dynamic_import:subprocess")]),
+        ("escaped_dunder_import_subprocess", r"__import__('\x73ubprocess')" + "\n", [(1, "dynamic_import:subprocess")]),
+        ("alias_subprocess_run", "import subprocess\nf = subprocess.run\n", [(2, "subprocess.run")]),
+        ("return_subprocess_run", "import subprocess\ndef g():\n    return subprocess.run\n", [(3, "subprocess.run")]),
+        ("pass_subprocess_run_arg", "import subprocess\nfoo(subprocess.run)\n", [(2, "subprocess.run")]),
+        ("asyncio_nested_sub", "import asyncio\nasync def g():\n    await asyncio.subprocess.create_subprocess_exec('true')\n", [(3, "asyncio.subprocess.create_subprocess_exec")]),
+        ("asyncio_sub_alias", "import asyncio.subprocess as sp\nasync def g():\n    await sp.create_subprocess_exec('true')\n", [(3, "asyncio.subprocess.create_subprocess_exec")]),
+        ("from_asyncio_sub", "from asyncio.subprocess import create_subprocess_exec\nasync def g():\n    await create_subprocess_exec('true')\n", [(3, "from_asyncio:create_subprocess_exec")]),
+        ("pty_spawn", "import pty\npty.spawn('/bin/sh')\n", [(2, "pty.spawn")]),
+        ("from_pty_spawn", "from pty import spawn\nspawn('/bin/sh')\n", [(2, "from_pty:spawn")]),
+        ("getattr_subprocess_run", "import subprocess\ngetattr(subprocess, 'run')\n", [(2, "getattr:subprocess.run")]),
+        ("getattr_subprocess_dyn", "import subprocess\nname = 'run'\ngetattr(subprocess, name)\n", [(3, "getattr:subprocess.<dynamic>")]),
+        ("getattr_os_system", "import os\ngetattr(os, 'system')\n", [(2, "getattr:os.system")]),
+        ("getattr_asyncio_exec", "import asyncio\ngetattr(asyncio, 'create_subprocess_exec')\n", [(2, "getattr:asyncio.create_subprocess_exec")]),
+        ("allow_popen_annotation", "import subprocess\nclass C:\n    p: subprocess.Popen[str] | None = None\n", []),
+        ("allow_timeout_except", "import subprocess\ntry:\n    pass\nexcept subprocess.TimeoutExpired:\n    pass\n", []),
+        ("allow_create_no_window", "import subprocess\nflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n", []),
+        ("allow_os_statvfs_flag", "import os\ndef f(attr_name: str):\n    return getattr(os, attr_name, None)\n", []),
+    ],
+)
+def test_f03_catches_expanded_exec_bypasses(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    code: str,
+    expected_hits: list[tuple[int, str]],
+) -> None:
+    fitness_checks = load_script("fitness_checks")
+    target = tmp_path / "sample.py"
+    target.write_text(code, encoding="utf-8")
+    hits = fitness_checks._count_exec_call_sites(target, code)
+    assert hits == expected_hits, case_id
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "backend/mcp_server.py",
+        "backend/evals/run_eval.py",
+        "backend/scripts/poe2_tool.py",
+    ],
+)
+def test_f03_scans_release_scripts_and_mcp(
+    tmp_path: Path, load_script: Callable[[str], ModuleType], rel_path: str
+) -> None:
+    snap = tmp_path / "snap"
+    (snap / "backend" / "app").mkdir(parents=True)
+    target = snap / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("import os.path\nos.system('true')\n", encoding="utf-8")
+    fitness_checks = load_script("fitness_checks")
+    err = fitness_checks._check_f03_no_banned_cli_or_env(snap)
+    assert err == f"exec call-site ceiling exceeded in {rel_path}: 1 > 0 (2:os.system)"
+
+
+def _has_tool(name: str) -> bool:
+    return (Path(sys.executable).parent / name).is_file() or shutil.which(name) is not None
+
+
+@pytest.mark.skipif(
+    not (_has_tool("ruff") and _has_tool("pyright")),
+    reason="ruff and pyright are required for zero-debt ratchet mutation checks",
+)
+@pytest.mark.parametrize(
+    "case_id, rel_path, snippet, expected_lines",
+    [
+        (
+            "inject_noqa",
+            "backend/app/security/http_guard.py",
+            "\n# noqa: BLE001\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_ruff_noqa",
+            "backend/app/security/http_guard.py",
+            "\n# ruff: noqa: S603\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_flake8_noqa",
+            "backend/app/security/http_guard.py",
+            "\n# flake8: noqa: S603\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_type_ignore",
+            "backend/app/security/http_guard.py",
+            "\n_x = 1  # type: ignore[assignment]\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_pyright_ignore",
+            "backend/app/security/http_guard.py",
+            "\n_x = 1  # pyright: ignore[reportReturnType]\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_any_annotation",
+            "backend/app/security/http_guard.py",
+            "\ndef _probe_any(x: Any) -> int:\n    return 1\n",
+            (
+                "  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_any_or_cast: 1 > 0",
+                "  TCB_ZERO_DEBT ruff|backend/app/security/http_guard.py|F821: 1 > 0",
+            ),
+        ),
+        (
+            "inject_cast_as",
+            "backend/app/security/http_guard.py",
+            "\nfrom typing import cast as _c\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_any_or_cast: 1 > 0",),
+        ),
+        (
+            "inject_eq_any",
+            "backend/app/security/http_guard.py",
+            "\n_X = Any\n",
+            ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_any_or_cast: 1 > 0",),
+        ),
+        (
+            "inject_pyright_error",
+            "backend/app/security/http_guard.py",
+            "\ndef _probe_pyright(x: int) -> str:\n    return x\n",
+            (
+                "  TCB_ZERO_DEBT pyright|backend/app/security/http_guard.py|reportReturnType: 1 > 0",
+                "  TCB_ZERO_DEBT pyright|backend/app/security/http_guard.py|reportUnusedFunction: 1 > 0",
+            ),
+        ),
+        (
+            "inject_subprocess_s603",
+            "backend/app/security/http_guard.py",
+            "\nimport subprocess as _sp\ndef _probe_sp(cmd: list[str]) -> object:\n    return _sp.run(cmd, check=False)\n",
+            ("  TCB_ZERO_DEBT ruff|backend/app/security/http_guard.py|S603: 1 > 0",),
+        ),
+        (
+            "inject_build_release_extra_s603",
+            "installer/build_release.py",
+            "\ndef _probe_br(cmd: list[str]) -> object:\n    return subprocess.run(cmd, check=False)\n",
+            ("  TCB_ZERO_DEBT ruff|installer/build_release.py|S603: 5 > 4",),
+        ),
+        (
+            "inject_fitness_checks_debt",
+            "scripts/fitness_checks.py",
+            "\n# noqa: BLE001\n",
+            ("  TCB_ZERO_DEBT escape|scripts/fitness_checks.py|py_suppression: 1 > 0",),
+        ),
+        (
+            "inject_pob_engine_extra_s603",
+            "backend/app/pob_engine/__init__.py",
+            "\ndef _probe_pe(cmd: list[str]) -> object:\n    return subprocess.run(cmd, check=False)\n",
+            ("  TCB_ZERO_DEBT ruff|backend/app/pob_engine/__init__.py|S603: 2 > 1",),
+        ),
+    ],
+)
+def test_zero_debt_ratchet_catches_all_tcb_mutations(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    case_id: str,
+    rel_path: str,
+    snippet: str,
+    expected_lines: tuple[str, ...],
+) -> None:
+    tamper_keys = tuple(line.split(": ", 1)[0].removeprefix("  TCB_ZERO_DEBT ") for line in expected_lines)
+    snap, baseline_path = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, tamper_keys)
+    ratchet_script = REPO / "scripts" / "check_diagnostic_ratchet.py"
+    proc = subprocess.run(
+        [sys.executable, str(ratchet_script), "--check", "--root", str(snap), "--baseline", str(baseline_path), "--python", sys.executable],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, f"{case_id}:\n{out}"
+    out_lines = out.splitlines()
+    for expected in expected_lines:
+        assert expected in out_lines, f"{case_id}: missing {expected!r} in:\n{out}"
 
 
 @pytest.mark.parametrize(

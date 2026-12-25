@@ -37,10 +37,6 @@ from app.security.pob_sandbox import (
 
 logger = logging.getLogger(__name__)
 
-
-def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(val, dict)
-
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).resolve().parent / "worker.py"
 BOOT_TIMEOUT_S = 60.0
@@ -61,12 +57,31 @@ TRY_MODS_TIMEOUT_S = 60.0
 FAILURE_BACKOFF_S = 600.0
 
 
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _as_dict_list(val: object) -> list[dict[str, object]] | None:
+    if not _is_obj_list(val):
+        return None
+    out: list[dict[str, object]] = []
+    for item in val:
+        if not _is_obj_dict(item) or not all(isinstance(k, str) for k in item):
+            return None
+        out.append({str(k): v for k, v in item.items()})
+    return out
+
+
 def _configured_install_dir() -> str:
     try:
         from app.config import get_settings
 
         return (get_settings().pob2_install_dir or "").strip()
-    except Exception:  # noqa: BLE001 - settings are optional for the engine
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
         return ""
 
 
@@ -170,7 +185,7 @@ def pob_safe_item_text(item_text: str) -> str:
     header, sep, rest = item_text.replace("\r\n", "\n").partition(_SECTION_SEP)
     if header.isascii():
         return item_text
-    lines = []
+    lines: list[str] = []
     for line in header.split("\n"):
         if line.strip() and not line.isascii() and ":" not in line:
             line = ascii_item_name(line) or "Item"
@@ -381,7 +396,7 @@ class PobEngine:
             with self._lock:
                 try:
                     self._ensure_started()
-                except Exception as exc:  # noqa: BLE001
+                except (PobEngineError, OSError, RuntimeError, ValueError) as exc:
                     self._fail("engine", exc)
                     logger.warning("PoB2 calc engine unavailable: %s", exc)
         if self.available():
@@ -455,15 +470,14 @@ class PobEngine:
             return None
         return self._run_item_op(build_xml, {"op": "audit"}, AUDIT_TIMEOUT_S, "audit")
 
-    def skill_details(self, build_xml: str) -> list[dict[str, Any]] | None:
+    def skill_details(self, build_xml: str) -> list[dict[str, object]] | None:
         """Every skill of ``build_xml``: its gems with their effect text, and PoB2's stats with it as main skill."""
         if not build_xml or not self.available():
             return None
         result = self._run_item_op(build_xml, {"op": "skills"}, SKILLS_TIMEOUT_S, "read the skills with")
-        skills = (result or {}).get("skills")
-        return skills if isinstance(skills, list) else None
+        return _as_dict_list((result or {}).get("skills"))
 
-    def all_gems(self) -> list[dict[str, Any]] | None:
+    def all_gems(self) -> list[dict[str, object]] | None:
         """Every skill and support gem PoB2 knows (see headless.lua ``poa_gems``). Needs no build."""
         if not self.available():
             return None
@@ -477,10 +491,9 @@ class PobEngine:
                 logger.warning("PoB2 gem list unavailable: %s", exc)
                 self._kill()
                 return None
-        gems = result.get("gems")
-        return gems if isinstance(gems, list) else None
+        return _as_dict_list(result.get("gems"))
 
-    def try_mods(self, build_xml: str, slot: str, variants: list[list[str]]) -> list[dict[str, Any] | None] | None:
+    def try_mods(self, build_xml: str, slot: str, variants: list[list[str]]) -> list[dict[str, object] | None] | None:
         """Stats of ``build_xml`` with the item in ``slot`` rebuilt from each list of explicit mod lines.
 
         The base, quality, runes and implicits stay. One answer per variant; None for a variant PoB2
@@ -492,9 +505,17 @@ class PobEngine:
             build_xml, {"op": "try_mods", "slot": slot, "variants": variants}, TRY_MODS_TIMEOUT_S, "try mods on"
         )
         results = (result or {}).get("results")
-        if not isinstance(results, list) or len(results) != len(variants):
+        if not _is_obj_list(results) or len(results) != len(variants):
             return None
-        return [r or None for r in results]
+        out: list[dict[str, object] | None] = []
+        for item in results:
+            if not item:
+                out.append(None)
+            elif _is_obj_dict(item) and all(isinstance(k, str) for k in item):
+                out.append({str(k): v for k, v in item.items()})
+            else:
+                return None
+        return out
 
     def equip_item(self, build_xml: str, item_text: str, slot: str) -> dict[str, Any] | None:
         """Put ``item_text`` into ``slot`` (a PoB2 slot name such as "Ring 2") of ``build_xml``.

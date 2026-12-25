@@ -168,7 +168,8 @@ def _ascii_path(path: Path) -> str | None:
         return text
     try:
         buf = ctypes.create_unicode_buffer(1024)
-        if ctypes.windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None and windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
             return buf.value
     except (AttributeError, OSError):
         pass
@@ -210,7 +211,19 @@ def boot(install_dir: Path, *, luajit_lib: str | None = None, user_dir: Path | N
     return lua
 
 
-def _reply(payload: dict) -> None:
+WORKER_RECOVERABLE_ERRORS = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+    ctypes.ArgumentError,
+)
+
+
+def _reply(payload: dict[str, object]) -> None:
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
 
@@ -244,7 +257,7 @@ def main() -> int:
         )
         user_dir = Path(args.user_dir) if args.user_dir else None
         lua = boot(Path(args.install_dir), luajit_lib=args.luajit_lib, user_dir=user_dir)
-    except Exception as exc:  # noqa: BLE001 - report any boot failure to the parent
+    except WORKER_RECOVERABLE_ERRORS as exc:
         _reply({"ok": False, "ready": False, "error": f"PoB2 failed to start: {exc}"})
         return 1
     _reply({"ok": True, "ready": True})
@@ -274,7 +287,7 @@ def main() -> int:
                 _reply(json.loads(lua.call("poa_try_mods", arg)))
             else:
                 _reply({"ok": False, "error": f"unknown op: {op}"})
-        except Exception as exc:  # noqa: BLE001 - one bad request must not kill the worker
+        except WORKER_RECOVERABLE_ERRORS as exc:
             _reply({"ok": False, "error": str(exc)[:500]})
     return 0
 
