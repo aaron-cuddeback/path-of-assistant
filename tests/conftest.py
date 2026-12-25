@@ -1,7 +1,32 @@
+import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from pathlib import Path
+from types import ModuleType
 
 import pytest
+
+
+def _load_support() -> ModuleType:
+    key = "_poa_tests_support"
+    existing = sys.modules.get(key)
+    if existing is not None:
+        return existing
+    support_path = Path(__file__).resolve().parent / "_support.py"
+    spec = importlib.util.spec_from_file_location(key, support_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {support_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_SUPPORT = _load_support()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -39,3 +64,53 @@ def _isolate_root_tmpdir(tmp_path_factory: pytest.TempPathFactory):
             else:
                 os.environ[k] = v
         tempfile.tempdir = old_tempdir
+
+
+@pytest.fixture
+def load_script() -> Callable[[str], ModuleType]:
+    def _load(name: str) -> ModuleType:
+        return _SUPPORT.load_repo_module("scripts", name)
+
+    return _load
+
+
+@pytest.fixture
+def load_installer() -> Callable[[str], ModuleType]:
+    def _load(name: str) -> ModuleType:
+        return _SUPPORT.load_repo_module("installer", name)
+
+    return _load
+
+
+@pytest.fixture
+def install_updater_policy() -> Callable[[Path], None]:
+    return _SUPPORT.install_updater_policy
+
+
+@pytest.fixture
+def release_stage_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., tuple[Path, ModuleType]]:
+    def _make(
+        *,
+        extra_files: dict[str, bytes] | None = None,
+        launch_sh: bytes = b"#!/usr/bin/env bash\r\necho hi\r\n",
+    ) -> tuple[Path, ModuleType]:
+        return _SUPPORT.make_release_stage(
+            tmp_path,
+            monkeypatch,
+            extra_files=extra_files,
+            launch_sh=launch_sh,
+        )
+
+    return _make
+
+
+@pytest.fixture
+def spawn_module_subprocess() -> Callable[..., subprocess.Popen[str]]:
+    return _SUPPORT.spawn_module_subprocess
+
+
+@pytest.fixture
+def hold_exclusive_lock() -> Callable[..., AbstractContextManager[subprocess.Popen[str]]]:
+    return _SUPPORT.hold_exclusive_lock
