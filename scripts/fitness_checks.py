@@ -552,9 +552,9 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 for i in range(1, len(parts) + 1):
                     known_mods.add(".".join(parts[:i]))
 
-    # Build per-module import bindings and symbol-to-candidate re-export map
-    mod_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
-    mod_aliases: dict[str, dict[str, str]] = {}
+    # Build per-file import bindings and symbol-to-candidate re-export map
+    file_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
+    file_aliases: dict[str, dict[str, str]] = {}
     parsed_trees: list[tuple[str, str, ast.Module]] = []
     for rel, p, text in py_files:
         mod = _module_from_rel(rel)
@@ -584,15 +584,15 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                     if sub_mod in known_mods:
                         alias_map[local] = sub_mod
                     sym_map[local] = (src_mod, al.name)
-        mod_sym_imports[mod] = sym_map
-        mod_aliases[mod] = alias_map
+        file_sym_imports[rel] = sym_map
+        file_aliases[rel] = alias_map
 
     # Propagate cross-file re-exports (e.g. from app.ai.mod import fn as pub -> from reexp import pub)
     resolved_sym: dict[tuple[str, str], tuple[str, str]] = {k: k for k in candidates}
-    for _ in range(len(mod_sym_imports) + 1):
+    for _ in range(len(parsed_trees) + 1):
         changed = False
-        for mod, sym_map in mod_sym_imports.items():
-            for local_sym, target in sym_map.items():
+        for rel, mod, _tree in parsed_trees:
+            for local_sym, target in file_sym_imports[rel].items():
                 if (mod, local_sym) in resolved_sym:
                     continue
                 if target in resolved_sym:
@@ -615,9 +615,9 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
     roots: set[tuple[str, str]] = set()
     edges: dict[tuple[str, str], set[tuple[str, str]]] = {k: set() for k in candidates}
 
-    def _scan_scope(mod: str, node: ast.AST, owner: tuple[str, str] | None) -> None:
-        sym_map = mod_sym_imports.get(mod, {})
-        alias_map = mod_aliases.get(mod, {})
+    def _scan_scope(rel: str, mod: str, node: ast.AST, owner: tuple[str, str] | None) -> None:
+        sym_map = file_sym_imports.get(rel, {})
+        alias_map = file_aliases.get(rel, {})
         for cur in ast.walk(node):
             target_cand: tuple[str, str] | None = None
             if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
@@ -643,7 +643,7 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 elif owner != target_cand:
                     edges[owner].add(target_cand)
 
-    for _rel, mod, tree in parsed_trees:
+    for rel, mod, tree in parsed_trees:
         for stmt in tree.body:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 continue
@@ -651,14 +651,14 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (mod, stmt.name) in candidates:
                 owner = (mod, stmt.name)
                 for dec in stmt.decorator_list:
-                    _scan_scope(mod, dec, None)
-                _scan_scope(mod, stmt.args, owner)
+                    _scan_scope(rel, mod, dec, None)
+                _scan_scope(rel, mod, stmt.args, owner)
                 if stmt.returns is not None:
-                    _scan_scope(mod, stmt.returns, owner)
+                    _scan_scope(rel, mod, stmt.returns, owner)
                 for child in stmt.body:
-                    _scan_scope(mod, child, owner)
+                    _scan_scope(rel, mod, child, owner)
             else:
-                _scan_scope(mod, stmt, None)
+                _scan_scope(rel, mod, stmt, None)
 
     live: set[tuple[str, str]] = set()
     q = deque(roots)

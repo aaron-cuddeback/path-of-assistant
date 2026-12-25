@@ -296,4 +296,16 @@ def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_p
     rc, out, _ = _run_fitness(snap)
     assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
 
+    # 7. Colliding module names (backend/tests/conftest.py vs tests/conftest.py) keep separate bindings
+    be_conf = snap / "backend" / "tests" / "conftest.py"
+    top_conf = snap / "tests" / "conftest.py"
+    be_orig = be_conf.read_text(encoding="utf-8") if be_conf.exists() else ""
+    top_orig = top_conf.read_text(encoding="utf-8") if top_conf.exists() else ""
+    be_conf.write_text(be_orig + "\nfrom app.security.updater_guard import parent_pkg_helper\n_ = parent_pkg_helper()\n", encoding="utf-8")
+    top_conf.write_text(top_orig + "\n", encoding="utf-8")
+    caller.write_text(caller_orig, encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+
 
