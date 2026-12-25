@@ -94,6 +94,7 @@ OS_EXEC_FUNCS = frozenset(
         "posix_spawnp",
         "fork",
         "forkpty",
+        "startfile",
     }
 )
 _OS_EXEC_NAME_RE = re.compile(r"\b(?:" + "|".join(sorted(OS_EXEC_FUNCS)) + r")\b")
@@ -209,14 +210,14 @@ def _check_f02_cors_strict(root: Path) -> str | None:
     return None
 
 
-_DYNAMIC_IMPORT_PREFIXES = ("subprocess", "pty", "asyncio", "os")
+_DYNAMIC_IMPORT_PREFIXES = ("subprocess", "pty", "asyncio", "os", "posix", "nt")
 _EXEC_PREFILTER_RE = re.compile(
     r"\b(?:subprocess|pty|create_subprocess_exec|create_subprocess_shell|"
     + "|".join(sorted(OS_EXEC_FUNCS))
     + r")\b"
 )
 _ESCAPED_CALL_RE = re.compile(r"\\(?:x|u|U)")
-_DYN_DISPATCH_RE = re.compile(r"\b(?:getattr|__import__|import_module)\b")
+_DYN_DISPATCH_RE = re.compile(r"\b(?:getattr|__getattribute__|__import__|import_module)\b")
 
 
 def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
@@ -252,8 +253,8 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
                     top = name.split(".", 1)[0]
                     if top == "subprocess":
                         sub_aliases.add("subprocess")
-                    elif top == "os":
-                        os_aliases.add("os")
+                    elif top in ("os", "posix", "nt"):
+                        os_aliases.add(top)
                     elif top == "asyncio":
                         asyncio_aliases.add("asyncio")
                     elif top == "pty":
@@ -263,7 +264,7 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
                 else:
                     if name == "subprocess":
                         sub_aliases.add(alias.asname)
-                    elif name == "os":
+                    elif name in ("os", "posix", "nt"):
                         os_aliases.add(alias.asname)
                     elif name == "asyncio":
                         asyncio_aliases.add(alias.asname)
@@ -277,7 +278,7 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
                 if alias.name == "*":
                     if mod == "subprocess":
                         sub_func_aliases.update(SUBPROCESS_FUNCS)
-                    elif mod == "os":
+                    elif mod in ("os", "posix", "nt"):
                         os_func_aliases.update(OS_EXEC_FUNCS)
                     elif mod in ("asyncio", "asyncio.subprocess"):
                         asyncio_func_aliases.update(ASYNCIO_SUBPROCESS_FUNCS)
@@ -289,7 +290,7 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
                 bound = alias.asname or alias.name
                 if mod == "subprocess" and alias.name in SUBPROCESS_FUNCS:
                     sub_func_aliases.add(bound)
-                elif mod == "os" and alias.name in OS_EXEC_FUNCS:
+                elif mod in ("os", "posix", "nt") and alias.name in OS_EXEC_FUNCS:
                     os_func_aliases.add(bound)
                 elif mod == "asyncio" and alias.name == "subprocess":
                     asyncio_sub_aliases.add(bound)
@@ -432,11 +433,16 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
             if dyn_mod is not None:
                 _record(call, f"dynamic_import:{dyn_mod}")
         if has_exec_aliases:
+            ga_pair: tuple[ast.expr, ast.expr] | None = None
             if isinstance(call.func, ast.Name) and call.func.id == "getattr" and len(call.args) >= 2:
-                tgt = _getattr_target(call.args[0])
+                ga_pair = (call.args[0], call.args[1])
+            elif isinstance(call.func, ast.Attribute) and call.func.attr == "__getattribute__" and len(call.args) >= 1:
+                ga_pair = (call.func.value, call.args[0])
+            if ga_pair is not None:
+                tgt = _getattr_target(ga_pair[0])
                 if tgt is not None:
                     label, func_set, allow_dynamic = tgt
-                    attr_arg = call.args[1]
+                    attr_arg = ga_pair[1]
                     if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
                         if attr_arg.value in func_set:
                             _record(call, f"getattr:{label}.{attr_arg.value}")
