@@ -209,7 +209,7 @@ def _check_f02_cors_strict(root: Path) -> str | None:
     return None
 
 
-_DYNAMIC_IMPORT_PREFIXES = ("subprocess", "pty", "asyncio.subprocess")
+_DYNAMIC_IMPORT_PREFIXES = ("subprocess", "pty", "asyncio", "os")
 _EXEC_PREFILTER_RE = re.compile(
     r"\b(?:subprocess|pty|create_subprocess_exec|create_subprocess_shell|"
     + "|".join(sorted(OS_EXEC_FUNCS))
@@ -222,7 +222,8 @@ _DYN_DISPATCH_RE = re.compile(r"\b(?:getattr|__import__|import_module)\b")
 def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
     text = src if src is not None else _read(py_path)
     if _EXEC_PREFILTER_RE.search(text) is None and not (
-        _DYN_DISPATCH_RE.search(text) and ("asyncio" in text or _ESCAPED_CALL_RE.search(text))
+        _DYN_DISPATCH_RE.search(text)
+        and ("asyncio" in text or "import_module" in text or "__import__" in text or _ESCAPED_CALL_RE.search(text))
     ):
         return []
     tree = _parse_py(text, str(py_path))
