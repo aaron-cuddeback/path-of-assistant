@@ -1,8 +1,8 @@
 {
   "totals": {
-    "escape": 87,
-    "pyright": 1251,
-    "ruff": 100
+    "escape": 83,
+    "pyright": 1239,
+    "ruff": 99
   },
   "counts": {
     "escape|backend/app/agent.py|py_any_or_cast": 3,
@@ -13,8 +13,6 @@
     "escape|backend/app/item_ratings.py|py_any_or_cast": 3,
     "escape|backend/app/main.py|py_suppression": 3,
     "escape|backend/app/pob_details.py|py_any_or_cast": 1,
-    "escape|backend/app/pob_engine/__init__.py|py_suppression": 2,
-    "escape|backend/app/pob_engine/worker.py|py_suppression": 2,
     "escape|backend/app/pob_parser.py|py_suppression": 1,
     "escape|backend/app/sessions.py|py_suppression": 1,
     "escape|backend/app/tools/equip_compared.py|py_suppression": 2,
@@ -103,13 +101,6 @@
     "pyright|backend/app/pob_details.py|reportUnknownArgumentType": 3,
     "pyright|backend/app/pob_details.py|reportUnknownMemberType": 7,
     "pyright|backend/app/pob_details.py|reportUnknownVariableType": 7,
-    "pyright|backend/app/pob_engine/__init__.py|reportUnknownArgumentType": 2,
-    "pyright|backend/app/pob_engine/__init__.py|reportUnknownMemberType": 1,
-    "pyright|backend/app/pob_engine/__init__.py|reportUnknownVariableType": 3,
-    "pyright|backend/app/pob_engine/worker.py|reportAttributeAccessIssue": 1,
-    "pyright|backend/app/pob_engine/worker.py|reportMissingTypeArgument": 1,
-    "pyright|backend/app/pob_engine/worker.py|reportUnknownMemberType": 3,
-    "pyright|backend/app/pob_engine/worker.py|reportUnknownParameterType": 1,
     "pyright|backend/app/pob_parser.py|reportArgumentType": 2,
     "pyright|backend/app/pob_parser.py|reportAttributeAccessIssue": 4,
     "pyright|backend/app/pob_parser.py|reportUnknownArgumentType": 16,
@@ -166,7 +157,6 @@
     "ruff|backend/app/overlay_state.py|BLE001": 3,
     "ruff|backend/app/passive_tree.py|B019": 1,
     "ruff|backend/app/pob_details.py|ANN401": 1,
-    "ruff|backend/app/pob_engine/__init__.py|S603": 1,
     "ruff|backend/app/pob_parser.py|BLE001": 3,
     "ruff|backend/app/sessions.py|BLE001": 6,
     "ruff|backend/app/tools/trade.py|ANN401": 9,

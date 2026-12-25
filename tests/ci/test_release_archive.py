@@ -455,3 +455,59 @@ def test_build_release_exclusive_lock_times_out_when_held_by_peer(
                 pass
 
 
+
+def test_load_is_protected_path_error_paths_and_restores_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_installer: Callable[[str], ModuleType],
+) -> None:
+    import types
+
+    br = load_installer("build_release")
+    br._load_is_protected_path.cache_clear()
+
+    missing_backend = tmp_path / "missing"
+    missing_backend.mkdir()
+    with pytest.raises(RuntimeError) as missing_exc:
+        br._load_is_protected_path(missing_backend)
+    assert str(missing_exc.value) == f"Missing updater policy module: {missing_backend / 'app' / 'updater.py'}"
+
+    bad_spec_backend = tmp_path / "bad_spec"
+    (bad_spec_backend / "app").mkdir(parents=True)
+    (bad_spec_backend / "app" / "updater.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(br.importlib.util, "spec_from_file_location", lambda *_a, **_k: None)
+    with pytest.raises(RuntimeError) as bad_spec_exc:
+        br._load_is_protected_path(bad_spec_backend)
+    assert str(bad_spec_exc.value) == f"Could not load updater module from {bad_spec_backend / 'app' / 'updater.py'}"
+    monkeypatch.undo()
+
+    no_export_backend = tmp_path / "no_export"
+    (no_export_backend / "app").mkdir(parents=True)
+    (no_export_backend / "app" / "updater.py").write_text("X = 1\n", encoding="utf-8")
+    sentinel_app = types.ModuleType("app")
+    sentinel_sub = types.ModuleType("app.keep")
+    orig_path = list(sys.path)
+    orig_app = sys.modules.get("app")
+    orig_sub = sys.modules.get("app.keep")
+    orig_bcode = sys.dont_write_bytecode
+    sys.modules["app"] = sentinel_app
+    sys.modules["app.keep"] = sentinel_sub
+    try:
+        with pytest.raises(RuntimeError) as no_export_exc:
+            br._load_is_protected_path(no_export_backend)
+        assert str(no_export_exc.value) == f"{no_export_backend / 'app' / 'updater.py'} does not export is_protected_path"
+        assert sys.path == orig_path
+        assert sys.modules.get("app") is sentinel_app
+        assert sys.modules.get("app.keep") is sentinel_sub
+        assert sys.dont_write_bytecode is orig_bcode
+    finally:
+        br._load_is_protected_path.cache_clear()
+        sys.path[:] = orig_path
+        if orig_app is None:
+            sys.modules.pop("app", None)
+        else:
+            sys.modules["app"] = orig_app
+        if orig_sub is None:
+            sys.modules.pop("app.keep", None)
+        else:
+            sys.modules["app.keep"] = orig_sub

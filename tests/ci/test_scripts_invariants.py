@@ -225,3 +225,96 @@ def test_check_diagnostic_ratchet_collect_all_synthetic_repo(
         "pyright|backend/app/sample.py|reportGeneralTypeIssues": 1,
         "ruff|backend/app/sample.py|F401": 1,
     }
+
+
+def test_find_bin_searches_win32_scripts_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    scripts_dir = tmp_path / "venv" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    fake_py = scripts_dir / "python.exe"
+    fake_py.write_bytes(b"")
+    fake_ruff = scripts_dir / "ruff.exe"
+    fake_ruff.write_bytes(b"")
+    monkeypatch.setattr(ratchet.sys, "platform", "win32")
+    monkeypatch.setattr(ratchet.shutil, "which", lambda _name: None)
+    assert ratchet._find_bin("ruff", str(fake_py)) == fake_ruff
+
+
+def test_collect_tsc_uses_tsc_cmd_on_win32(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    fe_dir = tmp_path / "frontend"
+    bin_dir = fe_dir / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    tsc_cmd = bin_dir / "tsc.cmd"
+    tsc_cmd.write_text("", encoding="utf-8")
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ratchet.sys, "platform", "win32")
+    monkeypatch.setattr(ratchet.subprocess, "run", _fake_run)
+    assert ratchet._collect_tsc(tmp_path, fe_dir) == {}
+    assert seen_cmds == [[str(tsc_cmd), "--noEmit"]]
+
+
+@pytest.mark.parametrize(
+    "payload, expected_msg",
+    [
+        ("[]", "Diagnostic baseline must be a JSON object"),
+        ('{"totals": {}}', "Diagnostic baseline must contain object fields 'totals' and 'counts'"),
+        ('{"counts": {}}', "Diagnostic baseline must contain object fields 'totals' and 'counts'"),
+        ('{"totals": {"ruff": "bad"}, "counts": {}}', "Diagnostic baseline 'totals' must map str to int"),
+        ('{"totals": {"ruff": true}, "counts": {}}', "Diagnostic baseline 'totals' must map str to int"),
+        ('{"totals": {}, "counts": {"k": "bad"}}', "Diagnostic baseline 'counts' must map str to int"),
+        ('{"totals": {}, "counts": {"k": false}}', "Diagnostic baseline 'counts' must map str to int"),
+    ],
+)
+def test_parse_diagnostic_baseline_rejects_invalid_shapes(
+    load_script: Callable[[str], ModuleType],
+    payload: str,
+    expected_msg: str,
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    with pytest.raises(ValueError) as exc_info:
+        ratchet.parse_diagnostic_baseline(payload)
+    assert str(exc_info.value) == expected_msg
+
+
+def test_write_baseline_omits_tcb_governed_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    out_path = tmp_path / "diagnostic-baseline.json"
+    fake_current = {
+        "ruff|installer/build_release.py|S603": 4,
+        "ruff|backend/app/pob_engine/__init__.py|S603": 1,
+        "ruff|backend/app/main.py|S603": 1,
+        "pyright|backend/app/main.py|reportUnknownMemberType": 2,
+    }
+    monkeypatch.setattr(ratchet, "collect_all", lambda _root, _py, _fe: fake_current)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check_diagnostic_ratchet.py", "--write-baseline", "--baseline", str(out_path)],
+    )
+    assert ratchet.main() == 0
+    written = ratchet.parse_diagnostic_baseline(out_path.read_text(encoding="utf-8"))
+    assert written == {
+        "totals": {"pyright": 2, "ruff": 1},
+        "counts": {
+            "pyright|backend/app/main.py|reportUnknownMemberType": 2,
+            "ruff|backend/app/main.py|S603": 1,
+        },
+    }
+

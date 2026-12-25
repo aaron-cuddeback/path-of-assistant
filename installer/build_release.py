@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import importlib.util
 import io
 import os
 import posixpath
@@ -31,8 +32,9 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,8 +45,44 @@ ZIP_NAME = "PathOfAssistant-win.zip"
 TAR_NAME = "PathOfAssistant-linux.tar.gz"
 MACOS_TAR_NAME = "PathOfAssistant-macos.tar.gz"
 
-sys.path.insert(0, str(ROOT / "backend"))
-from app.updater import is_protected_path  # noqa: E402
+
+@lru_cache(maxsize=4)
+def _load_is_protected_path(backend_dir: Path) -> Callable[[str], bool]:
+    updater_py = backend_dir / "app" / "updater.py"
+    if not updater_py.is_file():
+        raise RuntimeError(f"Missing updater policy module: {updater_py}")
+    spec = importlib.util.spec_from_file_location("_poa_build_updater", updater_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load updater module from {updater_py}")
+    saved_path = list(sys.path)
+    saved_bytecode = sys.dont_write_bytecode
+    saved_mods = {k: v for k, v in sys.modules.items() if k == "app" or k.startswith("app.")}
+    try:
+        sys.dont_write_bytecode = True
+        for k in list(saved_mods):
+            del sys.modules[k]
+        sys.path.insert(0, str(backend_dir))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "is_protected_path", None)
+        if not callable(fn):
+            raise RuntimeError(f"{updater_py} does not export is_protected_path")
+
+        def _check(rel_posix: str) -> bool:
+            return bool(fn(rel_posix))
+
+        return _check
+    finally:
+        sys.dont_write_bytecode = saved_bytecode
+        sys.path[:] = saved_path
+        for k in list(sys.modules):
+            if k == "app" or k.startswith("app."):
+                del sys.modules[k]
+        sys.modules.update(saved_mods)
+
+
+def _is_protected_path(rel_posix: str) -> bool:
+    return _load_is_protected_path(ROOT / "backend")(rel_posix)
 
 _VERSION_RE = re.compile(r'^\s*version="([^"]+)"', re.MULTILINE)
 
@@ -142,7 +180,7 @@ def read_app_version() -> str:
 
 
 def _should_include_tracked(rel_posix: str) -> bool:
-    if is_protected_path(rel_posix):
+    if _is_protected_path(rel_posix):
         return False
     rel_cf = rel_posix.casefold()
     if rel_cf in _EXCLUDED_EXACT_CF:
@@ -226,7 +264,7 @@ def stage_bundle() -> tuple[Path, list[Path]]:
         if not f.is_file():
             continue
         rel = f.relative_to(ROOT).as_posix()
-        if rel in seen or is_protected_path(rel):
+        if rel in seen or _is_protected_path(rel):
             continue
         dst = stage_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)

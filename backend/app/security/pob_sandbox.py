@@ -91,6 +91,8 @@ def _pick_stage_parent(mask_dirs: Sequence[Path]) -> str | None:
 
 
 def _preserved_mount_flags(path: Path) -> int:
+    if sys.platform == "win32":
+        return 0
     flags = 0
     st = os.statvfs(str(path))
     pairs = (
