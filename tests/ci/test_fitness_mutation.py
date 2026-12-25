@@ -437,6 +437,8 @@ def test_f10_tcb_zero_debt_ignores_tampered_baseline(
         ("getattr_subprocess_dyn", "import subprocess\nname = 'run'\ngetattr(subprocess, name)\n", [(3, "getattr:subprocess.<dynamic>")]),
         ("getattr_os_system", "import os\ngetattr(os, 'system')\n", [(2, "getattr:os.system")]),
         ("getattr_asyncio_exec", "import asyncio\ngetattr(asyncio, 'create_subprocess_exec')\n", [(2, "getattr:asyncio.create_subprocess_exec")]),
+        ("getattr_asyncio_dyn", "import asyncio\nname = 'create_subprocess_exec'\ngetattr(asyncio, name)\n", [(3, "getattr:asyncio.<dynamic>")]),
+        ("getattr_asyncio_concat", "import asyncio\ngetattr(asyncio, 'create_subprocess_' + 'exec')\n", [(2, "getattr:asyncio.<dynamic>")]),
         ("allow_popen_annotation", "import subprocess\nclass C:\n    p: subprocess.Popen[str] | None = None\n", []),
         ("allow_timeout_except", "import subprocess\ntry:\n    pass\nexcept subprocess.TimeoutExpired:\n    pass\n", []),
         ("allow_create_no_window", "import subprocess\nflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n", []),
