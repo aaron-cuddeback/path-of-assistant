@@ -5,17 +5,22 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
 
-def test_gen_reference_ignores_untracked_files(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
-    gr = load_script("gen_reference")
+def _load_script(name: str):
+    scripts_dir = str(REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return __import__(name)
+
+
+def test_gen_reference_ignores_untracked_files(tmp_path: Path) -> None:
+    gr = _load_script("gen_reference")
     repo = tmp_path / "repo"
     (repo / "backend" / "app").mkdir(parents=True)
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
@@ -34,8 +39,8 @@ def test_gen_reference_ignores_untracked_files(tmp_path: Path, load_script: Call
     assert "untracked.py" not in after
 
 
-def test_gen_reference_excludes_template_domains(load_script: Callable[[str], ModuleType]) -> None:
-    gr = load_script("gen_reference")
+def test_gen_reference_excludes_template_domains() -> None:
+    gr = _load_script("gen_reference")
     md = gr.generate_markdown(REPO)
     assert "`{val`" not in md
     assert "`{" not in md
@@ -49,22 +54,18 @@ def test_gen_reference_excludes_template_domains(load_script: Callable[[str], Mo
         "backend/data/server_token",
     ],
 )
-def test_sync_game_data_rejects_protected_paths(load_script: Callable[[str], ModuleType], rel_path: str) -> None:
-    sd = load_script("sync_game_data")
+def test_sync_game_data_rejects_protected_paths(rel_path: str) -> None:
+    sd = _load_script("sync_game_data")
     assert sd._is_valid_data_path(rel_path) is False
 
 
-def test_sync_game_data_allows_regular_game_data_json(load_script: Callable[[str], ModuleType]) -> None:
-    sd = load_script("sync_game_data")
+def test_sync_game_data_allows_regular_game_data_json() -> None:
+    sd = _load_script("sync_game_data")
     assert sd._is_valid_data_path("backend/data/weapon_bases.json") is True
 
 
-def test_sync_game_data_rejects_symlink_destination(
-    tmp_path: Path,
-    load_script: Callable[[str], ModuleType],
-    install_updater_policy: Callable[[Path], None],
-) -> None:
-    sd = load_script("sync_game_data")
+def test_sync_game_data_rejects_symlink_destination(tmp_path: Path) -> None:
+    sd = _load_script("sync_game_data")
     upstream = tmp_path / "upstream"
     (upstream / "backend" / "data").mkdir(parents=True)
     subprocess.run(["git", "-C", str(upstream), "init", "-q"], check=True)
@@ -75,7 +76,6 @@ def test_sync_game_data_rejects_symlink_destination(
     subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "init"], check=True)
 
     dest_repo = tmp_path / "dest"
-    install_updater_policy(dest_repo)
     (dest_repo / "backend" / "data").mkdir(parents=True)
     subprocess.run(["git", "-C", str(dest_repo), "init", "-q"], check=True)
     outside = tmp_path / "outside.json"

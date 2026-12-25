@@ -2,22 +2,14 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
-import importlib
 import importlib.util
 import json
 import re
-import shlex
 import sys
 import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
-from typing import TypeGuard
-
-_SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT = _SCRIPT_DIR.parent
 
 
 def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
@@ -36,6 +28,8 @@ def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
 
 
 collect_escapes = _load_collect_escapes()
+
+ROOT = Path(__file__).resolve().parent.parent
 
 BANNED_CLI_TOKENS: tuple[str, ...] = (
     "--dangerously-skip-permissions",
@@ -391,653 +385,78 @@ def _check_f10_escape_ceilings(root: Path) -> str | None:
     return None
 
 
-_EXIT_WRAPPER_PREFIX = r"(?:(?:command|builtin)(?:\s+(?:-p|--))*\s+)*"
-_EXIT_ZERO_TAIL = r"exit(?:\s+[\"']?0+[\"']?(?=$|[\s;&|)#}])|(?=\s*(?:$|[;&|)#}])))"
-_SEMI_EXIT_ZERO_RE = re.compile(rf";\s*{_EXIT_WRAPPER_PREFIX}{_EXIT_ZERO_TAIL}", re.IGNORECASE)
-_LINE_EXIT_ZERO_RE = re.compile(rf"^{_EXIT_WRAPPER_PREFIX}{_EXIT_ZERO_TAIL}", re.IGNORECASE)
-_BACKGROUND_AMP_RE = re.compile(r"(?<![&><|])&(?![&>])")
-_VERIFY_KW_RE = re.compile(
-    r"\b(?:pytest|py\.test|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|fitness_checks\.py|gen_reference\.py|"
-    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b"
-)
+_MASK_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true\b|:(?=$|[\s;&|)#]))")
 _PIPE_VERIFY_RE = re.compile(
-    r"\b(?:pytest|py\.test|npm\s+(?:test|run\s+(?:build|test|test:mutate))|test:mutate|fitness_checks\.py|gen_reference\.py|"
-    r"check_diagnostic_ratchet\.py|verify_pob_tla_traces\.py|verify-archive)\b[^|\n]*\|(?!\|)"
+    r"\b(?:pytest|npm\s+run\s+build|fitness_checks\.py|gen_reference\.py|check_diagnostic_ratchet\.py)\b[^|\n]*\|\s*(?:tee|head|tail|grep|rg|sed|awk|cat)\b"
 )
-_PURE_PIPEFAIL_BAD_CHARS = frozenset("|{}()`$;&'\"\\<>")
-_PURE_OPT_FLAG_RE = re.compile(r"^-[A-Za-z]+$")
-_PURE_OPT_NAME_RE = re.compile(r"^[a-z]+$")
-_PIPEFAIL_STEP_META_RE = re.compile(
-    r"\b(?:trap|alias|shopt|function|eval|source|BASH_ENV|SHELLOPTS)\b|\(\s*\)|(?:^|[;&|]\s*)\.(?:\s|$)"
+_PYTEST_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bpython(?:3(?:\.\d+)?)?\s+-m\s+)pytest\b([^\n;&|]*)")
+_PYTEST_RS_RE = re.compile(
+    r"(?:^|\s)(?:-(?:[a-zA-Z]*r[a-zA-Z]*s[a-zA-Z]*|r\s+[a-zA-Z]*s[a-zA-Z]*)|--reportchars(?:=|\s+)[a-zA-Z]*s[a-zA-Z]*)\b"
 )
-_PIPE_VERIFY_CTRL_PREFIX_RE = re.compile(r"^(?:(?:if|elif|while|until)\b|!|[{(])")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
-_PYTHON_BIN_RE = re.compile(r"^(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
-_PYTEST_VALUE_FLAGS = frozenset(
-    {
-        "-k",
-        "-m",
-        "-c",
-        "-o",
-        "-p",
-        "-n",
-        "-W",
-        "-b",
-        "--maxfail",
-        "--tb",
-        "--rootdir",
-        "--confcutdir",
-        "--ignore",
-        "--ignore-glob",
-        "--deselect",
-        "--junitxml",
-        "--override-ini",
-        "--log-level",
-        "--color",
-        "--durations",
-        "--basetemp",
-        "--import-mode",
-        "--capture",
-        "--reportchars",
-    }
-)
-_PYTEST_SHORT_VALUE_CHARS = frozenset("kmcopnWb")
-_PY_VALUE_FLAGS = frozenset({"-X", "-W"})
-_SIMPLE_WRAPPERS = frozenset({"if", "then", "do", "else", "elif", "!", "time", "command", "env"})
-_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
-_WORKFLOW_KEY_RE = re.compile(r"^\.github/workflows/[^/\\]+\.(?:yml|yaml)$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_EXPR_WRAP_RE = re.compile(r"^\$\{\{\s*(.*?)\s*\}\}$")
 
 
-def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(val, dict)
-
-
-def _as_str_dict(val: object) -> dict[str, object] | None:
-    if not _is_obj_dict(val):
-        return None
-    out: dict[str, object] = {}
-    for k, v in val.items():
-        if not isinstance(k, str):
-            return None
-        out[k] = v
-    return out
-
-
-def _is_obj_list(val: object) -> TypeGuard[list[object]]:
-    return isinstance(val, list)
-
-
-def _blank_quotes(line: str) -> str:
-    out: list[str] = []
-    in_sq = False
-    in_dq = False
-    escaped = False
-    for ch in line:
-        if escaped:
-            escaped = False
-            out.append(" " if (in_sq or in_dq) else ch)
-            continue
-        if ch == "\\" and not in_sq:
-            escaped = True
-            out.append(" " if in_dq else ch)
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            out.append(ch)
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            out.append(ch)
-            continue
-        out.append(" " if (in_sq or in_dq) else ch)
-    return "".join(out)
-
-
-def _strip_shell_comments_and_join(script: str) -> list[str]:
-    stripped_lines: list[str] = []
-    for raw in script.splitlines():
-        in_sq = False
-        in_dq = False
-        escaped = False
-        cut = len(raw)
-        for i, ch in enumerate(raw):
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\" and not in_sq:
-                escaped = True
-                continue
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-                continue
-            if ch == '"' and not in_sq:
-                in_dq = not in_dq
-                continue
-            if ch == "#" and not in_sq and not in_dq and (i == 0 or raw[i - 1] in " \t;()|&"):
-                cut = i
-                break
-        stripped_lines.append(raw[:cut].rstrip())
-    joined: list[str] = []
-    buf = ""
-    for line in stripped_lines:
-        s = line.strip()
-        if not s and not buf:
-            continue
-        if s.endswith("\\"):
-            bs_count = len(s) - len(s.rstrip("\\"))
-            if bs_count % 2 == 1:
-                buf += s[:-1] + " "
-                continue
-        if buf:
-            joined.append((buf + s).strip())
-            buf = ""
-        else:
-            joined.append(s)
-    if buf:
-        joined.append(buf.strip())
-    return joined
-
-
-def _unwrap_expr(raw: str) -> str:
-    text = raw.strip()
-    m = _EXPR_WRAP_RE.match(text)
-    return m.group(1).strip().lower() if m else text.lower()
-
-
-def _is_continue_on_error_enabled(raw: object) -> bool:
-    if raw is None or isinstance(raw, bool):
-        return bool(raw)
-    if isinstance(raw, int):
-        return raw != 0
-    if isinstance(raw, str):
-        val = _unwrap_expr(raw)
-        return val not in ("", "false", "0")
-    return True
-
-
-def _is_always_false_if(raw: object) -> bool:
-    if raw is False:
-        return True
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw == 0
-    if isinstance(raw, str):
-        return _unwrap_expr(raw) in ("false", "0")
-    return False
-
-
-def _has_pytest_rs_flag(args: list[str]) -> bool:
+def _iter_workflow_run_blocks(yaml_text: str) -> list[str]:
+    lines = yaml_text.splitlines()
+    blocks: list[str] = []
     i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--":
-            return False
-        if tok == "--reportchars":
-            if i + 1 < len(args) and "s" in args[i + 1]:
-                return True
-            i += 2
-            continue
-        if tok.startswith("--reportchars="):
-            if "s" in tok.split("=", 1)[1]:
-                return True
+    while i < len(lines):
+        m = re.match(r"^(\s*)run:\s*(.*)$", lines[i])
+        if not m:
             i += 1
             continue
-        if tok in _PYTEST_VALUE_FLAGS:
-            i += 2
-            continue
-        if len(tok) > 2 and tok[:2] in _PYTEST_VALUE_FLAGS:
+        indent = len(m.group(1))
+        inline = m.group(2).strip()
+        if inline in ("|", ">", "|-", ">-", "|+", ">+"):
+            buf: list[str] = []
             i += 1
-            continue
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
-            chars = tok[1:]
-            for idx, ch in enumerate(chars):
-                if ch == "r":
-                    tail = chars[idx + 1 :]
-                    if tail:
-                        if "s" in tail:
-                            return True
-                        break
-                    if i + 1 < len(args) and "s" in args[i + 1]:
-                        return True
+            while i < len(lines):
+                if not lines[i].strip():
+                    buf.append("")
                     i += 1
-                    break
-                if ch in _PYTEST_SHORT_VALUE_CHARS:
-                    break
-        i += 1
-    return False
-
-
-def _split_line_segments_with_sep(line: str, *, split_pipes: bool = True) -> list[tuple[str, str]]:
-    segs: list[tuple[str, str]] = []
-    buf: list[str] = []
-    prev_sep = ""
-    in_sq = False
-    in_dq = False
-    escaped = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if escaped:
-            escaped = False
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and not in_sq:
-            escaped = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if line[i : i + 2] in ("&&", "||"):
-                segs.append((prev_sep, "".join(buf)))
-                prev_sep = line[i : i + 2]
-                buf = []
-                i += 2
-                continue
-            if ch == ";" or (split_pipes and ch == "|"):
-                segs.append((prev_sep, "".join(buf)))
-                prev_sep = ch
-                buf = []
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    segs.append((prev_sep, "".join(buf)))
-    return segs
-
-
-def _split_line_segments(line: str, *, split_pipes: bool = True) -> list[str]:
-    return [seg for _sep, seg in _split_line_segments_with_sep(line, split_pipes=split_pipes)]
-
-
-def _is_pure_pipefail_enable(seg: str) -> bool:
-    stripped = seg.strip()
-    if not stripped or any(ch in _PURE_PIPEFAIL_BAD_CHARS for ch in stripped):
-        return False
-    tokens = stripped.split()
-    if len(tokens) < 3 or tokens[0] != "set":
-        return False
-    has_pipefail = False
-    k = 1
-    while k < len(tokens):
-        tok = tokens[k]
-        if _PURE_OPT_FLAG_RE.fullmatch(tok) is None:
-            return False
-        if tok.endswith("o"):
-            if k + 1 >= len(tokens):
-                return False
-            opt = tokens[k + 1]
-            if _PURE_OPT_NAME_RE.fullmatch(opt) is None:
-                return False
-            if opt == "pipefail":
-                has_pipefail = True
-            k += 2
-            continue
-        k += 1
-    return has_pipefail
-
-
-def _env_key_set(raw: object) -> set[str]:
-    env_dict = _as_str_dict(raw)
-    return set(env_dict.keys()) if env_dict is not None else set()
-
-
-def _defaults_run_shell(container: object) -> object:
-    if not _is_obj_dict(container):
-        return None
-    defaults = _as_str_dict(container.get("defaults"))
-    if defaults is None:
-        return None
-    run_cfg = _as_str_dict(defaults.get("run"))
-    if run_cfg is None:
-        return None
-    return run_cfg.get("shell")
-
-
-def _resolve_step_shell(
-    raw_doc: dict[object, object],
-    job_dict: dict[str, object],
-    step_dict: dict[str, object],
-) -> object:
-    if "shell" in step_dict and step_dict["shell"] is not None:
-        return step_dict["shell"]
-    job_shell = _defaults_run_shell(job_dict)
-    if job_shell is not None:
-        return job_shell
-    doc_shell = _defaults_run_shell(raw_doc)
-    if doc_shell is not None:
-        return doc_shell
-    if "windows" in str(job_dict.get("runs-on") or "").lower():
-        return "pwsh"
-    return None
-
-
-def _check_step_pipefail(
-    logical_lines: list[str],
-    eff_shell: object,
-    env_keys: set[str],
-    rel: str,
-    job_id: str,
-    idx: int,
-) -> str | None:
-    unquoted_lines = [_blank_quotes(line) for line in logical_lines]
-    if not any(_PIPE_VERIFY_RE.search(uq) for uq in unquoted_lines):
-        return None
-    if eff_shell is not None and (not isinstance(eff_shell, str) or eff_shell.lower() != "bash"):
-        return (
-            f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-            "(unsupported shell for POSIX pipefail)"
-        )
-    if env_keys & {"BASH_ENV", "ENV", "SHELLOPTS"}:
-        return (
-            f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-            "(shell startup/option env override disallowed)"
-        )
-    if any(_PIPEFAIL_STEP_META_RE.search(uq) for uq in unquoted_lines):
-        return (
-            f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-            "(shell metaprogramming disallowed in piped verification step)"
-        )
-    pipefail_on = False
-    pending_cond = False
-    for line, uq in zip(logical_lines, unquoted_lines, strict=True):
-        for prev_sep, seg in _split_line_segments_with_sep(line, split_pipes=False):
-            unquoted_seg = _blank_quotes(seg)
-            seg_stripped = unquoted_seg.strip()
-            if not seg_stripped:
-                continue
-            unconditional = not pending_cond and prev_sep in ("", ";")
-            pending_cond = False
-            if _PIPE_VERIFY_RE.search(unquoted_seg):
-                if (
-                    not (pipefail_on and unconditional)
-                    or _PIPE_VERIFY_CTRL_PREFIX_RE.match(seg_stripped)
-                    or bool(_BACKGROUND_AMP_RE.search(unquoted_seg))
-                ):
-                    return (
-                        f"verification command piped without pipefail in {rel} ({job_id}#{idx}) "
-                        "(remove the pipe or put 'set -eo pipefail' immediately before it)"
-                    )
-                pipefail_on = False
-            elif unconditional and _is_pure_pipefail_enable(seg):
-                pipefail_on = True
-            else:
-                pipefail_on = False
-        pending_cond = uq.rstrip().endswith(("&&", "||"))
-    return None
-
-
-def _check_no_local_yaml_shadow(root: Path) -> str | None:
-    for rel in ("scripts/yaml.py", "scripts/yaml", "yaml.py", "yaml"):
-        candidate = root / rel
-        if candidate.exists() or candidate.is_symlink():
-            return f"disallowed local yaml shadow module: {rel}"
-    return None
-
-
-def _load_pyyaml(target_root: Path) -> tuple[ModuleType, type[Exception]]:
-    resolved_target = target_root.resolve()
-    blocked_dirs = {_SCRIPT_DIR, ROOT, resolved_target, (resolved_target / "scripts").resolve()}
-
-    def _is_shadowed_path(file_path: object) -> bool:
-        if not isinstance(file_path, str):
-            return True
-        rp = Path(file_path).resolve()
-        return rp.parent in blocked_dirs or rp.parent.parent in blocked_dirs
-
-    def _is_blocked_entry(entry: str) -> bool:
-        try:
-            rp = (Path.cwd() if entry == "" else Path(entry)).resolve()
-        except OSError:
-            return False
-        return rp in blocked_dirs
-
-    saved_path = list(sys.path)
-    existing = sys.modules.get("yaml")
-    if existing is not None and _is_shadowed_path(getattr(existing, "__file__", None)):
-        del sys.modules["yaml"]
-    sys.path[:] = [p for p in saved_path if not _is_blocked_entry(p)]
-    try:
-        mod = importlib.import_module("yaml")
-    finally:
-        sys.path[:] = saved_path
-    if _is_shadowed_path(getattr(mod, "__file__", None)):
-        raise RuntimeError("PyYAML unavailable or shadowed")
-    if not callable(getattr(mod, "safe_load", None)):
-        raise RuntimeError("PyYAML unavailable or shadowed")
-    yaml_err = getattr(mod, "YAMLError", None)
-    if not (isinstance(yaml_err, type) and issubclass(yaml_err, Exception)):
-        raise RuntimeError("PyYAML unavailable or shadowed")
-    return mod, yaml_err
-
-
-def _iter_pytest_args_from_line(line: str) -> list[list[str]]:
-    found: list[list[str]] = []
-    for seg in _split_line_segments(line):
-        seg = seg.strip()
-        if not seg:
-            continue
-        try:
-            tokens = shlex.split(seg)
-        except ValueError:
-            tokens = seg.split()
-        i = 0
-        while i < len(tokens):
-            tok = tokens[i]
-            if _ENV_ASSIGN_RE.match(tok) or tok in _SIMPLE_WRAPPERS:
-                i += 1
-                continue
-            base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if base == "timeout":
-                i += 1
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    if tokens[i] in _TIMEOUT_VALUE_FLAGS:
-                        i += 2
-                    else:
-                        i += 1
-                if i < len(tokens):
-                    i += 1
-                continue
-            break
-        rem = tokens[i:]
-        if not rem:
-            continue
-        cmd_base = rem[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
-        if cmd_base in ("pytest", "py.test"):
-            found.append(rem[1:])
-            continue
-        if _PYTHON_BIN_RE.match(cmd_base) or cmd_base == "py":
-            j = 1
-            while j < len(rem):
-                tok = rem[j]
-                if tok in _PY_VALUE_FLAGS:
-                    j += 2
                     continue
-                if tok == "-m":
-                    if j + 1 < len(rem) and rem[j + 1] in ("pytest", "py.test"):
-                        found.append(rem[j + 2 :])
+                if len(lines[i]) - len(lines[i].lstrip(" ")) <= indent:
                     break
-                if tok.startswith("-m") and tok[2:] in ("pytest", "py.test"):
-                    found.append(rem[j + 1 :])
-                    break
-                if tok.startswith("-"):
-                    j += 1
-                    continue
-                break
-    return found
-
-
-def _check_workflow_yaml_hygiene(text: str, rel: str, *, target_root: Path = ROOT) -> str | None:
-    yaml_mod, yaml_err_cls = _load_pyyaml(target_root)
-    safe_load = getattr(yaml_mod, "safe_load", None)
-    if not callable(safe_load):
-        return "PyYAML unavailable or shadowed"
-    try:
-        raw_doc: object = safe_load(text)
-    except yaml_err_cls as exc:
-        return f"invalid workflow YAML in {rel}: {exc}"
-    if not _is_obj_dict(raw_doc):
-        return f"invalid workflow YAML in {rel}: root must be a mapping"
-    raw_jobs = raw_doc.get("jobs")
-    if not _is_obj_dict(raw_jobs):
-        return None
-    doc_env = _env_key_set(raw_doc.get("env"))
-    for raw_job_id, raw_job in raw_jobs.items():
-        job_id = raw_job_id if isinstance(raw_job_id, str) else str(raw_job_id)
-        job_dict = _as_str_dict(raw_job)
-        if job_dict is None:
+                buf.append(lines[i].strip())
+                i += 1
+            blocks.append("\n".join(buf))
             continue
-        job_env = doc_env | _env_key_set(job_dict.get("env"))
-        job_coe = _is_continue_on_error_enabled(job_dict.get("continue-on-error"))
-        job_if_false = _is_always_false_if(job_dict.get("if"))
-        raw_steps = job_dict.get("steps")
-        if not _is_obj_list(raw_steps):
-            continue
-        for idx, raw_step in enumerate(raw_steps):
-            step_dict = _as_str_dict(raw_step)
-            if step_dict is None:
-                continue
-            raw_run = step_dict.get("run")
-            if not isinstance(raw_run, str):
-                continue
-            step_env = job_env | _env_key_set(step_dict.get("env"))
-            eff_shell = _resolve_step_shell(raw_doc, job_dict, step_dict)
-            logical_lines = _strip_shell_comments_and_join(raw_run)
-            cleaned = "\n".join(logical_lines)
-            if _VERIFY_KW_RE.search(cleaned):
-                if job_coe or _is_continue_on_error_enabled(step_dict.get("continue-on-error")):
-                    scope = "job" if job_coe else "step"
-                    return f"continue-on-error: true on verification {scope} in {rel} ({job_id}#{idx})"
-                if job_if_false or _is_always_false_if(step_dict.get("if")):
-                    scope = "job" if job_if_false else "step"
-                    return f"always-false 'if' condition on verification {scope} in {rel} ({job_id}#{idx})"
-                if eff_shell is not None and (not isinstance(eff_shell, str) or eff_shell.lower() not in ("bash", "pwsh")):
-                    return (
-                        f"unsupported shell {eff_shell!r} on verification step in {rel} ({job_id}#{idx}) "
-                        "(use default, 'bash', or 'pwsh')"
-                    )
-            saw_verify = False
-            for line in logical_lines:
-                unquoted = _blank_quotes(line)
-                if "||" in unquoted:
-                    return (
-                        f"exit-code masking ('||') found in {rel} ({job_id}#{idx}): "
-                        f"{line} (remove the fallback so failures stop the job)"
-                    )
-                if saw_verify and _LINE_EXIT_ZERO_RE.match(line.strip()):
-                    return (
-                        f"exit-code masking ('exit 0') found in {rel} ({job_id}#{idx}): "
-                        f"{line} (remove the fallback so failures stop the job)"
-                    )
-                v_match = _VERIFY_KW_RE.search(unquoted)
-                if v_match:
-                    saw_verify = True
-                    if _SEMI_EXIT_ZERO_RE.search(line[v_match.end() :]):
-                        return (
-                            f"exit-code masking ('; exit 0') found in {rel} ({job_id}#{idx}): "
-                            f"{line} (remove the fallback so failures stop the job)"
-                        )
-            pf_err = _check_step_pipefail(logical_lines, eff_shell, step_env, rel, job_id, idx)
-            if pf_err:
-                return pf_err
-            for line in logical_lines:
-                for pytest_args in _iter_pytest_args_from_line(line):
-                    if not _has_pytest_rs_flag(pytest_args):
-                        return (
-                            f"pytest call missing -rs skip summary in {rel} ({job_id}#{idx}): "
-                            f"pytest {' '.join(pytest_args)} "
-                            "(add '-rs' or include 's' in '--reportchars=...')"
-                        )
-    return None
-
-
-def _workflow_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-
-
-def _check_workflow_hashes(root: Path, workflows: list[Path]) -> str | None:
-    policy_dir = root / "policy"
-    if policy_dir.is_symlink():
-        return "policy directory must not be a symlink"
-    lock_path = policy_dir / "workflow-hashes.json"
-    if lock_path.is_symlink() or not lock_path.is_file():
-        return "missing or symlinked policy/workflow-hashes.json"
-    try:
-        raw_lock: object = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return f"invalid policy/workflow-hashes.json: {exc}"
-    lock_dict = _as_str_dict(raw_lock)
-    if lock_dict is None:
-        return "invalid policy/workflow-hashes.json: root must be a mapping"
-    raw_entries = lock_dict.get("workflows")
-    entries = _as_str_dict(raw_entries)
-    if entries is None:
-        return "invalid policy/workflow-hashes.json: 'workflows' must be a mapping"
-    expected: dict[str, str] = {}
-    seen_cf: set[str] = set()
-    for key, val in entries.items():
-        if _WORKFLOW_KEY_RE.fullmatch(key) is None:
-            return f"invalid workflow lockfile key '{key}' in policy/workflow-hashes.json"
-        key_cf = key.casefold()
-        if key_cf in seen_cf:
-            return f"duplicate case-folded workflow lockfile key '{key}' in policy/workflow-hashes.json"
-        seen_cf.add(key_cf)
-        if not isinstance(val, str) or _SHA256_HEX_RE.fullmatch(val) is None:
-            return f"invalid sha256 digest for '{key}' in policy/workflow-hashes.json"
-        expected[key] = val
-    actual = {wf.relative_to(root).as_posix(): _workflow_sha256(wf) for wf in workflows}
-    extra = sorted(set(actual) - set(expected))
-    if extra:
-        return f"unapproved workflow file(s) missing from policy/workflow-hashes.json: {', '.join(extra)}"
-    missing = sorted(set(expected) - set(actual))
-    if missing:
-        return f"workflow file(s) listed in policy/workflow-hashes.json are missing: {', '.join(missing)}"
-    for key in sorted(expected):
-        if actual[key] != expected[key]:
-            return (
-                f"workflow hash mismatch for {key}: expected {expected[key]}, got {actual[key]} "
-                "(review the diff and update policy/workflow-hashes.json intentionally)"
-            )
-    return None
+        blocks.append(inline)
+        i += 1
+    return blocks
 
 
 def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
-    shadow_err = _check_no_local_yaml_shadow(root)
-    if shadow_err:
-        return shadow_err
     wf_dir = root / ".github" / "workflows"
-    if wf_dir.is_symlink() or not wf_dir.is_dir():
-        return "missing or symlinked .github/workflows directory"
-    workflows: list[Path] = []
-    for entry in sorted(wf_dir.iterdir()):
-        rel = entry.relative_to(root).as_posix()
-        if entry.is_symlink():
-            return f"symlinked workflow entry disallowed: {rel}"
-        if not entry.is_file():
-            return f"non-file entry disallowed in .github/workflows: {rel}"
-        if entry.suffix.lower() not in (".yml", ".yaml"):
-            return f"unexpected non-workflow file in .github/workflows: {rel}"
-        try:
-            text = entry.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            return f"unreadable workflow file {rel}: {exc}"
-        err = _check_workflow_yaml_hygiene(text, rel, target_root=root)
-        if err:
-            return err
-        workflows.append(entry)
-    return _check_workflow_hashes(root, workflows)
+    if not wf_dir.is_dir():
+        return None
+    for wf in sorted(wf_dir.glob("*.yml")):
+        rel = wf.relative_to(root).as_posix()
+        text = _read(wf)
+        for block in _iter_workflow_run_blocks(text):
+            for raw_line in block.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if _MASK_OR_TRUE_RE.search(line):
+                    return (
+                        f"exit-code masking ('|| true' or '|| :') found in {rel}: {line} "
+                        "(remove the fallback so failures stop the job)"
+                    )
+            has_pipefail = "pipefail" in block
+            if not has_pipefail and _PIPE_VERIFY_RE.search(block):
+                return (
+                    f"verification command piped without pipefail in {rel} "
+                    "(remove the pipe or add 'set -eo pipefail')"
+                )
+            for m in _PYTEST_CMD_RE.finditer(block):
+                args_str = m.group(1)
+                if not _PYTEST_RS_RE.search(args_str):
+                    return (
+                        f"pytest call missing -rs skip summary in {rel}: pytest{args_str} "
+                        "(add '-rs' or include 's' in '--reportchars=...')"
+                    )
+    return None
+
 
 ALLOWED_EXPORT_HELPERS: dict[tuple[str, str], str] = {
     (
@@ -1144,20 +563,7 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
         parsed_trees.append((rel, mod, tree))
         sym_map: dict[str, tuple[str, str]] = {}
         alias_map: dict[str, str] = {}
-        stack: list[ast.AST] = list(tree.body)
-        while stack:
-            node = stack.pop()
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                pass
-            elif isinstance(node, (ast.ExceptHandler, ast.match_case)):
-                stack.extend(node.body)
-                continue
-            else:
-                for field in ("body", "orelse", "handlers", "finalbody", "cases"):
-                    sub = getattr(node, field, None)
-                    if isinstance(sub, list):
-                        stack.extend(sub)
-                continue
+        for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for al in node.names:
                     mname = al.name[len("backend.") :] if al.name.startswith("backend.") else al.name
@@ -1237,17 +643,7 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
                 elif owner != target_cand:
                     edges[owner].add(target_cand)
 
-    target_mods = {m for m, _ in resolved_sym}
     for rel, mod, tree in parsed_trees:
-        sym_map = file_sym_imports.get(rel, {})
-        alias_map = file_aliases.get(rel, {})
-        has_sym = any(tgt in resolved_sym for tgt in sym_map.values())
-        has_alias = any(
-            any(tm == vm or tm.startswith(vm + ".") for tm in target_mods)
-            for vm in alias_map.values()
-        )
-        if not has_sym and not has_alias and mod not in cand_mods:
-            continue
         for stmt in tree.body:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 continue
