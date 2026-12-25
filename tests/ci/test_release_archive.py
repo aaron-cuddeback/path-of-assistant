@@ -532,13 +532,12 @@ def test_build_release_win32_and_wait_lock(
     assert calls == [(1, 1), (2, 1)]
 
 
-def test_build_release_cli_inno_and_frontend_helpers(
+def test_build_release_cli_platforms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     load_installer: Callable[[str], ModuleType],
 ) -> None:
     br = load_installer("build_release")
-    orig_find_iscc = br.find_iscc
     repo = tmp_path / "repo"
     monkeypatch.setattr(br, "ROOT", repo)
     monkeypatch.setattr(br, "DIST_DIR", repo / "dist")
@@ -546,6 +545,10 @@ def test_build_release_cli_inno_and_frontend_helpers(
     for d in ("backend/app", "frontend/out", "installer"):
         (repo / d).mkdir(parents=True)
     (repo / "backend" / "app" / "main.py").write_text('version="9.9.9"\n', encoding="utf-8")
+    (repo / "backend" / "app" / "updater.py").write_text(
+        "def is_protected_path(rel_posix: str) -> bool:\n    return rel_posix.endswith('.env')\n",
+        encoding="utf-8",
+    )
     (repo / "frontend" / "out" / "index.html").write_text("<html></html>", encoding="utf-8")
     for s in ("installer/setup.sh", "launch_app.sh", "stop_app.sh"):
         (repo / s).write_bytes(b"#!/bin/sh\n")
@@ -563,7 +566,21 @@ def test_build_release_cli_inno_and_frontend_helpers(
     assert br.main() == 1
     monkeypatch.setattr(sys, "argv", ["build_release.py", "--platform", "windows", "--require-inno"])
     assert br.main() == 1
-    monkeypatch.setattr(br, "find_iscc", orig_find_iscc)
+    monkeypatch.setattr(br, "build_frontend", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--platform", "linux", "--build-frontend"])
+    assert br.main() == 0
+
+
+def test_build_release_inno_lookup_and_compile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_installer: Callable[[str], ModuleType],
+) -> None:
+    br = load_installer("build_release")
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(br, "ROOT", repo)
+    monkeypatch.setattr(br, "DIST_DIR", repo / "dist")
+    (repo / "dist").mkdir(parents=True)
     monkeypatch.setattr(br.shutil, "which", lambda _n: None)
     for env_var in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
         monkeypatch.delenv(env_var, raising=False)
@@ -584,9 +601,6 @@ def test_build_release_cli_inno_and_frontend_helpers(
     (repo / "dist" / "PathOfAssistant-Setup.exe").unlink()
     with pytest.raises(RuntimeError, match="without creating"):
         br.compile_inno(str(iscc_exe), "9.9.9", repo / "dist" / "stage" / "PathOfAssistant")
-    monkeypatch.setattr(br, "build_frontend", lambda: None)
-    monkeypatch.setattr(sys, "argv", ["build_release.py", "--platform", "linux", "--build-frontend"])
-    assert br.main() == 0
 
 
 def test_build_release_frontend_and_archive_edge_helpers(
@@ -604,6 +618,7 @@ def test_build_release_frontend_and_archive_edge_helpers(
     with pytest.raises(RuntimeError, match="npm is not installed"):
         br.build_frontend()
 
+    monkeypatch.undo()
     with pytest.raises(ValueError, match="File/directory collision"):
         br.verify_archive_entries(["PathOfAssistant/backend/app/a", "PathOfAssistant/backend/app/a/"])
     with pytest.raises(ValueError, match="non-normalized"):
@@ -614,10 +629,62 @@ def test_build_release_frontend_and_archive_edge_helpers(
     assert br.verify_archive(tar_with_dir) == 4
     zip_with_dir = _make_zip(tmp_path / "with_dir.zip", _base_zip_entries(), extra_infos=[(zipfile.ZipInfo("PathOfAssistant/backend/app/"), b"")])
     assert br.verify_archive(zip_with_dir) == 4
+    assert br._is_protected_path("backend/.env") is True
+    assert br._is_protected_path("backend/app/main.py") is False
 
-    monkeypatch.setattr(br.importlib, "import_module", lambda _n: object())
-    with pytest.raises(TypeError, match="must export is_protected_path"):
-        br.is_protected_path("backend/data/x.json")
+
+def _restore_sys_app_modules(orig_path: list[str], orig_app: ModuleType | None, orig_sub: ModuleType | None) -> None:
+    sys.path[:] = orig_path
+    if orig_app is None:
+        sys.modules.pop("app", None)
+    else:
+        sys.modules["app"] = orig_app
+    if orig_sub is None:
+        sys.modules.pop("app.keep", None)
+    else:
+        sys.modules["app.keep"] = orig_sub
+
+
+def test_load_is_protected_path_error_paths_and_restores_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_installer: Callable[[str], ModuleType],
+) -> None:
+    import types
+
+    br = load_installer("build_release")
+    br._load_is_protected_path.cache_clear()
+
+    missing_backend = tmp_path / "missing"
+    missing_backend.mkdir()
+    with pytest.raises(RuntimeError, match="Missing updater policy module"):
+        br._load_is_protected_path(missing_backend)
+
+    bad_spec_backend = tmp_path / "bad_spec"
+    (bad_spec_backend / "app").mkdir(parents=True)
+    (bad_spec_backend / "app" / "updater.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(br.importlib.util, "spec_from_file_location", lambda *_a, **_k: None)
+    with pytest.raises(RuntimeError, match="Could not load updater module"):
+        br._load_is_protected_path(bad_spec_backend)
+    monkeypatch.undo()
+
+    no_export_backend = tmp_path / "no_export"
+    (no_export_backend / "app").mkdir(parents=True)
+    (no_export_backend / "app" / "updater.py").write_text("X = 1\n", encoding="utf-8")
+    sentinel_app, sentinel_sub = types.ModuleType("app"), types.ModuleType("app.keep")
+    orig_path = list(sys.path)
+    orig_app, orig_sub, orig_bcode = sys.modules.get("app"), sys.modules.get("app.keep"), sys.dont_write_bytecode
+    sys.modules["app"], sys.modules["app.keep"] = sentinel_app, sentinel_sub
+    try:
+        with pytest.raises(TypeError, match="does not export is_protected_path"):
+            br._load_is_protected_path(no_export_backend)
+        assert sys.path == orig_path
+        assert sys.modules.get("app") is sentinel_app
+        assert sys.modules.get("app.keep") is sentinel_sub
+        assert sys.dont_write_bytecode is orig_bcode
+    finally:
+        br._load_is_protected_path.cache_clear()
+        _restore_sys_app_modules(orig_path, orig_app, orig_sub)
 
 
 @pytest.mark.parametrize("special_mode", [0o4755, 0o2755, 0o1755])

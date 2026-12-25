@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import TypeGuard
 
 HEADLESS_LUA = Path(__file__).resolve().parent / "headless.lua"
 CAPABILITY_JAIL_LUA = Path(__file__).resolve().parent / "capability_jail.lua"
@@ -168,7 +169,8 @@ def _ascii_path(path: Path) -> str | None:
         return text
     try:
         buf = ctypes.create_unicode_buffer(1024)
-        if ctypes.windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None and windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
             return buf.value
     except (AttributeError, OSError):
         pass
@@ -210,12 +212,35 @@ def boot(install_dir: Path, *, luajit_lib: str | None = None, user_dir: Path | N
     return lua
 
 
-def _reply(payload: dict) -> None:
+WORKER_RECOVERABLE_ERRORS = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+    ctypes.ArgumentError,
+)
+_SIMPLE_LUA_OPS: dict[str, tuple[str, str | None]] = {
+    "load": ("poa_load_build", "xml"),
+    "compare": ("poa_compare", "item"),
+    "audit": ("poa_audit", None),
+    "gems": ("poa_gems", None),
+    "skills": ("poa_skills", None),
+}
+
+
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _reply(payload: dict[str, object]) -> None:
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
 
 
-def main() -> int:
+def _parse_worker_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("install_dir")
     parser.add_argument("--luajit-lib", default=None)
@@ -225,57 +250,86 @@ def main() -> int:
     parser.add_argument("--mask-dir", action="append", default=[])
     parser.add_argument("--allow-ro", action="append", default=[])
     parser.add_argument("--allow-rw", action="append", default=[])
-    args = parser.parse_args()
-    try:
-        backend_root = str(Path(__file__).resolve().parents[2])
-        if backend_root not in sys.path:
-            sys.path.insert(0, backend_root)
-        from app.security.pob_sandbox import apply_linux_fs_isolation, verify_worker_sandbox_enforced
+    return parser.parse_args()
 
-        if sys.platform.startswith("linux") and args.linux_fs_sandbox:
-            apply_linux_fs_isolation(
-                [Path(p) for p in args.mask_dir],
-                [Path(p) for p in args.allow_ro],
-                [Path(p) for p in args.allow_rw],
-            )
-        verify_worker_sandbox_enforced(
-            linux_fs_isolated=bool(args.linux_fs_sandbox),
-            windows_job_flag=bool(args.windows_job_sandbox),
-        )
-        user_dir = Path(args.user_dir) if args.user_dir else None
-        lua = boot(Path(args.install_dir), luajit_lib=args.luajit_lib, user_dir=user_dir)
-    except Exception as exc:  # noqa: BLE001 - report any boot failure to the parent
+
+def _apply_linux_sandbox_if_needed(args: argparse.Namespace) -> None:
+    if not (sys.platform.startswith("linux") and args.linux_fs_sandbox):
+        return
+    from app.security.pob_sandbox import apply_linux_fs_isolation
+
+    mask_dirs = [Path(str(p)) for p in args.mask_dir]
+    allow_ro = [Path(str(p)) for p in args.allow_ro]
+    allow_rw = [Path(str(p)) for p in args.allow_rw]
+    apply_linux_fs_isolation(mask_dirs, allow_ro, allow_rw)
+
+
+def _boot_sandboxed_worker(args: argparse.Namespace) -> LuaJit:
+    backend_root = str(Path(__file__).resolve().parents[2])
+    if backend_root not in sys.path:
+        sys.path.insert(0, backend_root)
+    from app.security.pob_sandbox import verify_worker_sandbox_enforced
+
+    _apply_linux_sandbox_if_needed(args)
+    verify_worker_sandbox_enforced(
+        linux_fs_isolated=bool(args.linux_fs_sandbox),
+        windows_job_flag=bool(args.windows_job_sandbox),
+    )
+    user_dir = Path(str(args.user_dir)) if args.user_dir else None
+    lib_arg = str(args.luajit_lib) if args.luajit_lib is not None else None
+    return boot(Path(str(args.install_dir)), luajit_lib=lib_arg, user_dir=user_dir)
+
+
+def _str_field(req: dict[str, object], key: str) -> str:
+    val = req.get(key)
+    return str(val) if val else ""
+
+
+def _worker_op_call(req: dict[str, object]) -> tuple[str, str] | None:
+    op = req.get("op")
+    if op == "equip":
+        return "poa_equip", json.dumps({"item": _str_field(req, "item"), "slot": _str_field(req, "slot")})
+    if op == "try_mods":
+        return "poa_try_mods", json.dumps({"slot": _str_field(req, "slot"), "variants": req.get("variants") or []})
+    entry = _SIMPLE_LUA_OPS.get(op) if isinstance(op, str) else None
+    if entry is None:
+        return None
+    lua_fn, arg_key = entry
+    return lua_fn, (_str_field(req, arg_key) if arg_key is not None else "")
+
+
+def _handle_worker_line(lua: LuaJit, line: str) -> None:
+    try:
+        parsed: object = json.loads(line)
+        if not _is_obj_dict(parsed):
+            raise TypeError("worker request must be a JSON object")
+        req: dict[str, object] = {str(k): v for k, v in parsed.items()}
+        call_spec = _worker_op_call(req)
+        if call_spec is None:
+            _reply({"ok": False, "error": f"unknown op: {req.get('op')}"})
+            return
+        lua_fn, arg = call_spec
+        reply_obj: object = json.loads(lua.call(lua_fn, arg))
+        if not _is_obj_dict(reply_obj):
+            raise TypeError("worker Lua reply must be a JSON object")
+        _reply({str(k): v for k, v in reply_obj.items()})
+    except WORKER_RECOVERABLE_ERRORS as exc:
+        _reply({"ok": False, "error": str(exc)[:500]})
+
+
+def main() -> int:
+    args = _parse_worker_args()
+    try:
+        lua = _boot_sandboxed_worker(args)
+    except WORKER_RECOVERABLE_ERRORS as exc:
         _reply({"ok": False, "ready": False, "error": f"PoB2 failed to start: {exc}"})
         return 1
     _reply({"ok": True, "ready": True})
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-            op = req.get("op")
-            if op == "load":
-                _reply(json.loads(lua.call("poa_load_build", str(req.get("xml") or ""))))
-            elif op == "compare":
-                _reply(json.loads(lua.call("poa_compare", str(req.get("item") or ""))))
-            elif op == "equip":
-                arg = json.dumps({"item": str(req.get("item") or ""), "slot": str(req.get("slot") or "")})
-                _reply(json.loads(lua.call("poa_equip", arg)))
-            elif op == "audit":
-                _reply(json.loads(lua.call("poa_audit", "")))
-            elif op == "gems":
-                _reply(json.loads(lua.call("poa_gems", "")))
-            elif op == "skills":
-                _reply(json.loads(lua.call("poa_skills", "")))
-            elif op == "try_mods":
-                arg = json.dumps({"slot": str(req.get("slot") or ""), "variants": req.get("variants") or []})
-                _reply(json.loads(lua.call("poa_try_mods", arg)))
-            else:
-                _reply({"ok": False, "error": f"unknown op: {op}"})
-        except Exception as exc:  # noqa: BLE001 - one bad request must not kill the worker
-            _reply({"ok": False, "error": str(exc)[:500]})
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if line:
+            _handle_worker_line(lua, line)
     return 0
 
 

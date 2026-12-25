@@ -223,3 +223,245 @@ def test_check_diagnostic_ratchet_collect_all_synthetic_repo(
         "pyright|backend/app/sample.py|reportGeneralTypeIssues": 1,
         "ruff|backend/app/sample.py|F401": 1,
     }
+
+
+def test_find_bin_searches_win32_scripts_dir_and_falls_back_to_which(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    scripts_dir = tmp_path / "venv" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    fake_py = scripts_dir / "python.exe"
+    fake_py.write_bytes(b"")
+    fake_ruff = scripts_dir / "ruff.exe"
+    fake_ruff.write_bytes(b"")
+    monkeypatch.setattr(ratchet.sys, "platform", "win32")
+    monkeypatch.setattr(ratchet.shutil, "which", lambda _name: None)
+    assert ratchet._find_bin("ruff", str(fake_py)) == fake_ruff
+    assert ratchet._find_bin("missing_tool", str(fake_py)) is None
+
+
+def test_collect_tsc_uses_tsc_cmd_on_win32(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    fe_dir = tmp_path / "frontend"
+    bin_dir = fe_dir / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    tsc_cmd = bin_dir / "tsc.cmd"
+    tsc_cmd.write_text("", encoding="utf-8")
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ratchet.sys, "platform", "win32")
+    monkeypatch.setattr(ratchet.subprocess, "run", _fake_run)
+    assert ratchet._collect_tsc(tmp_path, fe_dir) == {}
+    assert seen_cmds == [[str(tsc_cmd), "--noEmit"]]
+
+
+@pytest.mark.parametrize(
+    "payload, expected_msg",
+    [
+        ("[]", "Diagnostic baseline must be a JSON object"),
+        ('{"totals": {}}', "Diagnostic baseline must contain object fields 'totals' and 'counts'"),
+        ('{"counts": {}}', "Diagnostic baseline must contain object fields 'totals' and 'counts'"),
+        ('{"totals": {"ruff": "bad"}, "counts": {}}', "Diagnostic baseline 'totals' must map str to int"),
+        ('{"totals": {"ruff": true}, "counts": {}}', "Diagnostic baseline 'totals' must map str to int"),
+        ('{"totals": {}, "counts": {"k": "bad"}}', "Diagnostic baseline 'counts' must map str to int"),
+        ('{"totals": {}, "counts": {"k": false}}', "Diagnostic baseline 'counts' must map str to int"),
+    ],
+)
+def test_parse_diagnostic_baseline_rejects_invalid_shapes(
+    load_script: Callable[[str], ModuleType],
+    payload: str,
+    expected_msg: str,
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    with pytest.raises(ValueError) as exc_info:
+        ratchet.parse_diagnostic_baseline(payload)
+    assert str(exc_info.value) == expected_msg
+
+
+def test_write_baseline_omits_tcb_governed_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    ratchet = load_script("check_diagnostic_ratchet")
+    out_path = tmp_path / "diagnostic-baseline.json"
+    fake_current = {
+        "ruff|installer/build_release.py|S603": 4,
+        "ruff|backend/app/pob_engine/__init__.py|S603": 1,
+        "ruff|backend/app/main.py|S603": 1,
+        "pyright|backend/app/main.py|reportUnknownMemberType": 2,
+    }
+    monkeypatch.setattr(ratchet, "collect_all", lambda _root, _py, _fe: fake_current)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check_diagnostic_ratchet.py", "--write-baseline", "--baseline", str(out_path)],
+    )
+    assert ratchet.main() == 0
+    written = ratchet.parse_diagnostic_baseline(out_path.read_text(encoding="utf-8"))
+    assert written == {
+        "totals": {"pyright": 2, "ruff": 1},
+        "counts": {
+            "pyright|backend/app/main.py|reportUnknownMemberType": 2,
+            "ruff|backend/app/main.py|S603": 1,
+        },
+    }
+
+
+def test_check_diagnostic_ratchet_edge_parsers_and_main_check_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    import json
+    import types
+
+    ratchet = load_script("check_diagnostic_ratchet")
+
+    with pytest.raises(ValueError, match="Expected JSON list"):
+        ratchet._parse_ruff_items("{}")
+    assert ratchet._parse_ruff_items('["bad", {"code": "F401", "filename": "a.py"}]') == [{"code": "F401", "filename": "a.py"}]
+
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        ratchet._parse_pyright_diags("[]")
+    assert ratchet._parse_pyright_diags('{"generalDiagnostics": "bad"}') == []
+    assert ratchet._parse_pyright_diags('{"generalDiagnostics": ["skip", {"severity": "error", "file": "a.py"}]}') == [
+        {"severity": "error", "rule": "unknown", "file": "a.py"}
+    ]
+
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "fitness_checks.py").write_text("x = 1\n", encoding="utf-8")
+    targets = ratchet._backend_tool_targets(repo)
+    assert len(targets) == 2
+    assert ratchet._rel(repo, "app/x.py", base=repo / "backend") == "backend/app/x.py"
+    assert ratchet._rel(repo, "/outside/x.py") == "/outside/x.py"
+
+    stub_spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda _m: None))
+    monkeypatch.setitem(sys.modules, "_poa_escape_scan", types.SimpleNamespace(__file__="/nonexistent"))
+    monkeypatch.setattr(ratchet.importlib.util, "spec_from_file_location", lambda *_a, **_k: stub_spec)
+    monkeypatch.setattr(ratchet.importlib.util, "module_from_spec", lambda _s: types.SimpleNamespace())
+    with pytest.raises(RuntimeError, match="Missing callable collect_escapes"):
+        ratchet._load_collect_escapes()
+    monkeypatch.undo()
+
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps({"totals": {"ruff": 2}, "counts": {"ruff|backend/app/main.py|F401": 2}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f: {"ruff|backend/app/main.py|F401": 1})
+    monkeypatch.setattr(sys, "argv", ["check_diagnostic_ratchet.py", "--check", "--baseline", str(baseline_path)])
+    assert ratchet.main() == 0
+
+    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f: {"ruff|backend/app/main.py|F401": 3})
+    assert ratchet.main() == 1
+
+
+def test_escape_scan_handles_missing_backend_and_extra_tcb_targets(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("_test_escape_extra", REPO / "scripts" / "_escape_scan.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    repo = tmp_path / "repo"
+    (repo / "frontend" / "src").mkdir(parents=True)
+    (repo / "frontend" / "src" / "clean.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "fitness_checks.py").write_text("from typing import cast as c\nX = Any\n", encoding="utf-8")
+    (repo / "backend" / "app").mkdir(parents=True)
+    (repo / "backend" / "app" / "clean.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+
+    counts = mod.collect_escapes(repo)
+    assert dict(counts) == {"escape|scripts/fitness_checks.py|py_any_or_cast": 2}
+
+
+def test_fitness_checks_in_process_main_and_guard_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    import types
+
+    fc = load_script("fitness_checks")
+    monkeypatch.setattr(sys, "argv", ["fitness_checks.py", "--root", str(REPO)])
+    assert fc.main() == 0
+
+    stub_spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda _m: None))
+    monkeypatch.setitem(sys.modules, "_poa_escape_scan", types.SimpleNamespace(__file__="/nonexistent"))
+    monkeypatch.setattr(fc.importlib.util, "spec_from_file_location", lambda *_a, **_k: stub_spec)
+    monkeypatch.setattr(fc.importlib.util, "module_from_spec", lambda _s: types.SimpleNamespace())
+    with pytest.raises(RuntimeError, match="Missing callable collect_escapes"):
+        fc._load_collect_escapes()
+    monkeypatch.undo()
+
+    bad_mod = types.SimpleNamespace(ALLOWED_RELEASE_PREFIXES=(123,), ALLOWED_RELEASE_EXACT=set(), verify_archive=lambda: None)
+    assert "must be strings" in (fc._validate_build_release_mod(bad_mod) or "")
+    tcb_file = fc.TCB_PYTHON_FILES[0]
+    assert "TCB zero-debt" in (fc._check_one_escape_ceiling(f"escape|{tcb_file}|py_any_or_cast", 1, {}, frozenset(fc.TCB_ALL_FILES)) or "")
+
+
+def test_fitness_checks_in_process_exec_ast_edge_cases(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    snippets = [
+        ("pty_call.py", "import pty\npty.spawn(['sh'])\n", 1),
+        ("asub_alias.py", "import asyncio.subprocess as asub\nasub.create_subprocess_exec('x')\n", 1),
+        ("asub_ga.py", "import asyncio.subprocess as asub\ngetattr(asub, dyn)\n", 1),
+        ("imp_star.py", "from importlib import *\nimport_module(name='os')\n", 1),
+        ("os_star.py", "from os import *\nfrom pty import *\nsystem('x')\n", 1),
+        ("os_from.py", "from os import system\nsystem('x')\n", 1),
+        ("os_benign.py", "import os\nx = os.path.join('a', 'b')\ny = getattr(obj, 'system')\n", 0),
+        ("sub_attrs.py", "import subprocess\nfn = subprocess.run\nsubprocess.__getattribute__('run')\n", 2),
+        ("async_dyn.py", "import asyncio\ngetattr(asyncio, dyn_name)\n", 1),
+        ("imp_only.py", "import importlib\nimportlib.import_module('os')\n", 1),
+    ]
+    for name, code, min_hits in snippets:
+        p = tmp_path / name
+        p.write_text(code, encoding="utf-8")
+        hits = fc._count_exec_call_sites(p, code)
+        assert len(hits) >= min_hits, f"{name}: {hits}"
+
+    (tmp_path / "backend" / "app").mkdir(parents=True)
+    (tmp_path / "backend" / "app" / "bad.py").write_text("import os\nos.system('x')\n", encoding="utf-8")
+    err = fc._check_f03_exec_ceilings(tmp_path, {"backend/app/missing.py": "", "backend/app/bad.py": "import os\nos.system('x')\n"})
+    assert err is not None and "exec call-site ceiling exceeded" in err
+
+
+def test_fitness_checks_in_process_f12_test_fallback(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    (tmp_path / "backend" / "app" / "security").mkdir(parents=True)
+    (tmp_path / "backend" / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "backend" / "app" / "security" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "backend" / "app" / "security" / "helper.py").write_text(
+        "def helper_only_in_test() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "backend" / "app" / "reexp.py").write_text(
+        "from app.security.helper import helper_only_in_test as aliased_helper\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    test_file = tmp_path / "tests" / "test_helper.py"
+    test_file.write_text("from app.reexp import aliased_helper\ndef test_h() -> None:\n    assert aliased_helper() == 1\n", encoding="utf-8")
+    assert fc._check_f12_no_unreferenced_ai_security_exports(tmp_path) is None
+
+    test_file.write_text("def test_noop() -> None:\n    pass\n", encoding="utf-8")
+    err = fc._check_f12_no_unreferenced_ai_security_exports(tmp_path)
+    assert err is not None and "helper_only_in_test is unreferenced" in err
+
