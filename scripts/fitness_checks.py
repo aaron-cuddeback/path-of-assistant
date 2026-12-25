@@ -458,6 +458,108 @@ def _check_f11_ci_no_exit_masking(root: Path) -> str | None:
     return None
 
 
+ALLOWED_EXPORT_HELPERS: dict[tuple[str, str], str] = {
+    (
+        "backend/app/security/http_guard.py",
+        "read_server_token",
+    ): "Exported in http_guard.__all__ token API; overlay_app.py keeps a standalone _read_server_token copy",
+}
+_ROUTE_DECORATOR_ATTRS = frozenset(
+    {"get", "post", "put", "patch", "delete", "options", "head", "api_route", "websocket", "middleware", "exception_handler"}
+)
+
+
+def _is_route_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Attribute) and target.attr in _ROUTE_DECORATOR_ATTRS:
+            return True
+    return False
+
+
+def _collect_loaded_names(tree: ast.Module, self_guarded: set[str]) -> set[str]:
+    loaded: set[str] = set()
+    aliases: list[tuple[str, str]] = []
+    stack: list[tuple[ast.AST, str | None]] = []
+    for stmt in tree.body:
+        guard = (
+            stmt.name
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in self_guarded
+            else None
+        )
+        stack.append((stmt, guard))
+    while stack:
+        node, guard = stack.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id != guard:
+                loaded.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            if node.attr != guard:
+                loaded.add(node.attr)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*" and alias.asname is not None:
+                    aliases.append((alias.name, alias.asname))
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, guard))
+    for orig, asname in aliases:
+        if asname in loaded:
+            loaded.add(orig)
+    return loaded
+
+
+def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
+    import os
+
+    candidates: list[tuple[str, int, str]] = []
+    for pkg in ("ai", "security"):
+        pkg_dir = root / "backend" / "app" / pkg
+        if not pkg_dir.is_dir():
+            continue
+        for p in sorted(pkg_dir.rglob("*.py")):
+            rel = p.relative_to(root).as_posix()
+            tree = ast.parse(_read(p), filename=str(p))
+            for node in tree.body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if node.name.startswith("_") or _is_route_decorated(node):
+                    continue
+                if (rel, node.name) in ALLOWED_EXPORT_HELPERS:
+                    continue
+                candidates.append((rel, node.lineno, node.name))
+    if not candidates:
+        return None
+
+    candidate_names = {name for _, _, name in candidates}
+    by_file: dict[str, set[str]] = {}
+    for rel, _lineno, name in candidates:
+        by_file.setdefault(rel, set()).add(name)
+
+    referenced: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and d != ".pytest_cache")
+        dp = Path(dirpath)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            p = dp / fname
+            rel = p.relative_to(root).as_posix()
+            tree = ast.parse(_read(p), filename=str(p))
+            referenced.update(_collect_loaded_names(tree, by_file.get(rel, set())) & candidate_names)
+            if referenced == candidate_names:
+                return None
+
+    unused = [(rel, lineno, name) for rel, lineno, name in candidates if name not in referenced]
+    if not unused:
+        return None
+    details = [
+        f"{rel}:{lineno}: {rel}::{name} is unreferenced "
+        "(delete the unused helper or add it to ALLOWED_EXPORT_HELPERS with a caller justification)"
+        for rel, lineno, name in unused
+    ]
+    return "; ".join(details)
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -470,6 +572,7 @@ RULES = (
     ("F09_acyclic_security_ai", _check_f09_acyclic_security_ai),
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
+    ("F12_no_unreferenced_ai_security_exports", _check_f12_no_unreferenced_ai_security_exports),
 )
 
 

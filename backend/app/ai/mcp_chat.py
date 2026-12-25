@@ -113,10 +113,6 @@ def resolve_gemini_api_key() -> str:
     return ""
 
 
-def is_allowed_gemini_model(model: str) -> bool:
-    return model in ALLOWED_GEMINI_MODEL_IDS
-
-
 def validate_gemini_model(model: str, default: str = "gemini-3.5-flash") -> str:
     candidate = (model or "").strip()
     if not candidate:
