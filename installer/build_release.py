@@ -17,15 +17,25 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
+import importlib
 import io
 import os
+import posixpath
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import zipfile
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
@@ -34,9 +44,6 @@ BUNDLE_TOP_DIR = "PathOfAssistant"
 ZIP_NAME = "PathOfAssistant-win.zip"
 TAR_NAME = "PathOfAssistant-linux.tar.gz"
 MACOS_TAR_NAME = "PathOfAssistant-macos.tar.gz"
-
-sys.path.insert(0, str(ROOT / "backend"))
-from app.updater import is_protected_path  # noqa: E402
 
 _VERSION_RE = re.compile(r'^\s*version="([^"]+)"', re.MULTILINE)
 
@@ -50,9 +57,14 @@ EXCLUDED_PREFIXES = (
     ".agents/",
     ".quarantine/",
     ".playwright-mcp/",
+    ".hypothesis/",
+    ".ruff_cache/",
     "dist/",
+    "formal/",
     "tests/",
     "backend/tests/",
+    "frontend/tests/",
+    "frontend/scripts/",
     "scripts/",
     "policy/",
 )
@@ -67,6 +79,7 @@ EXCLUDED_EXACT = frozenset(
         "glama.json",
         "backend/pyproject.toml",
         "backend/data/server_token",
+        "frontend/tsconfig.test.json",
         "assets/demo-thumbnail.jpg",
         "assets/overlay-demo-thumbnail.jpg",
         "assets/install-thumbnail.jpg",
@@ -75,6 +88,8 @@ EXCLUDED_EXACT = frozenset(
         "assets/screen-overlay-raw.png",
     }
 )
+_EXCLUDED_PREFIXES_CF: tuple[str, ...] = tuple(p.casefold() for p in EXCLUDED_PREFIXES)
+_EXCLUDED_EXACT_CF: frozenset[str] = frozenset(p.casefold() for p in EXCLUDED_EXACT)
 ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (
     "assets/",
     "backend/app/",
@@ -117,6 +132,17 @@ REQUIRED_UNIX_EXEC_SCRIPTS: tuple[str, ...] = (
 )
 
 
+def is_protected_path(rel_posix: str) -> bool:
+    backend_dir = str(ROOT / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    updater_mod = importlib.import_module("app.updater")
+    fn = getattr(updater_mod, "is_protected_path", None)
+    if not callable(fn):
+        raise TypeError("backend/app/updater.py must export is_protected_path")
+    return bool(fn(rel_posix))
+
+
 def read_app_version() -> str:
     main_py = (ROOT / "backend" / "app" / "main.py").read_text(encoding="utf-8")
     match = _VERSION_RE.search(main_py)
@@ -128,43 +154,32 @@ def read_app_version() -> str:
 def _should_include_tracked(rel_posix: str) -> bool:
     if is_protected_path(rel_posix):
         return False
-    if rel_posix in EXCLUDED_EXACT:
+    rel_cf = rel_posix.casefold()
+    if rel_cf in _EXCLUDED_EXACT_CF:
         return False
-    if any(rel_posix.startswith(prefix) for prefix in EXCLUDED_PREFIXES):
+    if any(rel_cf.startswith(prefix) for prefix in _EXCLUDED_PREFIXES_CF):
         return False
-    if "/__pycache__/" in f"/{rel_posix}" or rel_posix.endswith((".pyc", ".pyo")):
-        return False
-    return True
+    return "/__pycache__/" not in f"/{rel_cf}" and not rel_cf.endswith((".pyc", ".pyo"))
+
+
+def _add_untracked_release_files(tracked: list[str]) -> list[str]:
+    merged = set(tracked)
+    installer_dir = ROOT / "installer"
+    if installer_dir.is_dir():
+        merged.update(f.relative_to(ROOT).as_posix() for f in installer_dir.rglob("*") if f.is_file())
+    for root_script in ("launch_app.sh", "stop_app.sh"):
+        if (ROOT / root_script).is_file():
+            merged.add(root_script)
+    return sorted(merged)
 
 
 def _list_repo_files() -> list[str]:
     git_bin = shutil.which("git")
     if git_bin and (ROOT / ".git").exists():
-        res = subprocess.run(
-            [git_bin, "ls-files", "-z"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        )
+        res = subprocess.run([git_bin, "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True)
         tracked = [p for p in res.stdout.decode("utf-8").split("\0") if p]
-        # Also include untracked installer files and root shell launchers in case build_release.py runs before git add
-        installer_dir = ROOT / "installer"
-        if installer_dir.is_dir():
-            for f in installer_dir.rglob("*"):
-                if f.is_file():
-                    rel = f.relative_to(ROOT).as_posix()
-                    if rel not in tracked:
-                        tracked.append(rel)
-        for root_script in ("launch_app.sh", "stop_app.sh"):
-            if (ROOT / root_script).is_file() and root_script not in tracked:
-                tracked.append(root_script)
-        return sorted(set(tracked))
-
-    files: list[str] = []
-    for f in ROOT.rglob("*"):
-        if f.is_file():
-            files.append(f.relative_to(ROOT).as_posix())
-    return sorted(files)
+        return _add_untracked_release_files(tracked)
+    return sorted(f.relative_to(ROOT).as_posix() for f in ROOT.rglob("*") if f.is_file())
 
 
 def build_frontend() -> None:
@@ -178,54 +193,154 @@ def build_frontend() -> None:
     subprocess.run([npm_bin, "run", "build"], cwd=frontend_dir, env=env, check=True)
 
 
-def stage_bundle() -> tuple[Path, list[Path]]:
-    frontend_out = ROOT / "frontend" / "out"
-    if not (frontend_out / "index.html").is_file():
-        raise RuntimeError(
-            "frontend/out/index.html is missing. Run with --build-frontend or build the frontend first."
-        )
+def _copy_stage_file(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return dst
 
-    stage_dir = STAGE_ROOT / BUNDLE_TOP_DIR
-    if STAGE_ROOT.exists():
-        shutil.rmtree(STAGE_ROOT)
-    stage_dir.mkdir(parents=True)
 
-    staged_files: list[Path] = []
+def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
+    staged: list[Path] = []
     seen: set[str] = set()
-
     for rel in _list_repo_files():
-        if not _should_include_tracked(rel):
-            continue
         src = ROOT / rel
-        if not src.is_file():
+        if not _should_include_tracked(rel) or not src.is_file():
             continue
-        dst = stage_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
         seen.add(rel)
-        staged_files.append(dst)
+        staged.append(_copy_stage_file(src, stage_dir / rel))
+    return staged, seen
 
+
+def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> list[Path]:
+    staged: list[Path] = []
     for f in sorted(frontend_out.rglob("*")):
         if not f.is_file():
             continue
         rel = f.relative_to(ROOT).as_posix()
         if rel in seen or is_protected_path(rel):
             continue
-        dst = stage_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, dst)
         seen.add(rel)
-        staged_files.append(dst)
+        staged.append(_copy_stage_file(f, stage_dir / rel))
+    return staged
 
+
+def stage_bundle() -> tuple[Path, list[Path]]:
+    frontend_out = ROOT / "frontend" / "out"
+    if not (frontend_out / "index.html").is_file():
+        raise RuntimeError(
+            "frontend/out/index.html is missing. Run with --build-frontend or build the frontend first."
+        )
+    stage_dir = STAGE_ROOT / BUNDLE_TOP_DIR
+    if STAGE_ROOT.exists():
+        shutil.rmtree(STAGE_ROOT)
+    stage_dir.mkdir(parents=True)
+    staged_files, seen = _stage_tracked_files(stage_dir)
+    staged_files.extend(_stage_frontend_out(frontend_out, stage_dir, seen))
     return stage_dir, staged_files
 
 
 def _file_bytes_for_archive(path: Path) -> bytes:
     data = path.read_bytes()
-    # Ensure shell scripts always have LF line endings inside release archives, even when packaged on Windows.
-    if path.suffix == ".sh":
+    if path.suffix.lower() == ".sh":
         data = data.replace(b"\r\n", b"\n")
     return data
+
+
+def _strip_archive_prefix(raw: str, prefix: str) -> str:
+    if "\\" in raw:
+        raise ValueError(f"Release archive entry contains backslash: {raw!r}")
+    if raw.startswith("/") or not raw.startswith(prefix):
+        raise ValueError(f"Release archive entries must start with {prefix!r}: {raw!r}")
+    return raw[len(prefix) :]
+
+
+def _normalize_archive_rel(raw: str, prefix: str) -> tuple[str, bool]:
+    sub = _strip_archive_prefix(raw, prefix)
+    if not sub:
+        return "", True
+    is_dir = sub.endswith("/")
+    body = sub.removesuffix("/")
+    if any(part in ("", ".", "..") for part in body.split("/")):
+        raise ValueError(f"Release archive entry has non-normalized path segment: {raw!r}")
+    if posixpath.normpath(body) != body:
+        raise ValueError(f"Release archive entry is not normalized: {raw!r}")
+    return body, is_dir
+
+
+def _register_archive_parents(
+    rel_path: str,
+    label: str,
+    seen_files_cf: dict[str, str],
+    seen_dirs_cf: dict[str, str],
+) -> None:
+    parts = rel_path.split("/")
+    for i in range(1, len(parts)):
+        parent_cf = "/".join(parts[:i]).casefold()
+        if parent_cf in seen_files_cf:
+            raise ValueError(
+                f"File/directory collision in release archive: {seen_files_cf[parent_cf]!r} vs {label!r}"
+            )
+        seen_dirs_cf.setdefault(parent_cf, label)
+
+
+def _record_archive_dir(rel: str, seen_files_cf: dict[str, str], seen_dirs_cf: dict[str, str]) -> None:
+    rel_cf = rel.casefold()
+    label = f"{rel}/"
+    if rel_cf in seen_files_cf:
+        raise ValueError(f"File/directory collision in release archive: {seen_files_cf[rel_cf]!r} vs {label!r}")
+    _register_archive_parents(rel, label, seen_files_cf, seen_dirs_cf)
+    seen_dirs_cf.setdefault(rel_cf, label)
+
+
+def _record_archive_file(
+    rel: str,
+    seen_exact: set[str],
+    seen_files_cf: dict[str, str],
+    seen_dirs_cf: dict[str, str],
+) -> None:
+    rel_cf = rel.casefold()
+    if rel in seen_exact:
+        raise ValueError(f"Duplicate release archive entry: {rel!r}")
+    if rel_cf in seen_files_cf:
+        raise ValueError(f"Case-insensitive collision in release archive: {rel!r} vs {seen_files_cf[rel_cf]!r}")
+    if rel_cf in seen_dirs_cf:
+        raise ValueError(f"File/directory collision in release archive: {rel!r} vs {seen_dirs_cf[rel_cf]!r}")
+    _register_archive_parents(rel, rel, seen_files_cf, seen_dirs_cf)
+    seen_exact.add(rel)
+    seen_files_cf[rel_cf] = rel
+
+
+def _is_allowlisted_rel(rel: str) -> bool:
+    return rel in ALLOWED_RELEASE_EXACT or any(rel.startswith(p) for p in ALLOWED_RELEASE_PREFIXES)
+
+
+def _verify_entry_allowlist(rels: list[str]) -> None:
+    bad_excl = [r for r in rels if not _should_include_tracked(r)]
+    if bad_excl:
+        raise ValueError(
+            "Release archive contains excluded or protected paths "
+            "(update installer/build_release.py EXCLUDED_PREFIXES/EXCLUDED_EXACT or "
+            f"backend/app/updater.py:is_protected_path): {bad_excl[:10]}"
+        )
+    bad_allow = [r for r in rels if not _is_allowlisted_rel(r)]
+    if bad_allow:
+        raise ValueError(
+            "Release archive contains non-allowlisted paths "
+            "(update installer/build_release.py ALLOWED_RELEASE_PREFIXES/ALLOWED_RELEASE_EXACT): "
+            f"{bad_allow[:10]}"
+        )
+
+
+def _verify_required_scripts(seen_exact: set[str], exec_modes: dict[str, int] | None) -> None:
+    if exec_modes is None:
+        return
+    missing_exec = [
+        script
+        for script in REQUIRED_UNIX_EXEC_SCRIPTS
+        if script not in seen_exact or not (exec_modes.get(script, 0) & 0o111)
+    ]
+    if missing_exec:
+        raise ValueError(f"Release archive is missing executable Unix scripts ({missing_exec}).")
 
 
 def verify_archive_entries(
@@ -238,42 +353,137 @@ def verify_archive_entries(
     if not names:
         raise ValueError("Release archive is empty.")
     prefix = f"{BUNDLE_TOP_DIR}/"
-    bad_root = [n for n in names if not n.startswith(prefix)]
-    if bad_root:
-        raise ValueError(f"Release archive entries must start with {prefix!r}: {bad_root[:5]}")
-    rels = [n[len(prefix) :] for n in names if n != prefix and not n.endswith("/")]
-    bad_excl = [r for r in rels if not _should_include_tracked(r)]
-    if bad_excl:
-        raise ValueError(
-            "Release archive contains excluded or protected paths "
-            "(update installer/build_release.py EXCLUDED_PREFIXES/EXCLUDED_EXACT or "
-            f"backend/app/updater.py:is_protected_path): {bad_excl[:10]}"
-        )
-    bad_allow = [
-        r
-        for r in rels
-        if r not in ALLOWED_RELEASE_EXACT and not any(r.startswith(p) for p in ALLOWED_RELEASE_PREFIXES)
-    ]
-    if bad_allow:
-        raise ValueError(
-            "Release archive contains non-allowlisted paths "
-            "(update installer/build_release.py ALLOWED_RELEASE_PREFIXES/ALLOWED_RELEASE_EXACT): "
-            f"{bad_allow[:10]}"
-        )
-    rel_set = set(rels)
-    if require_frontend_index and "frontend/out/index.html" not in rel_set:
+    rels: list[str] = []
+    seen_exact: set[str] = set()
+    seen_files_cf: dict[str, str] = {}
+    seen_dirs_cf: dict[str, str] = {}
+    for name in names:
+        rel, is_dir = _normalize_archive_rel(name, prefix)
+        if not rel:
+            continue
+        if is_dir:
+            _record_archive_dir(rel, seen_files_cf, seen_dirs_cf)
+            continue
+        _record_archive_file(rel, seen_exact, seen_files_cf, seen_dirs_cf)
+        rels.append(rel)
+    _verify_entry_allowlist(rels)
+    if require_frontend_index and "frontend/out/index.html" not in seen_exact:
         raise ValueError("Release archive is missing frontend/out/index.html.")
-    if exec_modes is not None:
-        missing_exec = [
-            script
-            for script in REQUIRED_UNIX_EXEC_SCRIPTS
-            if script not in rel_set or not (exec_modes.get(script, 0) & 0o111)
-        ]
-        if missing_exec:
-            raise ValueError(
-                f"Release tar.gz is missing executable Unix scripts ({missing_exec})."
-            )
+    _verify_required_scripts(seen_exact, exec_modes)
     return len(rels)
+
+
+def _validate_0x7075_payload(raw_name: str, payload: bytes) -> None:
+    if len(payload) < 5 or payload[0] != 1:
+        raise ValueError(f"Release zip has malformed 0x7075 extra field: {raw_name!r}")
+    try:
+        upath = payload[5:].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Release zip has invalid UTF-8 0x7075 extra field: {raw_name!r}") from exc
+    if upath != raw_name:
+        raise ValueError(f"Release zip 0x7075 extra field mismatch (orig={raw_name!r}, extra={upath!r})")
+
+
+def _check_zip_unicode_extra(raw_name: str, extra: bytes) -> None:
+    pos = 0
+    n = len(extra)
+    while pos + 4 <= n:
+        header_id, data_size = struct.unpack_from("<HH", extra, pos)
+        pos += 4
+        if pos + data_size > n:
+            if header_id == 0x7075:
+                raise ValueError(f"Release zip has truncated 0x7075 extra field: {raw_name!r}")
+            return
+        if header_id == 0x7075:
+            _validate_0x7075_payload(raw_name, extra[pos : pos + data_size])
+        pos += data_size
+
+
+def _validate_zip_member_names(info: zipfile.ZipInfo) -> tuple[str, str]:
+    raw_val: object = getattr(info, "orig_filename", info.filename)
+    raw_name = raw_val if isinstance(raw_val, str) else info.filename
+    extract_name = info.filename
+    if "\x00" in raw_name or "\x00" in extract_name:
+        raise ValueError(f"Release zip entry contains null byte: {raw_name!r}")
+    if "\\" in raw_name or "\\" in extract_name:
+        raise ValueError(f"Release archive entry contains backslash: {raw_name!r}")
+    if extract_name != raw_name:
+        raise ValueError(f"Release zip entry filename mismatch (orig={raw_name!r}, extract={extract_name!r})")
+    _check_zip_unicode_extra(raw_name, info.extra)
+    return raw_name, extract_name
+
+
+def _validate_zip_regular_mode(rel: str, extract_name: str, info: zipfile.ZipInfo, mode: int) -> int:
+    if info.create_system != 3:
+        raise ValueError(f"Release zip entry must use Unix create_system=3 (got {info.create_system}): {rel!r}")
+    if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+        raise ValueError(f"Release zip contains non-regular member: {extract_name!r}")
+    if mode & 0o7000:
+        raise ValueError(f"Release zip entry has forbidden setuid/setgid/sticky bits: {rel!r}")
+    if rel.lower().endswith(".sh") and not (mode & 0o111):
+        raise ValueError(f"Release zip .sh entry is missing executable mode bits: {rel!r}")
+    return mode & 0o7777
+
+
+def _collect_zip_member(info: zipfile.ZipInfo, prefix: str) -> tuple[str | None, int | None]:
+    _raw_name, extract_name = _validate_zip_member_names(info)
+    mode = (info.external_attr >> 16) & 0o177777
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"Release archive contains forbidden symlink: {extract_name!r}")
+    rel, is_dir = _normalize_archive_rel(extract_name, prefix)
+    if info.is_dir() or is_dir:
+        if info.file_size != 0:
+            raise ValueError(f"Release zip directory entry must be empty: {extract_name!r}")
+        return (f"{prefix}{rel}/", None) if rel else (None, None)
+    return extract_name, _validate_zip_regular_mode(rel, extract_name, info, mode)
+
+
+def _verify_zip_archive(archive_path: Path, require_frontend_index: bool) -> int:
+    prefix = f"{BUNDLE_TOP_DIR}/"
+    names: list[str] = []
+    exec_modes: dict[str, int] = {}
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            entry_name, entry_mode = _collect_zip_member(info, prefix)
+            if entry_name is None:
+                continue
+            names.append(entry_name)
+            if entry_mode is not None:
+                rel, _ = _normalize_archive_rel(entry_name, prefix)
+                exec_modes[rel] = entry_mode
+    return verify_archive_entries(names, require_frontend_index=require_frontend_index, exec_modes=exec_modes)
+
+
+def _collect_tar_member(member: tarfile.TarInfo, prefix: str) -> tuple[str | None, int | None]:
+    if member.issym() or member.islnk():
+        raise ValueError(f"Release archive contains forbidden link member: {member.name!r}")
+    if member.type == tarfile.GNUTYPE_SPARSE:
+        raise ValueError(f"Release archive contains forbidden sparse tar member: {member.name!r}")
+    if member.isdir():
+        rel, _ = _normalize_archive_rel(member.name, prefix)
+        return (f"{prefix}{rel}/", None) if rel else (None, None)
+    if not member.isreg():
+        raise ValueError(f"Release archive contains non-regular tar member: {member.name!r}")
+    _rel, is_dir = _normalize_archive_rel(member.name, prefix)
+    if is_dir:
+        raise ValueError(f"Release archive regular tar member ends with '/': {member.name!r}")
+    return member.name, member.mode & 0o7777
+
+
+def _verify_tar_archive(archive_path: Path, require_frontend_index: bool) -> int:
+    prefix = f"{BUNDLE_TOP_DIR}/"
+    names: list[str] = []
+    exec_modes: dict[str, int] = {}
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            entry_name, entry_mode = _collect_tar_member(member, prefix)
+            if entry_name is None:
+                continue
+            names.append(entry_name)
+            if entry_mode is not None:
+                rel, _ = _normalize_archive_rel(entry_name, prefix)
+                exec_modes[rel] = entry_mode
+    return verify_archive_entries(names, require_frontend_index=require_frontend_index, exec_modes=exec_modes)
 
 
 def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -> int:
@@ -282,78 +492,140 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
         raise ValueError(f"Release archive not found: {archive_path}")
     lower = archive_path.name.lower()
     if lower.endswith(".zip"):
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            return verify_archive_entries(
-                zf.namelist(),
-                require_frontend_index=require_frontend_index,
-                exec_modes=None,
-            )
+        return _verify_zip_archive(archive_path, require_frontend_index)
     if lower.endswith((".tar.gz", ".tgz")):
-        with tarfile.open(archive_path, "r:gz") as tf:
-            members = tf.getmembers()
-            names = [m.name for m in members]
-            prefix = f"{BUNDLE_TOP_DIR}/"
-            exec_modes = {
-                m.name[len(prefix) :]: m.mode
-                for m in members
-                if m.isfile() and m.name.startswith(prefix)
-            }
-            return verify_archive_entries(
-                names,
-                require_frontend_index=require_frontend_index,
-                exec_modes=exec_modes,
-            )
+        return _verify_tar_archive(archive_path, require_frontend_index)
     raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
 
-def create_zip(stage_dir: Path) -> Path:
-    DIST_DIR.mkdir(parents=True, exist_ok=True)
-    zip_path = DIST_DIR / ZIP_NAME
-    if zip_path.exists():
-        zip_path.unlink()
-
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for f in sorted(stage_dir.rglob("*")):
-            if not f.is_file():
-                continue
-            rel_posix = f.relative_to(stage_dir).as_posix()
-            arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
-            if f.suffix == ".sh":
-                info = zipfile.ZipInfo(arcname)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.create_system = 3  # Unix
-                info.external_attr = (0o100755 & 0xFFFF) << 16
-                zf.writestr(info, _file_bytes_for_archive(f))
-            else:
-                zf.write(f, arcname=arcname)
-    verify_archive(zip_path)
-    return zip_path
+def _wait_for_lock(
+    acquire_fn: Callable[[], None],
+    lock_path: Path,
+    timeout_s: float,
+    retry_errnos: tuple[int, ...],
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            acquire_fn()
+            return
+        except OSError as exc:
+            if retry_errnos and exc.errno not in retry_errnos:
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+            time.sleep(0.02)
 
 
-def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
-    DIST_DIR.mkdir(parents=True, exist_ok=True)
-    tar_path = DIST_DIR / tar_name
-    if tar_path.exists():
-        tar_path.unlink()
+@contextmanager
+def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
+    if sys.platform != "win32":
+        raise RuntimeError("win32 file lock requires Windows")
+    import msvcrt
 
-    with tarfile.open(tar_path, "w:gz", compresslevel=9) as tf:
-        for f in sorted(stage_dir.rglob("*")):
-            if not f.is_file():
-                continue
-            rel_posix = f.relative_to(stage_dir).as_posix()
-            arcname = f"{BUNDLE_TOP_DIR}/{rel_posix}"
+    fh.seek(0, os.SEEK_END)
+    if fh.tell() == 0:
+        fh.write(b"\0")
+        fh.flush()
+
+    def _acquire() -> None:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+    _wait_for_lock(_acquire, lock_path, timeout_s, ())
+    try:
+        yield
+    finally:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _posix_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
+    import fcntl
+
+    _wait_for_lock(
+        lambda: fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB),
+        lock_path,
+        timeout_s,
+        (errno.EACCES, errno.EAGAIN),
+    )
+    try:
+        yield
+    finally:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        locker = _win32_file_lock if sys.platform == "win32" else _posix_file_lock
+        with locker(fh, lock_path, timeout_s):
+            yield
+
+
+def _iter_stage_files(stage_dir: Path) -> Generator[Path]:
+    for f in sorted(stage_dir.rglob("*")):
+        if f.is_symlink():
+            raise ValueError(f"Refusing to package symlink: {f}")
+        if f.is_file():
+            yield f
+
+
+def _write_zip_contents(stage_dir: Path, tmp_path: Path) -> None:
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for f in _iter_stage_files(stage_dir):
+            arcname = f"{BUNDLE_TOP_DIR}/{f.relative_to(stage_dir).as_posix()}"
+            info = zipfile.ZipInfo(arcname)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            mode = 0o100755 if f.suffix.lower() == ".sh" else 0o100644
+            info.external_attr = (mode & 0xFFFF) << 16
+            zf.writestr(info, _file_bytes_for_archive(f))
+
+
+def _write_tar_contents(stage_dir: Path, tmp_path: Path) -> None:
+    with tarfile.open(tmp_path, "w:gz", compresslevel=9) as tf:
+        for f in _iter_stage_files(stage_dir):
+            arcname = f"{BUNDLE_TOP_DIR}/{f.relative_to(stage_dir).as_posix()}"
             data = _file_bytes_for_archive(f)
             info = tarfile.TarInfo(name=arcname)
             info.size = len(data)
             info.mtime = int(f.stat().st_mtime)
-            info.mode = 0o755 if f.suffix == ".sh" else 0o644
+            info.mode = 0o755 if f.suffix.lower() == ".sh" else 0o644
             info.uid = 0
             info.gid = 0
             info.uname = ""
             info.gname = ""
             tf.addfile(info, io.BytesIO(data))
-    verify_archive(tar_path)
-    return tar_path
+
+
+def _atomic_archive_build(out_name: str, suffix: str, writer: Callable[[Path], None]) -> Path:
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = DIST_DIR / out_name
+    with _exclusive_file_lock(DIST_DIR / f".{out_name}.lock"):
+        fd, tmp_name = tempfile.mkstemp(dir=DIST_DIR, prefix=f".{out_name}.", suffix=suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            writer(tmp_path)
+            verify_archive(tmp_path)
+            if sys.platform != "win32":
+                os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    return out_path
+
+
+def create_zip(stage_dir: Path) -> Path:
+    return _atomic_archive_build(ZIP_NAME, ".tmp.zip", lambda tmp_path: _write_zip_contents(stage_dir, tmp_path))
+
+
+def create_tar_gz(stage_dir: Path, tar_name: str = TAR_NAME) -> Path:
+    return _atomic_archive_build(tar_name, ".tmp.tar.gz", lambda tmp_path: _write_tar_contents(stage_dir, tmp_path))
 
 
 def find_iscc() -> str | None:
@@ -363,12 +635,10 @@ def find_iscc() -> str | None:
     for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
         if not base:
             continue
-        candidate = Path(base) / "Inno Setup 6" / "ISCC.exe"
-        if candidate.is_file():
-            return str(candidate)
-        candidate_prog = Path(base) / "Programs" / "Inno Setup 6" / "ISCC.exe"
-        if candidate_prog.is_file():
-            return str(candidate_prog)
+        for rel in (Path("Inno Setup 6") / "ISCC.exe", Path("Programs") / "Inno Setup 6" / "ISCC.exe"):
+            candidate = Path(base) / rel
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
@@ -388,13 +658,8 @@ def compile_inno(iscc_path: str, version: str, stage_dir: Path) -> Path:
     return exe_path
 
 
-def main() -> int:
-    if sys.platform == "win32":
-        default_platform = "windows"
-    elif sys.platform == "darwin":
-        default_platform = "macos"
-    else:
-        default_platform = "linux"
+def _parse_args() -> argparse.Namespace:
+    default_platform = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     parser = argparse.ArgumentParser(description="Build Path of Assistant release assets.")
     parser.add_argument(
         "--platform",
@@ -409,56 +674,61 @@ def main() -> int:
         metavar="PATH",
         help="Verify an existing .zip or .tar.gz release archive against single-source exclusions and allowlist.",
     )
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    if args.verify_archive:
-        archive_path = Path(args.verify_archive)
-        try:
-            count = verify_archive(archive_path)
-        except ValueError as exc:
-            print(f"ARCHIVE_FAIL {archive_path.name}: {exc}", file=sys.stderr)
-            return 1
-        print(f"ARCHIVE_OK {archive_path.name} files={count}")
+
+def _run_verify_cli(archive_arg: str) -> int:
+    archive_path = Path(archive_arg)
+    try:
+        count = verify_archive(archive_path)
+    except ValueError as exc:
+        print(f"ARCHIVE_FAIL {archive_path.name}: {exc}", file=sys.stderr)
+        return 1
+    print(f"ARCHIVE_OK {archive_path.name} files={count}")
+    return 0
+
+
+def _build_tar_asset(stage_dir: Path, tar_name: str) -> None:
+    tar_path = create_tar_gz(stage_dir, tar_name)
+    tar_mb = tar_path.stat().st_size / (1024 * 1024)
+    print(f"Created {tar_path} ({tar_mb:.2f} MB)")
+
+
+def _build_windows_assets(stage_dir: Path, version: str, *, require_inno: bool) -> int:
+    zip_path = create_zip(stage_dir)
+    zip_mb = zip_path.stat().st_size / (1024 * 1024)
+    print(f"Created {zip_path} ({zip_mb:.2f} MB)")
+    iscc = find_iscc()
+    if iscc:
+        print(f"Compiling Inno Setup installer with {iscc}...")
+        exe_path = compile_inno(iscc, version, stage_dir)
+        print(f"Created {exe_path} ({exe_path.stat().st_size / (1024 * 1024):.2f} MB)")
         return 0
+    if require_inno:
+        print("ERROR: Inno Setup 6 (ISCC.exe) not found.", file=sys.stderr)
+        return 1
+    print("Note: Inno Setup (ISCC.exe) not installed locally; skipped PathOfAssistant-Setup.exe.")
+    print("      Install Inno Setup 6 or run the GitHub Release workflow to build the .exe.")
+    return 0
 
+
+def main() -> int:
+    args = _parse_args()
+    if args.verify_archive:
+        return _run_verify_cli(args.verify_archive)
     version = read_app_version()
     print(f"Building Path of Assistant v{version} release package ({args.platform})...")
-
     if args.build_frontend:
         print("Building static frontend...")
         build_frontend()
-
     stage_dir, staged_files = stage_bundle()
     print(f"Staged {len(staged_files)} files into {stage_dir}")
-
     if args.platform in ("linux", "all"):
-        tar_path = create_tar_gz(stage_dir, TAR_NAME)
-        tar_mb = tar_path.stat().st_size / (1024 * 1024)
-        print(f"Created {tar_path} ({tar_mb:.2f} MB)")
-
+        _build_tar_asset(stage_dir, TAR_NAME)
     if args.platform in ("macos", "all"):
-        macos_tar_path = create_tar_gz(stage_dir, MACOS_TAR_NAME)
-        macos_tar_mb = macos_tar_path.stat().st_size / (1024 * 1024)
-        print(f"Created {macos_tar_path} ({macos_tar_mb:.2f} MB)")
-
+        _build_tar_asset(stage_dir, MACOS_TAR_NAME)
     if args.platform in ("windows", "all"):
-        zip_path = create_zip(stage_dir)
-        zip_mb = zip_path.stat().st_size / (1024 * 1024)
-        print(f"Created {zip_path} ({zip_mb:.2f} MB)")
-
-        iscc = find_iscc()
-        if iscc:
-            print(f"Compiling Inno Setup installer with {iscc}...")
-            exe_path = compile_inno(iscc, version, stage_dir)
-            exe_mb = exe_path.stat().st_size / (1024 * 1024)
-            print(f"Created {exe_path} ({exe_mb:.2f} MB)")
-        elif args.require_inno:
-            print("ERROR: Inno Setup 6 (ISCC.exe) not found.", file=sys.stderr)
-            return 1
-        else:
-            print("Note: Inno Setup (ISCC.exe) not installed locally; skipped PathOfAssistant-Setup.exe.")
-            print("      Install Inno Setup 6 or run the GitHub Release workflow to build the .exe.")
-
+        return _build_windows_assets(stage_dir, version, require_inno=args.require_inno)
     return 0
 
 

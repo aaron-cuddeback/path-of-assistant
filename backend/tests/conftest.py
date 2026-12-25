@@ -1,9 +1,50 @@
+import importlib.util
 import os
+import sys
 import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 TEST_SERVER_TOKEN = "poa-pytest-token-00000000000000000000"
+
+
+def _load_support() -> ModuleType:
+    key = "_poa_tests_support"
+    existing = sys.modules.get(key)
+    if existing is not None:
+        return existing
+    support_path = Path(__file__).resolve().parents[2] / "tests" / "_support.py"
+    spec = importlib.util.spec_from_file_location(key, support_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {support_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def release_stage_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., tuple[Path, ModuleType]]:
+    support = _load_support()
+
+    def _make(
+        *,
+        extra_files: dict[str, bytes] | None = None,
+        launch_sh: bytes = b"#!/usr/bin/env bash\r\necho hi\r\n",
+    ) -> tuple[Path, ModuleType]:
+        return support.make_release_stage(
+            tmp_path,
+            monkeypatch,
+            extra_files=extra_files,
+            launch_sh=launch_sh,
+        )
+
+    return _make
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
