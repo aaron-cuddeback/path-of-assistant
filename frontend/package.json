@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "node scripts/run-tests.mjs",
+    "test:mutate": "node scripts/mutate-lib.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
