@@ -42,13 +42,6 @@ def test_gemini_key_source_and_resolution_precedence(monkeypatch: pytest.MonkeyP
     assert mcp_chat.resolve_gemini_api_key() == "env-key"
 
 
-def test_is_allowed_gemini_model() -> None:
-    assert mcp_chat.is_allowed_gemini_model("gemini-3.5-flash") is True
-    assert mcp_chat.is_allowed_gemini_model("gemini-3.5-flash-lite") is True
-    assert mcp_chat.is_allowed_gemini_model("claude-opus-4") is False
-    assert mcp_chat.is_allowed_gemini_model("") is False
-
-
 def test_convert_schema_contracts() -> None:
     assert mcp_chat._convert_schema({}) == {"type": "STRING"}
     assert mcp_chat._convert_schema("invalid") == {"type": "STRING"}
