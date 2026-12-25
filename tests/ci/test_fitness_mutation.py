@@ -29,14 +29,14 @@ def _copy_repo_light(dst: Path) -> None:
     shutil.copytree(
         REPO,
         dst,
-        ignore=shutil.ignore_patterns(".git", "node_modules", ".next", "out", ".venv", "__pycache__", "dist", ".pytest_cache"),
+        ignore=shutil.ignore_patterns(".git", "node_modules", ".next", "out", ".venv", "__pycache__", "dist", ".pytest_cache", ".ruff_cache", ".hypothesis"),
     )
 
 
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=11" in out
+    assert "FITNESS_PASSED rules=12" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -90,6 +90,8 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "reportchars_without_s"),
         ("F11_ci_no_exit_masking", ".github/workflows/release.yml", "drop_release_pytest_rs"),
         ("F11_ci_no_exit_masking", ".github/workflows/ci.yml", "inject_unguarded_pipe"),
+        ("F12_no_unreferenced_ai_security_exports", "backend/app/ai/mcp_chat.py", "inject_unused_ai_export"),
+        ("F12_no_unreferenced_ai_security_exports", "backend/app/security/updater_guard.py", "inject_unused_security_export"),
     ],
 )
 def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected_rule: str, rel_path: str, mutate_kind: str):
@@ -173,9 +175,137 @@ def test_fitness_catches_single_file_regression_mutants(tmp_path: Path, expected
             ),
             encoding="utf-8",
         )
+    elif mutate_kind == "inject_unused_ai_export":
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\n\ndef unused_synthetic_ai_helper() -> bool:\n    return unused_synthetic_ai_helper()\n",
+            encoding="utf-8",
+        )
+    elif mutate_kind == "inject_unused_security_export":
+        target.write_text(
+            target.read_text(encoding="utf-8") + "\n\ndef unused_synthetic_security_helper() -> bool:\n    return True\n",
+            encoding="utf-8",
+        )
 
     rc, out, _elapsed = _run_fitness(snap)
     assert rc != 0, f"Mutant {mutate_kind} was not caught!\n{out}"
     assert f"FAIL {expected_rule}" in out, f"Expected FAIL {expected_rule}, got:\n{out}"
     if mutate_kind == "inject_bidi":
         assert f"Trojan Source bidi control character found in {rel_path}" in out
+    if mutate_kind == "inject_unused_ai_export":
+        assert "backend/app/ai/mcp_chat.py::unused_synthetic_ai_helper" in out
+        assert "ALLOWED_EXPORT_HELPERS" in out
+    if mutate_kind == "inject_unused_security_export":
+        assert "backend/app/security/updater_guard.py::unused_synthetic_security_helper" in out
+        assert "ALLOWED_EXPORT_HELPERS" in out
+
+
+def test_f12_passes_when_synthetic_helper_is_called_or_removed(tmp_path: Path):
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / "backend" / "app" / "security" / "updater_guard.py"
+    original = target.read_text(encoding="utf-8")
+    helper_def = "\n\ndef synthetic_guarded_helper() -> str:\n    return 'ok'\n"
+
+    target.write_text(original + helper_def, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc != 0, out
+    assert "FAIL F12_no_unreferenced_ai_security_exports" in out
+    assert "backend/app/security/updater_guard.py::synthetic_guarded_helper" in out
+
+    caller = snap / "backend" / "app" / "updater.py"
+    caller_orig = caller.read_text(encoding="utf-8")
+    caller.write_text(caller_orig + "\nfrom app.security.updater_guard import synthetic_guarded_helper\n_ = synthetic_guarded_helper()\n", encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 0, out
+    assert "PASS F12_no_unreferenced_ai_security_exports" in out
+
+    caller.write_text(caller_orig, encoding="utf-8")
+    target.write_text(original, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 0, out
+    assert "PASS F12_no_unreferenced_ai_security_exports" in out
+
+
+def test_f12_catches_mutual_recursion_method_collision_and_allows_reexport(tmp_path: Path):
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / "backend" / "app" / "security" / "updater_guard.py"
+    original = target.read_text(encoding="utf-8")
+
+    # 1. Dead mutual recursion must fail
+    target.write_text(
+        original + "\n\ndef cycle_a() -> int:\n    return cycle_b()\n\ndef cycle_b() -> int:\n    return cycle_a()\n",
+        encoding="utf-8",
+    )
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "cycle_a" in out and "cycle_b" in out, out
+
+    # 2. Same-named method on unrelated object must NOT mask dead export
+    target.write_text(
+        original + "\n\ndef dead_method_helper() -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    caller = snap / "backend" / "app" / "updater.py"
+    caller_orig = caller.read_text(encoding="utf-8")
+    caller.write_text(caller_orig + "\nclass _Dummy:\n    def dead_method_helper(self):\n        return 1\n_ = _Dummy().dead_method_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "dead_method_helper" in out, out
+
+    # 3. Cross-file re-export alias used by a third module must PASS
+    target.write_text(
+        original + "\n\ndef reexported_helper() -> str:\n    return 'ok'\n",
+        encoding="utf-8",
+    )
+    reexp = snap / "backend" / "app" / "reexport_tmp.py"
+    reexp.write_text("from app.security.updater_guard import reexported_helper as public_alias\n", encoding="utf-8")
+    caller.write_text(caller_orig + "\nfrom app.reexport_tmp import public_alias\n_ = public_alias()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+    # 3b. Caller importing only the re-exported alias (no app.ai/app.security/reexported_helper text) must PASS
+    reexp_caller = snap / "backend" / "app" / "reexp_consumer_tmp.py"
+    reexp_caller.write_text("from .reexport_tmp import public_alias\nVALUE = public_alias()\n", encoding="utf-8")
+    caller.write_text(caller_orig, encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+    reexp_caller.unlink()
+    reexp.unlink()
+
+    # 4. Helper referenced only in another live candidate function's default arg must PASS,
+    #    while helper referenced only in a dead candidate's default arg must FAIL
+    target.write_text(
+        original
+        + "\n\ndef default_live_helper() -> int:\n    return 7\n"
+        + "\ndef live_default_owner(x: int = default_live_helper()) -> int:\n    return x\n"
+        + "\ndef default_dead_helper() -> int:\n    return 9\n"
+        + "\ndef dead_default_owner(x: int = default_dead_helper()) -> int:\n    return x\n",
+        encoding="utf-8",
+    )
+    caller.write_text(caller_orig + "\nfrom app.security.updater_guard import live_default_owner\n_ = live_default_owner()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc != 0 and "default_dead_helper" in out and "default_live_helper" not in out, out
+
+    # 5. import app.security + app.security.updater_guard.helper() must PASS
+    target.write_text(original + "\n\ndef parent_pkg_helper() -> int:\n    return 1\n", encoding="utf-8")
+    caller.write_text(caller_orig + "\nimport app.security\n_ = app.security.updater_guard.parent_pkg_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+    # 6. from app import security + security.updater_guard.helper() must PASS
+    caller.write_text(caller_orig + "\nfrom app import security\n_ = security.updater_guard.parent_pkg_helper()\n", encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+    # 7. Colliding module names (backend/tests/conftest.py vs tests/conftest.py) keep separate bindings
+    be_conf = snap / "backend" / "tests" / "conftest.py"
+    top_conf = snap / "tests" / "conftest.py"
+    be_orig = be_conf.read_text(encoding="utf-8") if be_conf.exists() else ""
+    top_orig = top_conf.read_text(encoding="utf-8") if top_conf.exists() else ""
+    be_conf.write_text(be_orig + "\nfrom app.security.updater_guard import parent_pkg_helper\n_ = parent_pkg_helper()\n", encoding="utf-8")
+    top_conf.write_text(top_orig + "\n", encoding="utf-8")
+    caller.write_text(caller_orig, encoding="utf-8")
+    rc, out, _ = _run_fitness(snap)
+    assert rc == 0 and "PASS F12_no_unreferenced_ai_security_exports" in out, out
+
+
+
