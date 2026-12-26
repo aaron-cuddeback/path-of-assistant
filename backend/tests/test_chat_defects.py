@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import app.agent as agent
 import app.main as main_mod
+from app.item_compare import character_impact_from_pob
 from app.config import Settings
 from app.sessions import SessionStore, _title_from_text
 
@@ -281,7 +282,8 @@ def test_malformed_trade_urls_are_detected_and_tool_urls_are_not():
     assert agent._malformed_trade_urls("https://www.pathofexile.com/trade2/search/poe2/Standard/AbCd12") == []
 
 
-def test_answer_with_a_retyped_trade_link_gets_a_note_and_no_citation_for_it(store):
+def test_answer_with_a_retyped_trade_link_gets_a_note_and_no_citation_for_it(store, monkeypatch):
+    monkeypatch.setattr(agent, "ui_language", lambda: "en")
     sid = store.create_session()["id"]
     answer = f"Buy this: [bad]({BAD_URL}) or [good]({GOOD_URL})"
     script = [
@@ -296,6 +298,7 @@ def test_answer_with_a_retyped_trade_link_gets_a_note_and_no_citation_for_it(sto
     # the saved message is what the user saw
     assert store.get_messages(sid)[-1]["content"] == text.strip()
 
+    monkeypatch.setattr(agent, "ui_language", lambda: "tr")
     events = _chat("ucuz bir yay bul bana lütfen", session_id=sid, script=script)
     assert "ticaret bağlantı" in "".join(e["text"] for e in events if e["type"] == "token")
 
@@ -622,6 +625,29 @@ def test_several_pasted_items_each_get_a_card_but_none_is_the_last_compared(stor
     assert main_mod.overlay_hub.latest_comparison is None
 
 
+def test_every_pasted_item_is_compared_and_the_rest_is_named(store, monkeypatch):
+    rings = [RING.replace("Test Loop", f"Loop {n}") for n in range(6)]
+    _, prompt, cards = _post_with_item(store, monkeypatch, TWO_RING_RESULT, content="\n".join(rings))
+    assert [c["comparison"]["candidate"]["name"] for c in cards] == [f"Loop {n}" for n in range(6)]
+    assert "NOT CALCULATED" not in prompt
+
+    monkeypatch.setattr(main_mod, "MAX_CHAT_COMPARISONS", 4)
+    _, prompt, cards = _post_with_item(store, monkeypatch, TWO_RING_RESULT, content="\n".join(rings))
+    assert len(cards) == 4
+    assert "PASTED BUT NOT CALCULATED" in prompt and "Loop 4, Loop 5" in prompt
+
+
+def test_a_pasted_gem_is_not_called_uncalculated():
+    gem = "Item Class: Skill Gems\nRarity: Gem\nSpark\n--------\nLevel: 12\n"
+    assert agent._format_not_calculated_block([gem]) == ""
+    assert "Test Loop" in agent._format_not_calculated_block([gem, RING])
+
+
+def test_requirement_lines_are_not_reported_as_unread_mods():
+    result = {**TWO_RING_RESULT, "unsupported": ["Dex: 80", "Grants a new thing"]}
+    assert character_impact_from_pob(result, "leftRing")["unsupported"] == ["Grants a new thing"]
+
+
 def test_missing_pob2_result_comes_with_its_reason(store, monkeypatch):
     _, prompt, cards = _post_with_item(store, monkeypatch, None)
     assert '"character_unavailable":' in prompt and len(cards) == 1
@@ -653,6 +679,31 @@ def test_chat_waits_for_the_translation_before_comparing(store, monkeypatch):
 def test_pasted_item_without_a_build_gets_no_card(store, monkeypatch):
     _, prompt, cards = _post_with_item(store, monkeypatch, TWO_RING_RESULT, build=False)
     assert cards == [] and "PASTED ITEM SWAPPED" not in prompt
+
+
+def test_pasted_item_without_a_build_is_judged_for_other_builds(store, monkeypatch):
+    """Keep or sell needs no character. Another session's build must not slip in as "your build"."""
+    store.create_session(loaded_build={"title": "Other", "url": "pob2-local://y", "variants": [{"items": RINGS}]})
+    monkeypatch.setattr(main_mod.pob_engine, "item_mods", lambda text: {
+        "ok": True, "rarity": "RARE", "type": "Ring", "weapon": False, "tags": ["ring"],
+        "explicits": ["+110 to maximum Life"],
+        "mods": [{"id": "L", "type": "Prefix", "group": "Life", "level": 60, "lines": ["+(100-119) to maximum Life"]}],
+    })
+    published = []
+    monkeypatch.setattr(main_mod.overlay_hub, "record_comparison", lambda *a, **k: published.append(a))
+    _, prompt, cards = _post_with_item(store, monkeypatch, TWO_RING_RESULT, build=False)
+    assert cards[0]["comparison"]["item_value"]["mods"][0]["tier"] == 1
+    assert cards[0]["comparison"]["equipped"] is None
+    assert "PASTED ITEM FOR OTHER BUILDS" in prompt and '"tier": 1' in prompt
+    assert "PASTED ITEM SWAPPED" not in prompt and "NOT CALCULATED" not in prompt
+    assert published == []
+
+
+def test_compare_without_a_build_ignores_other_sessions(store):
+    store.create_session(loaded_build={"title": "Other", "url": "pob2-local://y", "variants": [{"items": RINGS}]})
+    res = TestClient(main_mod.app).post("/api/overlay/compare-item", json={"raw_text": RING, "without_build": True})
+    comparison = res.json()["comparison"]
+    assert comparison["session_id"] is None and comparison["equipped"] is None
 
 
 def test_a_card_still_in_translation_is_not_saved_as_waiting(store):

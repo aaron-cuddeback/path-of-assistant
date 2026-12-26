@@ -10,7 +10,9 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app import mobalytics_parser, pob_parser
+from fastapi.testclient import TestClient
+
+from app import main as main_mod, mobalytics_parser, pob_parser
 from app.tools import wiki
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -109,9 +111,11 @@ def test_mobalytics_bot_challenge_gives_an_honest_message(monkeypatch, response)
     message = str(err.value)
     assert "blocking automated requests" in message
     assert "pobb.in" in message and "share code" in message and "local" in message
+    assert ".zip" in message and "Add guide" in message
     assert len(seen) == 1  # one request, no second attempt with other headers
-    # main.py turns anything that is not a ValueError into a 502 that carries this message.
-    assert not isinstance(err.value, ValueError)
+    # The app sends the message as it is, or the UI would not find its translation
+    answer = TestClient(main_mod.app).post("/api/mobalytics/parse", json={"url": URL})
+    assert answer.status_code == 502 and answer.json()["detail"] == message
 
 
 def test_mobalytics_ordinary_http_errors_are_not_called_a_block(monkeypatch):

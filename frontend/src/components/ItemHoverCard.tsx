@@ -65,20 +65,24 @@ export function runeAccent(name?: string): string {
 /** Small PoE 2-style carved rune socket pip (glowing diamond when filled, recessed ring when empty). */
 export function RuneSocketPip({
   rune,
+  accentOf,
   filled,
   size = "sm",
 }: {
   rune?: string;
+  /** English rune name the colour is chosen by, when `rune` is translated */
+  accentOf?: string;
   filled: boolean;
   size?: "sm" | "xs";
 }) {
-  const accent = runeAccent(rune);
+  const { t } = useI18n();
+  const accent = runeAccent(accentOf ?? rune);
   const outer = size === "sm" ? "h-3.5 w-3.5" : "h-3 w-3";
   const inner = size === "sm" ? "h-1.5 w-1.5" : "h-1.5 w-1.5";
   if (!filled) {
     return (
       <span
-        aria-label="Empty rune socket"
+        aria-label={t("item.empty_socket")}
         className={`inline-flex ${outer} items-center justify-center rounded-full border border-[#6e5c4e]/85 bg-[#090708]/90 shadow-[inset_0_1px_2px_rgba(0,0,0,0.9)]`}
       >
         <span className="h-1 w-1 rotate-45 border border-[#4c3e34]/80" />
@@ -87,7 +91,7 @@ export function RuneSocketPip({
   }
   return (
     <span
-      aria-label={rune ? `Socketed rune: ${rune}` : "Socketed rune"}
+      aria-label={rune ? t("item.rune", { name: rune }) : t("item.sockets")}
       className={`inline-flex ${outer} items-center justify-center rounded-full border bg-[#120e12]/95`}
       style={{
         borderColor: accent,
@@ -114,7 +118,7 @@ interface ItemHoverCardProps {
 
 /** Stats of the hovered item and, once rated, why it got its rating. */
 export default function ItemHoverCard({ item, rating, box, board }: ItemHoverCardProps) {
-  const { t } = useI18n();
+  const { t, ts } = useI18n();
   const ref = useRef<HTMLDivElement | null>(null);
   const [top, setTop] = useState(box.top);
 
@@ -129,8 +133,8 @@ export default function ItemHoverCard({ item, rating, box, board }: ItemHoverCar
   const mods = own.filter((m) => !rated.has(m));
 
   const namesToLocalize = useMemo(
-    () => [item.name, item.slot_label, item.rarity, ...runes].filter(Boolean),
-    [item.name, item.slot_label, item.rarity, runes]
+    () => [item.name, ...runes].filter(Boolean),
+    [item.name, runes]
   );
   const statsToLocalize = useMemo(
     () => [
@@ -159,12 +163,12 @@ export default function ItemHoverCard({ item, rating, box, board }: ItemHoverCar
             <div className="text-[10.5px] text-[#8a7672]">({item.name})</div>
           )}
           <div className="text-[#a5928c]">
-            {locName(item.slot_label)} • {locName(item.rarity)}
+            {ts(item.slot_label)} • {ts(item.rarity)}
           </div>
         </div>
         {rating?.rating && (
           <span className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold" style={ratingColors(rating.rating)}>
-            {rating.rating}
+            {ts(rating.rating)}
           </span>
         )}
       </div>
@@ -177,7 +181,7 @@ export default function ItemHoverCard({ item, rating, box, board }: ItemHoverCar
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               {runes.map((rune, i) => (
                 <span key={i} className="inline-flex items-center gap-1.5 font-medium" style={{ color: runeAccent(rune) }}>
-                  <RuneSocketPip rune={rune} filled size="xs" />
+                  <RuneSocketPip rune={locName(rune)} accentOf={rune} filled size="xs" />
                   <span>{locName(rune)}</span>
                 </span>
               ))}
@@ -220,12 +224,12 @@ function RatingDetails({
   item: ItemRating;
   locStat: (s: string) => string;
 }) {
-  const { t } = useI18n();
+  const { t, ts } = useI18n();
   return (
     <div className="space-y-2.5 border-t border-[#2c1d16] pt-2.5 text-[11px]">
       <div className="text-[#c3b092]">
         {item.reasons.map((reason) => (
-          <div key={reason}>{reason}</div>
+          <div key={reason}>{ts(reason, (line) => line.split(" / ").map(locStat).join(" / "))}</div>
         ))}
       </div>
 
@@ -237,7 +241,7 @@ function RatingDetails({
                 className="w-16 shrink-0 font-bold"
                 style={{ color: mod.type === "Prefix" ? "#e2b35c" : mod.type ? "#7fb6e6" : "#8a7a5a" }}
               >
-                {mod.type ? `${mod.type} T${mod.tier}` : t("item.no_tier")}
+                {mod.type ? `${ts(mod.type)} T${mod.tier}` : t("item.no_tier")}
               </span>
               <span>{mod.lines.map(locStat).join(" / ")}</span>
             </div>
@@ -248,14 +252,14 @@ function RatingDetails({
       <div>
         <div className="font-bold text-[#e58a6a]">{t("item.if_removed")}</div>
         {item.impact === null ? (
-          <div className="text-[#8a7a5a]">PoB2 could not calculate this</div>
+          <div className="text-[#8a7a5a]">{t("item.no_calc")}</div>
         ) : item.impact.length === 0 ? (
-          <div className="text-[#8a7a5a]">No change to the tracked stats</div>
+          <div className="text-[#8a7a5a]">{t("item.no_change")}</div>
         ) : (
           <div className="flex flex-wrap gap-x-3 text-[#a99577]">
             {item.impact.map((change) => (
               <span key={change.label}>
-                {change.label}{" "}
+                {ts(change.label)}{" "}
                 <span className={change.text.startsWith("-") ? "font-bold text-[#ef8f72]" : "font-bold text-[#86d996]"}>
                   {change.text}
                 </span>

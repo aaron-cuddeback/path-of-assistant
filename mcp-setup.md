@@ -11,10 +11,10 @@
 
 MCP mode exposes all deterministic PoE 2 calculation, passive tree, wiki, and build-import engines directly to your AI client over `stdio` — **without** running FastAPI or the Next.js web UI.
 
-### ✅ Available in MCP Mode (17 Tools)
+### ✅ Available in MCP Mode (18 Tools)
 | Tool Name | Capability |
 | --- | --- |
-| `poe2_tree_search` | Offline search across all 5,422 PoE 2 v1.0 Passive Skill Tree nodes (by name, stat, type, class, or ascendancy). |
+| `poe2_tree_search` | Offline search across all PoE 2 v1.0 Passive Skill Tree nodes (by name, stat, type, class, or ascendancy). |
 | `poe2_tree_path` | Exact BFS shortest passive tree path, passive point cost, and summed route stats from any class/node to target nodes. |
 | `poe2_tree_nearby` | Find notable/keystone passives within N hops of an anchor node, with optional stat filtering. |
 | `poe2_wiki_search` | Live `poe2wiki.net` MediaWiki search for mechanics, items, skills, and bosses. |
@@ -26,17 +26,18 @@ MCP mode exposes all deterministic PoE 2 calculation, passive tree, wiki, and bu
 | `poe2_list_local_pob_builds` | List saved local Path of Building 2 (`.xml`) builds on your PC. |
 | `poe2_import_local_pob` | Read and parse your latest (or selected) local PoB2 `.xml` build file. |
 | `poe2_parse_mobalytics` | Parse a `mobalytics.gg/poe-2/builds/...` guide directly over HTTP (zero API keys). When Mobalytics blocks automated requests the tool says so and suggests a PoB2 import instead; it does not work around the block. |
-| `poe2_trade_search_link` | Build a ready-to-open `pathofexile.com/trade2` search URL with filters applied (category, unique/base, pDPS/defences, level cap, price cap, mod filters resolved to official trade stat IDs; `min_`/`max_` for pDPS, eDPS, DPS, APS, crit, armour, evasion, energy shield, spirit, block and rune sockets; mod `type` explicit, implicit, pseudo, rune, enchant, fractured, desecrated, crafted, sanctum or skill). A mod is never guessed: text that could mean several trade stats is left out of the link, named in `unresolved`, and `stat_candidates` lists the stats it could be, so the client asks again with the exact text. |
+| `poe2_trade_search_link` | Build a ready-to-open `pathofexile.com/trade2` search URL with filters applied (category, unique/base, pDPS/defences, level cap, price cap, mod filters resolved to official trade stat IDs; `min_`/`max_` for pDPS, eDPS, DPS, APS, crit, armour, evasion, energy shield, spirit, block and rune sockets; mod `type` explicit, implicit, pseudo, rune, enchant, fractured, desecrated, crafted, sanctum or skill). A mod is never guessed: text that could mean several trade stats is left out of the link, named in `unresolved`, and `stat_candidates` lists the stats it could be, so the client asks again with the exact text. With `build` and `slot` it makes a PoB2-weighted search: your installed PoB2 weighs each mod by how much it improves that build. |
 | `poe2_trade_price` | **Opt-in, off by default** (see "Optional: live trade price check" below). Live price check for the same filters: the cheapest listing + the median asking price among the ~20 cheapest listings, with a reliability note. Near GGG's trade rate limit it sends nothing and returns "try again in N seconds/minutes". |
 | `poe2_search_gems` | Every skill and support gem with its exact effect, and only the supports that fit a given skill. Needs Path of Building 2 installed on the same PC. |
 | `poe2_pob_build_section` | Raw PoB2 XML of a build you imported, part by part (items, skills, tree, Config, notes). |
+| `poe2_passive_respec` | Which passives to take next, or to refund and replace, for no DPS/EHP loss, more DPS or more EHP. Every change is calculated by your installed Path of Building 2; it is the best result found, not a proven optimum. |
 | `poe2_equip_compared` | Puts the item of the last overlay comparison into your session build after you say you equipped it. Needs the Path of Assistant app running. The only tool that changes anything, and only the app's own copy of the build. |
 
 A tool that fails returns its reason as a result (`error`: `invalid_input`, `upstream_blocked`, `upstream_http_error`, `network_error` or `tool_failed`, plus a `message`) instead of a bare "Error executing tool".
 
 ### ❌ Disabled / Unavailable in MCP Mode
 Because standard MCP is text/JSON tool-based, the browser-based visual workspace features from the full app are **not** available in MCP-only mode:
-- **Interactive Passive Tree Canvas:** No zoom/pan visual map of the 5,422-node tree or highlighted allocated paths.
+- **Interactive Passive Tree Canvas:** No zoom/pan visual map of the tree or highlighted allocated paths.
 - **Equipment Paperdoll:** No visual gear grid with `poe2wiki.net` item artwork or hover tooltips.
 - **3-Column Skills & Support Gems Grid:** No visual gem link display.
 - **Visual Mobalytics Build Inspector:** No interactive variant switcher panel (raw parsed data only).
@@ -69,7 +70,7 @@ python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ```
 
-All 17 tools are registered with **zero API keys and no `.env` file**. `poe2_trade_price` answers `price_check_disabled` until you opt in, `poe2_search_gems` needs Path of Building 2 installed, and `poe2_equip_compared` needs the Path of Assistant app running.
+All 18 tools are registered with **zero API keys and no `.env` file**. `poe2_trade_price` answers `price_check_disabled` until you opt in, `poe2_search_gems` and `poe2_passive_respec` need Path of Building 2 installed, and `poe2_equip_compared` needs the Path of Assistant app running.
 
 ### Optional: live trade price check
 

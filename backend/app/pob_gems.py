@@ -17,7 +17,7 @@ from app.pob_engine import find_pob2_install, pob_engine
 logger = logging.getLogger(__name__)
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "pob_gems.json"
-_FORMAT = 1  # raise when headless.lua's poa_gems returns other fields
+_FORMAT = 3  # raise when headless.lua's poa_gems returns other fields
 
 
 def _stamp(install: Path) -> str:
@@ -91,6 +91,11 @@ def _text(gem: dict[str, Any]) -> str:
     ).lower()
 
 
+def _granted(gem: dict[str, Any]) -> bool:
+    """A weapon, another item or the passive tree gives this skill: PoB2 does not offer it as a gem either."""
+    return bool(gem.get("from_item") or gem.get("from_tree"))
+
+
 def search_gems(
     name: str | None = None,
     for_skill: str | None = None,
@@ -102,15 +107,17 @@ def search_gems(
     gems = load_gems()
     if gems is None:
         return {"error": "Path of Building 2 is not available, so there is no gem list. Use `wiki-search` instead."}
-    found = [g for g in gems if not g.get("legacy") and not g.get("hidden") and not g.get("from_item")]
+    usable = [g for g in gems if not g.get("legacy") and not g.get("hidden")]
+    found = [g for g in usable if not _granted(g)]
     out: dict[str, Any] = {"source": "Path of Building 2"}
     if for_skill:
         wanted = for_skill.strip().lower()
-        skills = [g for g in found if not g.get("support")]
+        # A weapon's own attack or a skill from an item or the tree takes supports too; a real gem of that name goes first.
+        skills = sorted((g for g in usable if not g.get("support")), key=_granted)
         skill = next((g for g in skills if g["name"].lower() == wanted), None)
         if skill is None:
             near = [g["name"] for g in skills if wanted in g["name"].lower()][:10]
-            return {"error": f"No skill gem named '{for_skill}'.", "similar": near}
+            return {"error": f"No skill named '{for_skill}'.", "similar": near}
         found = [g for g in found if g.get("support") and can_support(g, skill)]
         out["for_skill"] = skill["name"]
         out["note"] = (

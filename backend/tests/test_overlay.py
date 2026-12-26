@@ -224,6 +224,70 @@ def test_compare_ring_resistance_cap_warnings_and_slot_override():
     assert res_right["verdict"] == "upgrade"
 
 
+def test_compare_counts_a_mod_with_two_resistances_on_both_items():
+    build = _mock_loaded_build()
+    header = "Item Class: Rings\nRarity: Rare\nPain Loop\nRuby Ring\n--------\nItem Level: 79\n--------\n"
+
+    # 25% + 17% is the Left Ring's 42% Cold Res again, so Cold stays capped
+    res = compare_item_against_build(
+        header + "+25% to Cold Resistance\n+17% to Cold and Chaos Resistances\n", loaded_build=build
+    )
+    assert res["matched_slot"] == "leftRing"
+    assert not any("Cold Res" in w for w in res["warnings"])
+    assert "cold" not in res["deltas"]["resistances"]
+    assert res["deltas"]["resistances"]["chaos"] == 17
+
+    # The same mod on the equipped ring is lost with it
+    build["variants"][0]["items"][1]["modifiers"] = ["+15% to Cold and Chaos Resistances"]
+    res = compare_item_against_build(header + "+10% to Fire Resistance\n", loaded_build=build)
+    assert res["deltas"]["resistances"]["cold"] == -15
+    assert res["deltas"]["resistances"]["chaos"] == -15
+    assert any("Cold Res drops below cap" in w for w in res["warnings"])
+
+
+def test_compare_counts_a_negative_resistance_on_both_items():
+    build = _mock_loaded_build()
+    header = "Item Class: Rings\nRarity: Rare\nPain Loop\nRuby Ring\n--------\nItem Level: 79\n--------\n"
+    own = "+60 to maximum Life\n+42% to Cold Resistance\n+10% to Fire Resistance\n"
+
+    # The Left Ring's own mods again, and one that takes Cold Res away
+    res = compare_item_against_build(header + own + "-20% to Cold Resistance\n", loaded_build=build)
+    assert res["matched_slot"] == "leftRing"
+    assert res["deltas"]["resistances"] == {"cold": -20, "total_elemental_res": -20}
+
+    # The same mod on the equipped ring goes away with it
+    build["variants"][0]["items"][1]["modifiers"].append("-20% to Cold Resistance")
+    res = compare_item_against_build(header + own, loaded_build=build)
+    assert res["deltas"]["resistances"] == {"cold": 20, "total_elemental_res": 20}
+
+    # An item with nothing but a negative resistance
+    build["variants"][0]["items"][1]["modifiers"] = ["-10% to Fire Resistance"]
+    res = compare_item_against_build(header + "+5% to Fire Resistance\n", loaded_build=build)
+    assert res["deltas"]["resistances"] == {"fire": 15, "total_elemental_res": 15}
+
+
+def test_compare_leaves_out_what_a_mod_gives_to_minions():
+    build = _mock_loaded_build()
+    minion_mods = [
+        "Minions have +20% to all Elemental Resistances",
+        "Minions have 15% increased Movement Speed",
+        "Raised Zombies have +90 to maximum Life",
+    ]
+    header = "Item Class: Rings\nRarity: Rare\nGrave Loop\nRuby Ring\n--------\nItem Level: 79\n--------\n"
+    own = "+60 to maximum Life\n+42% to Cold Resistance\n+10% to Fire Resistance\n"
+
+    # The Left Ring's own mods again, on either side with mods for minions: no difference for the character
+    res = compare_item_against_build(header + own + "\n".join(minion_mods) + "\n", loaded_build=build)
+    assert res["matched_slot"] == "leftRing"
+    assert not {"resistances", "highlights"} & set(res["deltas"])
+    assert res["verdict"] == "sidegrade"
+
+    build["variants"][0]["items"][1]["modifiers"] += minion_mods
+    res = compare_item_against_build(header + own, loaded_build=build)
+    assert not {"resistances", "highlights"} & set(res["deltas"])
+    assert not res["warnings"]
+
+
 def test_compare_without_loaded_build_returns_inspect():
     res = compare_item_against_build(SAMPLE_BOW_NEW, loaded_build=None)
     assert res["verdict"] == "inspect"
@@ -592,3 +656,34 @@ def test_compare_french_portuguese_japanese_helmets_end_to_end():
         assert cand["resistances"]["cold"] == 32
 
 
+def test_compare_korean_helmet_and_bow_end_to_end():
+    """Assembled from the game's own Korean text, not a real client copy."""
+    from app.item_compare import compare_item_against_build
+
+    build = {
+        "equipment": [
+            {"slot": "helmet", "name": "Old Helm", "base_type": "Brimmed Helm", "rarity": "Rare", "mods": ["+30 to maximum Life"]},
+            {"slot": "mainHand", "name": "Old Bow", "base_type": "Shortbow", "rarity": "Rare", "mods": ["Adds 5 to 10 Physical Damage"]},
+        ]
+    }
+    helm = compare_item_against_build(
+        "아이템 종류: 투구\r\n아이템 희귀도: 희귀\r\n폭풍의 왕관\r\n챙 헬름\r\n--------\r\n"
+        "퀄리티: +20% (augmented)\r\n방어도: 240 (augmented)\r\n--------\r\n아이템 레벨: 78\r\n--------\r\n"
+        "생명력 최대치 +85\r\n냉기 저항 +32%\r\n",
+        build,
+    )
+    cand = helm["candidate"]
+    assert helm["matched_slot"] == "helmet"
+    assert (cand["item_class"], cand["rarity"], cand["quality"], cand["item_level"]) == ("Helmets", "Rare", 20, 78)
+    assert cand["defences"]["armour"] == 240 and cand["resistances"]["cold"] == 32
+    assert cand["highlights"]["max_life"] == 85
+
+    bow = compare_item_against_build(
+        "아이템 종류: 활\n아이템 희귀도: 마법\n잔혹한 단궁\n--------\n물리 피해: 60-110 (augmented)\n"
+        "치명타 명중 확률: 6.50%\n초당 공격 횟수: 1.45 (augmented)\n--------\n아이템 레벨: 80\n",
+        build,
+    )
+    cand = bow["candidate"]
+    assert bow["matched_slot"] == "mainHand"
+    assert cand["item_class"] == "Bows" and "Shortbow" in cand["base_type"]
+    assert cand["dps"]["physical_dps"] == 123.25 and cand["dps"]["critical_hit_chance_pct"] == 6.5

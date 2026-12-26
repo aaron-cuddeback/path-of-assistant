@@ -8,6 +8,7 @@ from app.security.updater_guard import DISABLED_MESSAGE, disabled_update_respons
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RESTART_FLAG = "backend/data/update_pending.txt"
+RESTART_MESSAGE = "Restart Path of Assistant to finish the update."
 
 PROTECTED_EXACT = frozenset(
     {
@@ -96,6 +97,7 @@ __all__ = [
     "PROTECTED_EXACT",
     "PROTECTED_PREFIXES",
     "RESTART_FLAG",
+    "RESTART_MESSAGE",
     "apply_update",
     "cancel_update_on_close",
     "check_update_status",

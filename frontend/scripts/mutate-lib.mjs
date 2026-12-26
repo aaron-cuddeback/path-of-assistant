@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   LIB_FILES,
+  SUPPORT_LIB_FILES,
   discoverTestSources,
   transpileTs,
   ts,
@@ -326,8 +327,9 @@ function compileSourceFile(rel) {
 
 function collectTargetMutants() {
   const libEntries = LIB_FILES.map(compileSourceFile);
+  const supportEntries = SUPPORT_LIB_FILES.map(compileSourceFile);
   const libSources = Object.fromEntries(libEntries.map((e) => [e.rel, e.src]));
-  const compiledLibs = Object.fromEntries(libEntries.map((e) => [e.rel, e.code]));
+  const compiledLibs = Object.fromEntries([...libEntries, ...supportEntries].map((e) => [e.rel, e.code]));
   const allMutants = libEntries.flatMap((e) => collectMutants(e.rel, e.src));
 
   const { allTestSources, testFiles } = discoverTestSources(frontendDir);

@@ -4,10 +4,13 @@ import json
 import sqlite3
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "sessions.db"
+CLI_USAGE_WINDOW_S = 7 * 24 * 3600
+MAX_SAVED_RATINGS = 50
 
 
 def default_character_memory() -> dict[str, Any]:
@@ -111,6 +114,9 @@ class SessionStore:
             # The thinking steps shown above an answer
             if "statuses_json" not in message_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN statuses_json TEXT NOT NULL DEFAULT '[]'")
+            # The passive respec shown with an answer
+            if "passive_plan_json" not in message_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN passive_plan_json TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at)"
             )
@@ -118,6 +124,43 @@ class SessionStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS build_guides (owner TEXT PRIMARY KEY, guide_json TEXT NOT NULL)"
             )
+            # Squire companion gear saved per environment (or per General session)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS squire_inventories (owner TEXT PRIMARY KEY, gear_json TEXT NOT NULL)"
+            )
+            # Item ratings of the last builds, by a hash of everything they depend on
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS item_ratings "
+                "(key TEXT PRIMARY KEY, ratings_json TEXT NOT NULL)"
+            )
+            # One row per answered AI request. No token counts: the CLIs report them in ways that
+            # cannot be added up (agy per conversation, some without cached input, some not at all).
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS cli_requests "
+                "(created_at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL)"
+            )
+
+    def record_cli_request(self, provider: str, model: str) -> None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cli_requests WHERE created_at < ?", (now - CLI_USAGE_WINDOW_S,))
+            conn.execute("INSERT INTO cli_requests VALUES (?, ?, ?)", (now, provider, model))
+
+    def cli_request_counts(self) -> list[dict[str, Any]]:
+        """Answered requests per CLI and model, today (local time) and in the last 7 days."""
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT provider, model, SUM(created_at >= ?) AS today, COUNT(*) AS week "
+                "FROM cli_requests WHERE created_at >= ? "
+                "GROUP BY provider, model ORDER BY week DESC, provider, model",
+                (today, time.time() - CLI_USAGE_WINDOW_S),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def clear_cli_requests(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cli_requests")
 
     def _row_to_session(
         self,
@@ -291,6 +334,11 @@ class SessionStore:
                 "AND substr(owner, 5) NOT IN (SELECT env_key FROM sessions)",
                 (f"session:{session_id}",),
             )
+            conn.execute(
+                "DELETE FROM squire_inventories WHERE owner = ? OR owner LIKE 'env:%' "
+                "AND substr(owner, 5) NOT IN (SELECT env_key FROM sessions)",
+                (f"session:{session_id}",),
+            )
         return cur.rowcount > 0
 
     @staticmethod
@@ -317,6 +365,48 @@ class SessionStore:
                     (owner, json.dumps(guide, ensure_ascii=False)),
                 )
 
+    def get_item_ratings(self, key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT ratings_json FROM item_ratings WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["ratings_json"]) if row else None
+
+    def save_item_ratings(self, key: str, ratings: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO item_ratings VALUES (?, ?)",
+                (key, json.dumps(ratings, ensure_ascii=False)),
+            )
+            # A replaced row gets a new rowid, so the highest ones are the newest
+            conn.execute(
+                "DELETE FROM item_ratings WHERE rowid NOT IN "
+                "(SELECT rowid FROM item_ratings ORDER BY rowid DESC LIMIT ?)",
+                (MAX_SAVED_RATINGS,),
+            )
+
+    def get_squire_gear(self, session: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT gear_json FROM squire_inventories WHERE owner = ?", (self._guide_owner(session),)
+            ).fetchone()
+        if not row:
+            return {}
+        try:
+            data = json.loads(row["gear_json"])
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def set_squire_gear(self, session: dict[str, Any], gear: dict[str, dict[str, Any]] | None) -> None:
+        owner = self._guide_owner(session)
+        with self._connect() as conn:
+            if not gear:
+                conn.execute("DELETE FROM squire_inventories WHERE owner = ?", (owner,))
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO squire_inventories (owner, gear_json) VALUES (?, ?)",
+                    (owner, json.dumps(gear, ensure_ascii=False)),
+                )
+
     def set_agy_state(
         self,
         session_id: str,
@@ -335,7 +425,7 @@ class SessionStore:
     def get_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, role, content, sources_json, comparisons_json, statuses_json, created_at FROM messages WHERE session_id = ? ORDER BY created_at ASC",
+                "SELECT id, role, content, sources_json, comparisons_json, statuses_json, passive_plan_json, created_at FROM messages WHERE session_id = ? ORDER BY created_at ASC",
                 (session_id,),
             ).fetchall()
         msgs = []
@@ -352,6 +442,10 @@ class SessionStore:
                 statuses = json.loads(r["statuses_json"])
             except Exception:
                 statuses = []
+            try:
+                passive_plan = json.loads(r["passive_plan_json"] or "null")
+            except Exception:
+                passive_plan = None
             msgs.append(
                 {
                     "id": r["id"],
@@ -359,6 +453,7 @@ class SessionStore:
                     "content": r["content"],
                     "sources": sources,
                     "comparisons": comparisons,
+                    "passive_plan": passive_plan,
                     "statuses": statuses,
                     "created_at": r["created_at"],
                 }
@@ -373,17 +468,19 @@ class SessionStore:
         sources: list[dict[str, str]] | None = None,
         comparisons: list[dict[str, Any]] | None = None,
         statuses: list[str] | None = None,
+        passive_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         mid = str(uuid.uuid4())
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO messages (id, session_id, role, content, sources_json, comparisons_json, statuses_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages (id, session_id, role, content, sources_json, comparisons_json, statuses_json, passive_plan_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mid, session_id, role, content,
                     json.dumps(sources or [], ensure_ascii=False),
                     json.dumps(comparisons or [], ensure_ascii=False),
                     json.dumps(statuses or [], ensure_ascii=False),
+                    json.dumps(passive_plan, ensure_ascii=False) if passive_plan else "",
                     now,
                 ),
             )

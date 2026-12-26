@@ -11,6 +11,11 @@ export const LIB_FILES = [
   "src/lib/api.ts",
 ];
 
+export const SUPPORT_LIB_FILES = [
+  "src/lib/messages.ts",
+  "src/lib/translate.ts",
+];
+
 export const COMPILER_OPTIONS = {
   target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.CommonJS,

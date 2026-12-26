@@ -38,7 +38,7 @@ OPEN_IN_APP_WINDOW_KEY = "open_in_app_window"
 SELECTED_MODELS_KEY = "selected_models"
 UI_LANGUAGE_KEY = "ui_language"
 
-UiLanguage = Literal["en", "tr", "de", "fr", "es", "pt", "ru", "ja", "zh-TW"]
+UiLanguage = Literal["en", "tr", "de", "fr", "es", "pt", "ru", "ja", "ko", "zh-TW"]
 CLI_LABELS = {"gemini": "Google Gemini API (MCP-only)"}
 
 
@@ -94,11 +94,14 @@ def apply_saved_cli_choices() -> None:
     settings.selected_models = _saved_models(saved)
 
 
+def ui_language() -> str:
+    """The language chosen for the app's interface."""
+    saved = _read(trade_price.SETTINGS_FILE).get(UI_LANGUAGE_KEY)
+    return saved if saved in get_args(UiLanguage) else "en"
 def current_settings() -> dict[str, Any]:
     status = trade_price.price_check_status()
     saved = _read(trade_price.SETTINGS_FILE)
     open_in_app_window = saved.get(OPEN_IN_APP_WINDOW_KEY)
-    ui_language = saved.get(UI_LANGUAGE_KEY)
     settings = get_settings()
     configured = bool(resolve_gemini_api_key())
     return {
@@ -121,7 +124,7 @@ def current_settings() -> dict[str, Any]:
             ],
         },
         "open_in_app_window": open_in_app_window if isinstance(open_in_app_window, bool) else True,
-        "ui_language": ui_language if ui_language in get_args(UiLanguage) else "en",
+        "ui_language": ui_language(),
     }
 
 

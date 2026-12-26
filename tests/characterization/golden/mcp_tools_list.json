@@ -5,6 +5,7 @@
   "poe2_list_local_pob_builds",
   "poe2_parse_items",
   "poe2_parse_mobalytics",
+  "poe2_passive_respec",
   "poe2_pob_build_section",
   "poe2_query_items",
   "poe2_query_skills",

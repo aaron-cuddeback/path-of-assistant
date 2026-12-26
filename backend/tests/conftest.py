@@ -96,6 +96,14 @@ def _testclient_default_auth(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_usage_in_real_db(monkeypatch: pytest.MonkeyPatch):
+    """Fake CLI turns must not count as requests in the user's own sessions.db."""
+    from app.sessions import session_store
+
+    monkeypatch.setattr(session_store, "record_cli_request", lambda provider, model: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_pob2_engine(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """Keep unit tests from booting the user's real Path of Building 2 install.
 
@@ -112,6 +120,16 @@ def _no_real_pob2_engine(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     monkeypatch.setattr(pob_engine, "compare_item", lambda build_xml, item_text: None)
     monkeypatch.setattr(pob_engine, "skill_details", lambda build_xml: None)
     monkeypatch.setattr(pob_engine, "all_gems", lambda: None)
+    monkeypatch.setattr(pob_engine, "rune_slots", lambda build_xml: None)
+    monkeypatch.setattr(pob_engine, "try_runes", lambda build_xml, variants, budget_s: None)
+    monkeypatch.setattr(pob_engine, "try_supports", lambda build_xml, group, variants, budget_s: None)
+    monkeypatch.setattr(pob_engine, "item_mods", lambda item_text: None)
     monkeypatch.setattr(pob_engine, "audit_items", lambda build_xml: None)
     monkeypatch.setattr(pob_engine, "try_mods", lambda build_xml, slot, variants: None)
+    monkeypatch.setattr(pob_engine, "trade_weights", lambda build_xml, slot, stat_weights, max_level=None: None)
+    monkeypatch.setattr(pob_engine, "tree_state", lambda build_xml, depth: None)
+    monkeypatch.setattr(pob_engine, "try_tree", lambda build_xml, variants, budget_s, weapon_set=None: None)
+    monkeypatch.setattr(pob_engine, "apply_tree", lambda build_xml, add, remove, other_sets: None)
     monkeypatch.setattr(pob_engine, "equip_item", lambda build_xml, item_text, slot: None)
+    monkeypatch.setattr(pob_engine, "pick_damage_skill", lambda build_xml, prefer="": None)
+    monkeypatch.setattr(pob_engine, "dps_without_barrage", lambda build_xml: None)

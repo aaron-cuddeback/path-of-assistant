@@ -40,7 +40,7 @@ Before you even install a local AI model, these features in Path of Assistant **
 - **Path of Building 2 sync** (Offence, Defence, Act resistances, skills, gear)
 - **In-Game Overlay `Ctrl+C` Item Compare** (exact PoB2 character DPS before → after)
 - **Item Ratings & Upgrade Mod Finder** (powered directly by your local PoB2 engine)
-- **Interactive 5,422-Node Passive Tree** (shortest-path point calculation)
+- **Interactive Passive Tree** (shortest-path point calculation)
 - **Build Guide Checklist** (`.build` / Mobalytics `.zip`)
 
 Only the **AI Chat** and **Quick AI** overlay button use an AI model. To make those unlimited and 100% local, you install two free, open-source tools:

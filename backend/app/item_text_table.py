@@ -24,7 +24,10 @@ _VALUE = r"[+-]?\d+(?:\.\d+)?(?:\(\d+(?:\.\d+)?-\d+(?:\.\d+)?\))?"
 _PLACEHOLDER_RE = re.compile(r"\{(\d*)(?::([^}]*))?\}")
 _LABEL_LINE_RE = re.compile(r"^([^:：]+)[:：]\s*(.*)$")
 _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
-_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]")
+# Korean is the one CJK language that puts spaces between words, so its labels and base types are
+# matched as whole words, never cut out of a longer one
+_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
 CJK_LANGUAGES = frozenset({"traditional_chinese", "simplified_chinese", "chinese", "japanese", "korean"})
 # Tags the client appends to a mod line. They are printed in English on the Turkish client too
 # (like '(augmented)' on the property lines), so only these English spellings are recognised.
@@ -32,13 +35,22 @@ MOD_TAGS = ("implicit", "rune", "enchant", "fractured", "desecrated", "crafted",
 _TRAILING_TAGS_RE = re.compile(r"((?:\s*\((?:%s)\))+)\s*$" % "|".join(MOD_TAGS), re.IGNORECASE)
 # The advanced copy ends a fixed mod with '— Unscalable Value', in the client's language
 # (Spanish: '— Valor fijo', Traditional Chinese: '— 無法變動的值', French: '— Valeur fixe',
-# Portuguese: '— Valor não escalável', Japanese: '— スケールできない値')
+# Portuguese: '— Valor não escalável', Japanese: '— スケールできない値', Korean: '— 변경이 불가능한 값')
 _UNSCALABLE_RE = re.compile(
-    r"\s+[—-]\s+(?:Unscalable Value|Ölçeklenemeyen Değer|Valor fijo|無法變動的值|Valeur fixe|Valor não escalável|スケールできない値)\s*$",
+    r"\s+[—-]\s+(?:Unscalable Value|Ölçeklenemeyen Değer|Valor fijo|無法變動的值|Valeur fixe|Valor não escalável|スケールできない値|변경이 불가능한 값)\s*$",
     re.IGNORECASE,
 )
 _TRAILING_PAREN_RE = re.compile(r"(?:\s*[(\uFF08][^()\uFF08\uFF09]+[)\uFF09])+\s*$")
 _UNSCALABLE_ENGLISH = " — Unscalable Value"
+# '154 (word)', '6.50% (word)', '60-110 (word)': a tag after a displayed number. The game files do not
+# say how each client spells '(augmented)', so an unknown word there is dropped, not a reason to fail.
+_VALUE_TAG_RE = re.compile(r"^([+-]?\d[\d.,]*(?:-\d[\d.,]*)?%?)\s*[(\uFF08][^()\uFF08\uFF09\d]+[)\uFF09]$")
+# Not 'Elemental Damage': its tag names the element
+_TAGGED_PROPERTIES = frozenset({
+    "Quality", "Armour", "Evasion Rating", "Energy Shield", "Runic Ward", "Block chance", "Spirit",
+    "Physical Damage", "Fire Damage", "Cold Damage", "Lightning Damage", "Chaos Damage",
+    "Critical Hit Chance", "Attacks per Second", "Reload Time",
+})
 # 'Attacks per Second: 1,29': a decimal comma has one or two digits after it, a thousands separator three
 _DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
 
@@ -160,7 +172,7 @@ class ItemTextTable:
             ((_lower_same_length(k), v) for k, v in data.get("base_types", {}).items()), key=lambda kv: -len(kv[0])
         )
         self._cjk_labels_by_length = sorted(
-            ((k, v) for k, v in self.labels.items() if _CJK_RE.search(k)), key=lambda kv: -len(kv[0])
+            ((k, v) for k, v in self.labels.items() if _CJK_RE.search(k) and not _HANGUL_RE.search(k)), key=lambda kv: -len(kv[0])
         )
 
     # -- pieces ---------------------------------------------------------------------------
@@ -246,6 +258,11 @@ class ItemTextTable:
             min_len = 2 if _CJK_RE.search(loc) else 4
             if len(loc) >= min_len and loc in low:
                 start = low.index(loc)
+                if _HANGUL_RE.search(loc):
+                    whole = re.search(rf"(?<!\S){re.escape(loc)}(?!\S)", low)
+                    if whole is None:
+                        continue
+                    start = whole.start()
                 return line[:start] + en + line[start + len(loc):], True
         return line, False
 
@@ -261,6 +278,10 @@ class ItemTextTable:
                 line = raw.strip()
                 if not line:
                     continue
+                if lines and lines[-1].is_name and _HANGUL_RE.search(lines[-1].source):
+                    # A second name line: the first is a rare or unique name, so a gem or base type
+                    # word inside it ('절망 고리') is no base type
+                    self._undo_partial_name(lines[-1])
                 m = _LABEL_LINE_RE.match(line)
                 label = self.labels.get(m.group(1).strip().lower()) if m else None
                 if idx == 0 and m and label in ("Item Class", "Rarity"):
@@ -279,6 +300,8 @@ class ItemTextTable:
                 if m and label:
                     # 'Sockets: S S' has the same letters in every language
                     value = m.group(2) if label == "Sockets" else self.words_in(m.group(2))
+                    if value is None and label in _TAGGED_PROPERTIES and (tagged := _VALUE_TAG_RE.match(m.group(2))):
+                        value = tagged.group(1)
                     known = value is not None
                     value = _DECIMAL_COMMA_RE.sub(".", m.group(2) if value is None else value)
                     lines.append(TranslatedLine(line, f"{label}: {value}".rstrip(), known))
@@ -292,6 +315,11 @@ class ItemTextTable:
         if rarity == "Unique" and mods_seen:
             self._mark_flavour_text(sections)
         return sections
+
+    def _undo_partial_name(self, name: TranslatedLine) -> None:
+        low = name.source.lower()
+        if low not in self.base_types and low not in self.words:
+            name.text, name.known, name.is_base = name.source, False, False
 
     @staticmethod
     def _mark_flavour_text(sections: list[list[TranslatedLine]]) -> None:
@@ -362,12 +390,41 @@ UI_LANG_TO_TABLE: dict[str, str] = {
     "es": "spanish",
     "pt": "portuguese",
     "ja": "japanese",
+    "ko": "korean",
     "zh-tw": "traditional_chinese",
     "de": "german",
     "ru": "russian",
 }
 
 _ROMAN_TIER_RE = re.compile(r"^(.+?)\s+(I{1,3}|IV|V)$")
+
+
+_ROLL_RANGE_RE = re.compile(r"\(-?\d+(?:\.\d+)?--?\d+(?:\.\d+)?\)")
+
+
+def _apply_templates_with_ranges(templates: list[_Template], body: str) -> str | None:
+    """Apply reverse stat templates, also when numbers are roll ranges like '+(9-11)% to all Elemental Resistances'."""
+    for tpl in templates:
+        translated = tpl.apply(body)
+        if translated:
+            return translated
+    if "(" not in body or not _ROLL_RANGE_RE.search(body):
+        return None
+    saved: list[tuple[str, str]] = []
+
+    def _mask(match: re.Match) -> str:
+        token = str(990001 + len(saved))
+        saved.append((token, match.group(0)))
+        return token
+
+    probed = _ROLL_RANGE_RE.sub(_mask, body)
+    for tpl in templates:
+        translated = tpl.apply(probed)
+        if translated:
+            for token, raw_range in saved:
+                translated = translated.replace(token, raw_range, 1)
+            return translated
+    return None
 
 
 class ReverseItemTextTable:
@@ -393,12 +450,16 @@ class ReverseItemTextTable:
             for local, en in (data.get("labels") or {}).items()
             if local and en
         }
+        # PoB2 writes "Evasion: 223" where the game client writes "Evasion Rating: 223"
+        if "evasion rating" in self.labels and "evasion" not in self.labels:
+            self.labels["evasion"] = self.labels["evasion rating"]
         self._stat_cache: dict[str, str] = {}
 
-    def localize_name(self, name: str) -> str:
+    def localize_exact_name(self, name: str) -> str | None:
+        """Official unique, base, item class, rune or gem name (including Roman tiers), without comma splitting."""
         clean = (name or "").strip()
         if not clean:
-            return name
+            return None
         hit = self.names.get(clean.lower())
         if hit:
             return hit
@@ -408,6 +469,15 @@ class ReverseItemTextTable:
             base_hit = self.names.get(m.group(1).strip().lower())
             if base_hit:
                 return f"{base_hit} {m.group(2)}"
+        return None
+
+    def localize_name(self, name: str) -> str:
+        clean = (name or "").strip()
+        if not clean:
+            return name
+        exact = self.localize_exact_name(clean)
+        if exact:
+            return exact
         # "Rare Name, Base Type" -> localize the base type part
         if ", " in clean:
             head, tail = clean.rsplit(", ", 1)
@@ -428,20 +498,18 @@ class ReverseItemTextTable:
         body = body.strip()
         result: str | None = None
 
-        # 1. Try "Label: value" property lines (e.g. "Quality: +20%", "Physical Damage: 40-80")
+        # 1. Try "Label: value" property lines (e.g. "Quality: +20%", "Bonded: +40 to maximum Life")
         lm = _LABEL_LINE_RE.match(body)
         if lm:
             lbl_local = self.labels.get(lm.group(1).strip().lower())
             if lbl_local:
-                result = f"{lbl_local}: {lm.group(2)}"
+                val = lm.group(2)
+                val_local = self.localize_stat(val) if any(ch.isalpha() for ch in val) else val
+                result = f"{lbl_local}: {val_local}"
 
-        # 2. Try official stat_descriptions.csd templates
+        # 2. Try official stat_descriptions.csd templates (including roll ranges like "(9-11)")
         if result is None:
-            for tpl in self.templates:
-                translated = tpl.apply(body)
-                if translated:
-                    result = translated
-                    break
+            result = _apply_templates_with_ranges(self.templates, body)
 
         final = (result + tags) if result else line
         if len(self._stat_cache) < 8192:
@@ -487,12 +555,7 @@ class PassiveLocalizationTable:
         cached = self._stat_cache.get(clean)
         if cached is not None:
             return cached
-        result: str | None = None
-        for tpl in self.templates:
-            translated = tpl.apply(clean)
-            if translated:
-                result = translated
-                break
+        result = _apply_templates_with_ranges(self.templates, clean)
         if result is None and self.fallback is not None:
             result = self.fallback.localize_stat(clean)
         final = result or line
@@ -527,6 +590,91 @@ def load_passive_table(ui_lang: str) -> PassiveLocalizationTable | None:
     )
 
 
+@lru_cache(maxsize=1)
+def _load_class_text_file() -> dict[str, dict[str, str]]:
+    path = DATA_DIR / "class_text.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def localize_class_name(ui_lang: str, name: str) -> str | None:
+    """Official name of a character class or ascendancy, None when it is not one or is the same."""
+    return _load_class_text_file().get((ui_lang or "").strip(), {}).get((name or "").strip())
+
+
+@lru_cache(maxsize=1)
+def _load_name_text_file() -> dict[str, dict[str, Any]]:
+    path = DATA_DIR / "name_text.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+_NAME_VARIANT_RE = re.compile(r"<(?:el)?if:(\w+)>\{([^}]*)\}|<else>\{([^}]*)\}")
+
+
+def _name_variant(text: str, form: str) -> str:
+    """The variant of '<if:MS>{Sonniger}<elif:FS>{Sonnige}' for a grammatical form ('M', 'FS', 'MP', ...)."""
+    variants = {m[1] or "else": m[2] if m[1] else m[3] for m in _NAME_VARIANT_RE.finditer(text)}
+    if not variants:
+        return text
+    full = form if len(form) != 1 and form else f"{form or 'M'}S"
+    for key in (full, "else", f"M{full[-1]}", "MS"):
+        if variants.get(key) not in (None, "NONEXISTENT"):
+            return variants[key]
+    return ""
+
+
+def localize_generated_name(ui_lang: str, name: str) -> str | None:
+    """A rare ('Honour Brow') or magic ('Sunny Topaz Charm of the Continuous') item name, put together
+    from the game's own words and name formats. None when any part of it is not in the game's tables."""
+    table = _load_name_text_file().get((ui_lang or "").strip())
+    words = (name or "").split()
+    if not table or len(words) < 2 or len(words) > 12:
+        return None
+
+    def join(fmt: str, *parts: str) -> str | None:
+        if not all(part.strip() for part in parts):
+            return None
+        return " ".join(table["formats"][fmt].format(*parts).split())
+
+    for i in range(1, len(words)):
+        first, second = table["first"].get(" ".join(words[:i])), table["second"].get(" ".join(words[i:]))
+        if first and second:
+            return join("rare", _name_variant(first, second[1]), _name_variant(second[0], second[1]))
+
+    for size in range(len(words) - 1, 0, -1):
+        for start in range(len(words) - size + 1):
+            base = table["bases"].get(" ".join(words[start:start + size]))
+            if not base:
+                continue
+            before, after = " ".join(words[:start]), " ".join(words[start + size:])
+            prefix, suffix = table["prefixes"].get(before), table["suffixes"].get(after)
+            if (before and not prefix) or (after and not suffix):
+                continue
+            text, form = base
+            if after and "<if:possessive>" in text:
+                form_text = _name_variant(text, "possessive")
+            else:
+                form_text = _name_variant(text, form)
+            parts = [form_text, *(_name_variant(part, form) for part in (prefix, suffix) if part)]
+            return join("both" if prefix and suffix else "prefix" if prefix else "suffix", *parts)
+    return None
+
+
+def localize_item_name(ui_lang: str, name: str) -> str | None:
+    """`localize_generated_name`, also for 'Rapture Nails, Shortbow' (rare name and base type)."""
+    head, comma, tail = (name or "").rpartition(", ")
+    if comma:
+        table = _load_name_text_file().get((ui_lang or "").strip()) or {"bases": {}}
+        base, rare = table["bases"].get(tail), localize_generated_name(ui_lang, head)
+        return f"{rare}, {_name_variant(*base)}" if base and rare else None
+    return localize_generated_name(ui_lang, name)
+
+
 class GemLocalizationTable:
     """Official PoE 2 localized gem names, descriptions (ActiveSkills + GemEffects), and skill/gem stat templates."""
 
@@ -549,7 +697,8 @@ class GemLocalizationTable:
         self.fallback = fallback
         self._stat_cache: dict[str, str] = {}
 
-    def localize_name(self, name: str) -> str | None:
+    def localize_exact_name(self, name: str) -> str | None:
+        """Official gem name (including Roman tiers) from gem_text.json without falling back to comma splitting."""
         clean = (name or "").strip()
         if not clean:
             return None
@@ -562,6 +711,15 @@ class GemLocalizationTable:
             base_hit = self.names.get(base) or self.names_lower.get(base.lower())
             if base_hit:
                 return f"{base_hit} {m.group(2)}"
+        return None
+
+    def localize_name(self, name: str) -> str | None:
+        clean = (name or "").strip()
+        if not clean:
+            return None
+        exact = self.localize_exact_name(clean)
+        if exact:
+            return exact
         if self.fallback is not None:
             fb = self.fallback.localize_name(clean)
             if fb and fb != clean:
@@ -585,12 +743,7 @@ class GemLocalizationTable:
         cached = self._stat_cache.get(clean)
         if cached is not None:
             return cached
-        result: str | None = None
-        for tpl in self.templates:
-            translated = tpl.apply(clean)
-            if translated:
-                result = translated
-                break
+        result = _apply_templates_with_ranges(self.templates, clean)
         if result is None and self.fallback is not None:
             result = self.fallback.localize_stat(clean)
         final = result or line

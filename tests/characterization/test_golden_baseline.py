@@ -1,4 +1,4 @@
-"""Live golden-master characterization baseline captured from upstream-base (551689a)."""
+"""Live golden-master characterization baseline verified against hardened upstream v1.10.3."""
 
 from __future__ import annotations
 
@@ -135,7 +135,7 @@ def test_http_passive_tree_layout(live_server: tuple[str, dict[str, str]]) -> No
     expected = json.loads((GOLDEN / "http_passive_tree_summary.json").read_text())
     tree = httpx.get(f"{base}/api/passive-tree/layout", headers=headers, timeout=10.0).json()
     assert tree.get("version") == expected["version"]
-    assert len(tree.get("nodes", [])) == expected["node_count"] == 4481
+    assert len(tree.get("nodes", [])) == expected["node_count"] == 4500
     assert sorted(tree.keys()) == expected["keys"]
 
 
@@ -183,7 +183,7 @@ def test_mcp_stdio_golden() -> None:
             ("poe2_parse_items", {"raw_text": BOW_TEXT}),
         ]
     )
-    assert tools == expected_tools and len(tools) == 17
+    assert tools == expected_tools and len(tools) == 18
     assert results[0] == expected_search
     assert results[1] == expected_path
     assert results[2] == expected_parse

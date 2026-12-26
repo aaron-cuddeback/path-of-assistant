@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import html
 import logging
 import math
 import os
@@ -19,6 +20,7 @@ import httpx
 from app.item_parser import parse_single_item
 from app.mobalytics_parser import SLOT_LABELS
 from app.passive_tree import get_passive_tree
+from app.squire import SQUIRE_SLOT_LABELS, find_squire_item_set
 from app.weapon_dps import resolve_pob_range
 
 logger = logging.getLogger(__name__)
@@ -364,6 +366,14 @@ def _parse_pob_player_stats(build_el: ET.Element | None) -> dict[str, Any]:
         (k for k in ("FullDPS", "CombinedDPS", "TotalDPS", "AverageDamage") if raw_stats.get(k, 0) > 0),
         "",
     )
+    if not dps_source:
+        # What minions deal is saved apart, in <MinionStat>: the character's own DPS is 0 then
+        minion_dps = next(
+            (_to_number(ms.attrib.get("value")) for ms in build_el.findall("MinionStat") if ms.attrib.get("stat") == "CombinedDPS"),
+            None,
+        )
+        if minion_dps and minion_dps > 0:
+            dps, dps_source = minion_dps, "MinionDPS"
 
     structured: dict[str, Any] = {
         "offence": {
@@ -466,6 +476,24 @@ def _parse_pob_config(root: ET.Element) -> dict[str, Any]:
     return summary
 
 
+def weapon_set_node_ids(passives: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
+    """The nodes that belong to one weapon set only, by set number, and the set PoB2 calculates with."""
+    stored = passives.get("weapon_set_nodes")
+    nodes = {
+        str(key): [str(n) for n in ids]
+        for key, ids in (stored.items() if isinstance(stored, dict) else ())
+        if isinstance(ids, list) and ids
+    }
+    return nodes, str(passives.get("active_weapon_set") or 1)
+
+
+def passives_in_use(passives: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """The build's "keystones" or "notables" without those of a weapon set that is not active."""
+    ws_nodes, active_set = weapon_set_node_ids(passives)
+    inactive = {nid for key, ids in ws_nodes.items() if key != active_set for nid in ids}
+    return [n for n in passives.get(kind) or [] if isinstance(n, dict) and str(n.get("id")) not in inactive]
+
+
 def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
     """Parse PoB2 XML into the exact same visual build schema used by MobalyticsPaperdoll/Skills/Tree."""
     try:
@@ -497,6 +525,7 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
 
     equipped_items: list[dict[str, Any]] = []
     swap_items: list[dict[str, Any]] = []
+    squire_items: list[dict[str, Any]] = []
     weapon_set = 1
     if items_el is not None:
         active_set_id = items_el.attrib.get("activeItemSet")
@@ -527,6 +556,20 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
             swap_slot = POB_SWAP_SLOT_MAP.get(pob_slot)
             if swap_slot and iid and iid != "0" and iid in items_by_id:
                 swap_items.append(_build_item(items_by_id[iid], swap_slot[0], swap_slot[1]))
+
+        squire_set = find_squire_item_set(root)
+        if squire_set is not None:
+            for slot_el in squire_set.findall("Slot"):
+                pob_slot = slot_el.attrib.get("name", "")
+                iid = slot_el.attrib.get("itemId", "")
+                mapped_slot = POB_SLOT_MAP.get(pob_slot)
+                if not mapped_slot or mapped_slot not in SQUIRE_SLOT_LABELS:
+                    continue
+                if not iid or iid == "0" or iid not in items_by_id:
+                    continue
+                squire_items.append(
+                    _build_item(items_by_id[iid], mapped_slot, SQUIRE_SLOT_LABELS[mapped_slot])
+                )
 
     # 2. Parse Skills & Support Gems
     skills_out: list[dict[str, Any]] = []
@@ -604,6 +647,7 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
 
     # 3. Parse Passive Tree Selected Nodes & Resolve Against Local tree.json
     selected_ids: list[str] = []
+    weapon_set_nodes: dict[str, list[str]] = {}
     attribute_overrides: dict[str, list[str]] = {}
     jewels: list[dict[str, Any]] = []
     tree = get_passive_tree()
@@ -621,6 +665,14 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
                 )
             raw_nodes = spec.attrib.get("nodes") or ""
             selected_ids = [n.strip() for n in raw_nodes.split(",") if n.strip().isdigit()]
+            # ``nodes`` also lists every weapon-set passive; PoB2 keeps which set each belongs to in
+            # <WeaponSet1> / <WeaponSet2> (and 3) children. Only one set applies at a time.
+            for child in spec:
+                ws_match = re.fullmatch(r"WeaponSet(\d)", child.tag)
+                if ws_match:
+                    ws_ids = [n.strip() for n in (child.attrib.get("nodes") or "").split(",") if n.strip().isdigit()]
+                    if ws_ids:
+                        weapon_set_nodes[ws_match.group(1)] = ws_ids
             override_el = spec.find("Overrides/AttributeOverride")
             if override_el is not None:
                 for key, attr in (("str", "strNodes"), ("dex", "dexNodes"), ("int", "intNodes")):
@@ -635,6 +687,7 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
 
     tree = tree.for_character(class_name, ascendancy)
     selected_ids = [tree.canonical_id(nid) for nid in selected_ids]
+    weapon_set_nodes = {key: [tree.canonical_id(nid) for nid in ids] for key, ids in weapon_set_nodes.items()}
     keystones: list[dict[str, Any]] = []
     notables: list[dict[str, Any]] = []
     for nid in selected_ids:
@@ -676,6 +729,7 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
         "pob_stats": pob_stats,
         "pob_config": pob_config,
         "pob_character": pob_character,
+        "main_skill": main_skill_name(root),
         "variants": [
             {
                 "id": "pob-main",
@@ -690,8 +744,11 @@ def parse_pob_xml(xml_text: str, source_url: str = "") -> dict[str, Any]:
                     "notables": notables[:40],
                     "attribute_overrides": attribute_overrides,
                     "jewels": jewels,
+                    "weapon_set_nodes": weapon_set_nodes,
+                    "active_weapon_set": weapon_set,
                 },
                 "swap_items": swap_items,
+                "squire_items": squire_items,
                 "weapon_set": weapon_set,
             }
         ],
@@ -735,12 +792,36 @@ def _candidate_wiki_names(name: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# The wait before a failed wiki request is sent once more
+WIKI_RETRY_DELAY_S = 1.0
+
+
+async def _wiki_query(client: httpx.AsyncClient, params: dict[str, Any]) -> dict[str, Any]:
+    """The wiki's answer, {} when it has none.
+
+    A server error or a lost connection gets a second try, a timeout does not: the import waits for this.
+    """
+    for last_try in (False, True):
+        try:
+            resp = await client.get(WIKI_API_URL, params={**params, "format": "json"})
+            if resp.status_code == 200:
+                return resp.json()
+            problem, retry = f"HTTP {resp.status_code}", resp.status_code >= 500
+        except (httpx.TransportError, ValueError) as exc:
+            problem, retry = type(exc).__name__, not isinstance(exc, httpx.TimeoutException)
+        if last_try or not retry:
+            break
+        await asyncio.sleep(WIKI_RETRY_DELAY_S)
+    logger.warning("PoE 2 wiki gave no item pictures: %s", problem)
+    return {}
+
+
 async def _enrich_pob_icons(build: dict[str, Any]) -> None:
     """Batch-fetch real PoE 2 item, active skill, and support gem icons from poe2wiki.net."""
     if not build.get("variants"):
         return
     v0 = build["variants"][0]
-    items = [*(v0.get("items") or []), *(v0.get("swap_items") or [])]
+    items = [*(v0.get("items") or []), *(v0.get("swap_items") or []), *(v0.get("squire_items") or [])]
     skills = v0.get("skills") or []
 
     item_lookup_names: set[str] = set()
@@ -767,68 +848,33 @@ async def _enrich_pob_icons(build: dict[str, Any]) -> None:
 
     try:
         async with httpx.AsyncClient(timeout=15.0, headers=WIKI_HEADERS, follow_redirects=True) as client:
-            tasks = []
-            if item_lookup_names:
-                tasks.append(
-                    client.get(
-                        WIKI_API_URL,
-                        params={
-                            "action": "cargoquery",
-                            "tables": "items",
-                            "fields": "name,inventory_icon",
-                            "where": f"name IN ({_sql_in(item_lookup_names)})",
-                            "limit": 100,
-                            "format": "json",
-                        },
-                    )
+
+            async def _icon_files(table: str, name_field: str, icon_field: str, names: set[str], limit: int) -> dict[str, str]:
+                """Lower-case name -> "File:..." title."""
+                if not names:
+                    return {}
+                answer = await _wiki_query(
+                    client,
+                    {
+                        "action": "cargoquery",
+                        "tables": table,
+                        "fields": f"{name_field},{icon_field}",
+                        "where": f"{name_field} IN ({_sql_in(names)})",
+                        "limit": limit,
+                    },
                 )
-            else:
-                tasks.append(None)
+                files: dict[str, str] = {}
+                for row in answer.get("cargoquery", []):
+                    # Cargo answers with HTML entities (Beira&#039;s Anguish) and spaces in the field names
+                    title = {k.replace(" ", "_"): html.unescape(v or "") for k, v in (row.get("title") or {}).items()}
+                    if title.get(name_field) and title.get(icon_field):
+                        files[title[name_field].lower()] = title[icon_field]
+                return files
 
-            if skill_lookup_names:
-                tasks.append(
-                    client.get(
-                        WIKI_API_URL,
-                        params={
-                            "action": "cargoquery",
-                            "tables": "skill",
-                            "fields": "active_skill_name,skill_icon",
-                            "where": f"active_skill_name IN ({_sql_in(skill_lookup_names)})",
-                            "limit": 60,
-                            "format": "json",
-                        },
-                    )
-                )
-            else:
-                tasks.append(None)
-
-            coros = [t for t in tasks if t is not None]
-            responses = await asyncio.gather(*coros, return_exceptions=True)
-
-            item_name_to_file: dict[str, str] = {}
-            skill_name_to_file: dict[str, str] = {}
-
-            resp_idx = 0
-            if tasks[0] is not None:
-                r = responses[resp_idx]
-                resp_idx += 1
-                if not isinstance(r, Exception) and r.status_code == 200:
-                    for row in r.json().get("cargoquery", []):
-                        t = row.get("title") or {}
-                        nm = (t.get("name") or "").lower()
-                        ic = t.get("inventory icon") or t.get("inventory_icon")
-                        if nm and ic:
-                            item_name_to_file[nm] = ic
-
-            if tasks[1] is not None:
-                r = responses[resp_idx]
-                if not isinstance(r, Exception) and r.status_code == 200:
-                    for row in r.json().get("cargoquery", []):
-                        t = row.get("title") or {}
-                        nm = (t.get("active skill name") or t.get("active_skill_name") or "").lower()
-                        ic = t.get("skill icon") or t.get("skill_icon")
-                        if nm and ic:
-                            skill_name_to_file[nm] = ic
+            item_name_to_file, skill_name_to_file = await asyncio.gather(
+                _icon_files("items", "name", "inventory_icon", item_lookup_names, 100),
+                _icon_files("skill", "active_skill_name", "skill_icon", skill_lookup_names, 60),
+            )
 
             all_files = list(
                 dict.fromkeys(
@@ -842,19 +888,10 @@ async def _enrich_pob_icons(build: dict[str, Any]) -> None:
             file_to_url: dict[str, str] = {}
             for i in range(0, len(all_files), 45):
                 batch = all_files[i : i + 45]
-                r_img = await client.get(
-                    WIKI_API_URL,
-                    params={
-                        "action": "query",
-                        "titles": "|".join(batch),
-                        "prop": "imageinfo",
-                        "iiprop": "url",
-                        "format": "json",
-                    },
+                answer = await _wiki_query(
+                    client, {"action": "query", "titles": "|".join(batch), "prop": "imageinfo", "iiprop": "url"}
                 )
-                if r_img.status_code != 200:
-                    continue
-                for page in r_img.json().get("query", {}).get("pages", {}).values():
+                for page in answer.get("query", {}).get("pages", {}).values():
                     title = page.get("title")
                     infos = page.get("imageinfo") or []
                     if title and infos and infos[0].get("url"):
@@ -955,8 +992,10 @@ def _xml_matches_build(xml_text: str, loaded_build: dict[str, Any]) -> bool:
     known = loaded_build.get("pob_stats") or {}
 
     def _key(stats: dict[str, Any]) -> tuple[Any, Any]:
+        offence = stats.get("offence") or {}
         return (
-            (stats.get("offence") or {}).get("dps"),
+            # The character's own damage: older imports have no minion damage
+            0 if offence.get("dps_source") == "MinionDPS" else offence.get("dps") or 0,
             (stats.get("defence") or {}).get("life"),
         )
 
@@ -1025,6 +1064,10 @@ def find_local_pob2_builds() -> list[dict[str, Any]]:
     if custom_dir:
         candidate_dirs.append(Path(os.path.expandvars(custom_dir)).expanduser())
 
+    # Native PoB2 on macOS stores saves in Application Support, not Documents or the app bundle.
+    if sys.platform == "darwin":
+        candidate_dirs.append(home / "Library" / "Application Support" / "Path of Building (PoE2)" / "Builds")
+
     # Real Windows Documents folder(s) (handles Turkish 'Belgeler', German 'Dokumente', OneDrive, etc.)
     for docs_dir in _get_windows_documents_dirs():
         candidate_dirs.append(docs_dir / "Path of Building (PoE2)" / "Builds")
@@ -1056,13 +1099,19 @@ def find_local_pob2_builds() -> list[dict[str, Any]]:
         xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
         flatpak_data = home / ".var" / "app" / "community.pathofbuilding.PathOfBuilding" / "data"
         user = os.environ.get("USER") or home.name
+        # Rusty Path of Building saves in userdata/ beside its program files. The install the calc engine
+        # uses comes last: it covers POB2_INSTALL_DIR and macOS
+        from app.pob_engine import find_pob2_install
+
+        program_dirs = [d / "RustyPathOfBuilding2" for d in (flatpak_data, xdg_data, home / ".local" / "share")]
+        program_dirs.extend(filter(None, [find_pob2_install()]))
+        for program_dir in program_dirs:
+            candidate_dirs.append(program_dir / "userdata" / "Path of Building (PoE2)" / "Builds")
+            candidate_dirs.append(program_dir / "Builds")
         candidate_dirs.extend(
             [
                 flatpak_data / "Path of Building (PoE2)" / "Builds",
                 flatpak_data / "Path of Building Community (PoE2)" / "Builds",
-                flatpak_data / "RustyPathOfBuilding2" / "Builds",
-                xdg_data / "RustyPathOfBuilding2" / "Builds",
-                home / ".local" / "share" / "RustyPathOfBuilding2" / "Builds",
                 home / ".wine" / "drive_c" / "users" / user / "Documents" / "Path of Building (PoE2)" / "Builds",
                 home / ".wine" / "drive_c" / "users" / user / "Documents" / "Path of Building Community (PoE2)" / "Builds",
             ]
@@ -1091,12 +1140,95 @@ def find_local_pob2_builds() -> list[dict[str, Any]]:
     return found
 
 
-async def import_local_pob2_xml(file_path: str | None = None) -> dict[str, Any]:
-    """Read and parse the latest (or specified) local PoB2 XML build file with full wiki icon enrichment."""
+def main_skill_name(root: ET.Element) -> str:
+    """The skill PoB2 has selected as the main skill (what all its DPS numbers are about), "" when unknown."""
+    build_el, skills_el = root.find("Build"), root.find("Skills")
+    if build_el is None or skills_el is None:
+        return ""
+    sets = skills_el.findall("SkillSet")
+    active = skills_el.attrib.get("activeSkillSet")
+    parent = next((ss for ss in sets if active and ss.attrib.get("id") == active), sets[0] if sets else skills_el)
+    groups, index = parent.findall("Skill"), _to_number(build_el.attrib.get("mainSocketGroup"))
+    if not isinstance(index, int) or not 1 <= index <= len(groups):
+        return ""
+    gem = groups[index - 1].find("Gem")
+    if gem is None:
+        return ""
+    return (gem.attrib.get("nameSpec") or "").strip() or _skill_display_name(gem.attrib.get("skillId") or "")
+
+
+def main_skill_of(loaded_build: dict[str, Any] | None) -> str:
+    """``main_skill_name`` of a session's build, also for one imported before ``main_skill`` was stored."""
+    if not loaded_build:
+        return ""
+    if "main_skill" in loaded_build:
+        return str(loaded_build["main_skill"] or "")
+    try:
+        return main_skill_name(ET.fromstring(read_build_xml(loaded_build) or ""))
+    except ET.ParseError:
+        return ""
+
+
+def _add_dps_without_barrage(xml_text: str, parsed: dict[str, Any]) -> None:
+    """Add ``offence.dps_without_barrage`` when PoB2's DPS counts Barrage's repeats on every shot."""
+    from app.item_compare import barrage_matters
+    from app.pob_engine import pob_engine
+
+    offence = (parsed.get("pob_stats") or {}).get("offence") or {}
+    if not offence.get("dps"):
+        return
+    off = pob_engine.dps_without_barrage(xml_text)
+    if off and off.get("dps_stat") == offence.get("dps_source") and barrage_matters(offence["dps"], off.get("dps")):
+        offence["dps_without_barrage"] = round(float(off["dps"]), 1)
+
+
+def _parse_import(xml_text: str, source_url: str, prefer: str = "") -> tuple[str, dict[str, Any]]:
+    """What every PoB2 import goes through: a main skill that deals damage, and its DPS without Barrage."""
+    xml_text, parsed = _with_damage_skill(xml_text, source_url, prefer)
+    _add_dps_without_barrage(xml_text, parsed)
+    return xml_text, parsed
+
+
+def _with_damage_skill(xml_text: str, source_url: str, prefer: str = "") -> tuple[str, dict[str, Any]]:
+    """Parse an import; when its main skill deals no damage, let PoB2 calculate with one that does:
+    ``prefer`` (the skill used before) or else the one that deals the most.
+
+    Someone who last looked at Wind Dancer or an aura in PoB2 saves that as the main skill, and then no
+    item or passive changes any DPS. Only the app's copy changes, never the PoB2 save. ``auto_main_skill``
+    names both skills, so the app can say so. The import is kept as it is when PoB2 cannot help.
+    """
+    from app.pob_engine import pob_engine
+
+    parsed = parse_pob_xml(xml_text, source_url=source_url)
+    offence = (parsed.get("pob_stats") or {}).get("offence") or {}
+    # An average hit alone (a herald) is no DPS: every comparison would still be 0 to 0
+    if offence.get("dps") and offence.get("dps_source") != "AverageDamage":
+        return xml_text, parsed
+    picked = pob_engine.pick_damage_skill(xml_text, prefer)
+    if not picked or not picked.get("changed"):
+        return xml_text, parsed
+    try:
+        changed = parse_pob_xml(picked["xml"], source_url=source_url)
+    except ValueError:
+        return xml_text, parsed
+    changed["auto_main_skill"] = {"skill": picked.get("skill") or "", "selected": picked.get("selected") or ""}
+    return picked["xml"], changed
+
+
+async def import_local_pob2_xml(file_path: str | None = None, prefer_skill: str = "") -> dict[str, Any]:
+    """Read and parse the latest (or specified) local PoB2 XML build file with full wiki icon enrichment.
+
+    ``prefer_skill``: the main skill used so far, for a save whose own main skill deals no damage.
+    """
     local_builds = find_local_pob2_builds()
     if not local_builds:
+        where = (
+            r"Documents\Path of Building (PoE2)\Builds"
+            if sys.platform == "win32"
+            else "the folders Path of Building 2 uses (the environment variable POB2_BUILDS_DIR adds another one)"
+        )
         raise ValueError(
-            "No saved builds found in Documents\\Path of Building (PoE2)\\Builds. "
+            f"No saved builds found in {where}. "
             "Import your character in Path of Building 2 and press Ctrl+S to save it first."
         )
 
@@ -1108,7 +1240,7 @@ async def import_local_pob2_xml(file_path: str | None = None) -> dict[str, Any]:
         chosen = match
 
     xml_text = Path(chosen["path"]).read_text(encoding="utf-8", errors="replace")
-    parsed = parse_pob_xml(xml_text, source_url=f"pob2-local://{chosen['name']}")
+    xml_text, parsed = await asyncio.to_thread(_parse_import, xml_text, f"pob2-local://{chosen['name']}", prefer_skill)
     parsed["local_file"] = chosen["path"]
     # Snapshot the XML so PoB2 calcs match this import even after the file is re-saved
     parsed["pob_xml_path"] = cache_build_xml(xml_text)
@@ -1119,7 +1251,37 @@ async def import_local_pob2_xml(file_path: str | None = None) -> dict[str, Any]:
 # Longest a local equip waits for the wiki icon of the new item before going on without it
 LOCAL_CHANGE_ICON_TIMEOUT_S = 4.0
 # Session-build keys that are not derived from the XML and survive a local change
-_CARRIED_BUILD_KEYS = ("url", "title", "author", "local_file", "pob_character")
+_CARRIED_BUILD_KEYS = ("url", "title", "author", "local_file", "pob_character", "auto_main_skill")
+
+
+def reuse_icons(build: dict[str, Any], previous: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Fill empty pictures from another build that has them, matched by name. Returns the items still without one."""
+    old_v0 = ((previous or {}).get("variants") or [{}])[0] or {}
+    old_items = [
+        *(old_v0.get("items") or []),
+        *(old_v0.get("swap_items") or []),
+        *(old_v0.get("squire_items") or []),
+    ]
+    item_icons = {str(it.get("name")): it["icon_url"] for it in old_items if it.get("icon_url")}
+    skill_icons: dict[str, dict[str, Any]] = {}
+    for sk in old_v0.get("skills") or []:
+        skill_icons[str(sk.get("name"))] = sk
+        for sub in sk.get("supports") or []:
+            skill_icons.setdefault(str(sub.get("name")), sub)
+    v0 = (build.get("variants") or [{}])[0] or {}
+    missing: list[dict[str, Any]] = []
+    for it in [*(v0.get("items") or []), *(v0.get("swap_items") or []), *(v0.get("squire_items") or [])]:
+        if not it.get("icon_url"):
+            it["icon_url"] = item_icons.get(str(it.get("name"))) or ""
+        if not it["icon_url"]:
+            missing.append(it)
+    for sk in v0.get("skills") or []:
+        known = skill_icons.get(str(sk.get("name"))) or {}
+        for key in ("icon_url", "gem_icon_url"):
+            sk[key] = sk.get(key) or known.get(key) or ""
+        for sub in sk.get("supports") or []:
+            sub["icon_url"] = sub.get("icon_url") or (skill_icons.get(str(sub.get("name"))) or {}).get("icon_url") or ""
+    return missing
 
 
 async def rebuild_build_from_xml(xml_text: str, previous: dict[str, Any]) -> dict[str, Any]:
@@ -1133,28 +1295,10 @@ async def rebuild_build_from_xml(xml_text: str, previous: dict[str, Any]) -> dic
     for key in _CARRIED_BUILD_KEYS:
         if previous.get(key):
             parsed[key] = previous[key]
+    await asyncio.to_thread(_add_dps_without_barrage, xml_text, parsed)
     parsed["pob_xml_path"] = cache_build_xml(xml_text)
 
-    old_v0 = (previous.get("variants") or [{}])[0] or {}
-    item_icons = {str(it.get("name")): it.get("icon_url") for it in [*(old_v0.get("items") or []), *(old_v0.get("swap_items") or [])] if it.get("icon_url")}
-    skill_icons: dict[str, dict[str, Any]] = {}
-    for sk in old_v0.get("skills") or []:
-        skill_icons[str(sk.get("name"))] = sk
-        for sub in sk.get("supports") or []:
-            skill_icons.setdefault(str(sub.get("name")), sub)
-    v0 = parsed["variants"][0]
-    missing: list[dict[str, Any]] = []
-    for it in [*(v0.get("items") or []), *(v0.get("swap_items") or [])]:
-        if item_icons.get(it["name"]):
-            it["icon_url"] = item_icons[it["name"]]
-        else:
-            missing.append(it)
-    for sk in v0.get("skills") or []:
-        known = skill_icons.get(sk["name"]) or {}
-        sk["icon_url"] = known.get("icon_url") or ""
-        sk["gem_icon_url"] = known.get("gem_icon_url") or ""
-        for sub in sk.get("supports") or []:
-            sub["icon_url"] = (skill_icons.get(sub["name"]) or {}).get("icon_url") or ""
+    missing = reuse_icons(parsed, previous)
     if missing:
         try:
             await asyncio.wait_for(
@@ -1168,8 +1312,7 @@ async def rebuild_build_from_xml(xml_text: str, previous: dict[str, Any]) -> dic
 
 async def import_pob2_build(code_or_url: str) -> dict[str, Any]:
     raw_code, source_url = await _resolve_raw_code(code_or_url)
-    xml_text = decode_pob_xml(raw_code)
-    parsed = parse_pob_xml(xml_text, source_url=source_url)
+    xml_text, parsed = await asyncio.to_thread(_parse_import, decode_pob_xml(raw_code), source_url)
     parsed["pob_xml_path"] = cache_build_xml(xml_text)
     await _enrich_pob_icons(parsed)
     return parsed

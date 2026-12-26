@@ -12,8 +12,10 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from app.squire import find_squire_item_set
+
 MAX_NOTES_CHARS = 12000
-_BUILD_ID_RE = re.compile(r"^[0-9a-f]{40}$")
+BUILD_ID_RE = re.compile(r"^[0-9a-f]{40}$")
 _ITEM_TAG_RE = re.compile(r"\{[^}]*\}")
 _ITEM_FACT_RE = re.compile(r"^(Item Level|Quality|Sockets|Catalyst\w*|Radius|Limited to): ")
 # Bookkeeping lines of an item that say nothing about the character
@@ -93,7 +95,13 @@ def _items(root: ET.Element) -> list[str]:
         return []
     by_id = {i.get("id"): _item_lines(i.text) for i in items_el.findall("Item")}
     active = _active(items_el, "ItemSet", items_el.get("activeItemSet"))
+    squire_set = find_squire_item_set(root)
     used = {s.get("itemId"): s.get("name") or "" for s in (items_el if active is None else active).findall("Slot")}
+    if squire_set is not None:
+        for s in squire_set.findall("Slot"):
+            iid = s.get("itemId")
+            if iid and iid != "0":
+                used.setdefault(iid, f"Squire {s.get('name') or ''}".strip())
     for socket in root.findall("Tree/Spec/Sockets/Socket"):
         used.setdefault(socket.get("itemId"), "Jewel socket")
 
@@ -120,7 +128,7 @@ def _items(root: ET.Element) -> list[str]:
             rarity = lines[0].split(":")[-1].strip().title()
             out.append(f"- {lines[1] if len(lines) > 1 else lines[0]} ({rarity}): " + "; ".join(lines[2:]))
     for other in items_el.findall("ItemSet"):
-        if other is active:
+        if other is active or other is squire_set:
             continue
         worn = [
             f"{s.get('name')}: {by_id[s.get('itemId')][1]}"
@@ -226,21 +234,31 @@ def build_details(xml_text: str, skills: list[dict[str, Any]] | None = None, bui
     if imported is not None and imported.get("lastLeague"):
         lines.append(f"\n- **League of the imported character:** {imported.get('lastLeague')}")
     if build_id:
-        lines.append(f"- **PoB2 build id** (for `pob-build --id`, the raw PoB2 file): {build_id}")
+        lines.append(f"- **PoB2 build id** (the `--id` of `support-gems`, `runes`, `trade-link` and `pob-build`): {build_id}")
     return "\n".join(lines).strip()
+
+
+def stored_build_xml(build_id: str) -> tuple[str, dict[str, Any] | None]:
+    """The PoB2 XML stored under a build id, or an error result."""
+    from app import pob_parser
+
+    build_id = (build_id or "").strip().lower()
+    if not BUILD_ID_RE.match(build_id):
+        return "", {"error": "Copy the build id from the 'PoB2 build id' line of the build context."}
+    try:
+        return (pob_parser.BUILD_XML_CACHE_DIR / f"{build_id}.xml").read_text(encoding="utf-8", errors="replace"), None
+    except OSError:
+        return "", {"error": "That PoB2 build is not stored here."}
 
 
 def build_section(build_id: str, section: str | None = None) -> dict[str, Any]:
     """One top-level part of a stored PoB2 build file as it is, or the list of parts."""
-    from app import pob_parser
-
-    build_id = (build_id or "").strip().lower()
-    if not _BUILD_ID_RE.match(build_id):
-        return {"error": "Copy the build id from the 'PoB2 build id' line of the build context."}
-    path = pob_parser.BUILD_XML_CACHE_DIR / f"{build_id}.xml"
+    xml_text, error = stored_build_xml(build_id)
+    if error:
+        return error
     try:
-        root = ET.fromstring(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ET.ParseError):
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
         return {"error": "That PoB2 build is not stored here."}
     parts = {el.tag: ET.tostring(el, encoding="unicode").strip() for el in root}
     if not section:

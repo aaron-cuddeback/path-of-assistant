@@ -1,4 +1,4 @@
-"""Hypothesis differential and boundary fuzz tests comparing HEAD against Stage 3 baseline (1a8311d)."""
+"""Hypothesis differential and boundary fuzz tests comparing HEAD against upstream v1.10.3 (6aa0c27)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 REPO = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "upstream-base"
+BASELINE_COMMIT = "6aa0c2760754865443f6251ec091c2ac1504c16d"
 
 
 def _eval_parsers_in_backend(backend_dir: Path, items: list[str], xmls: list[str]) -> dict:
@@ -43,7 +43,7 @@ print(json.dumps({"items": out_items, "xmls": out_xmls}, sort_keys=True, default
 
 
 def test_differential_item_and_pob_xml_batch() -> None:
-    """Compare Stage 3 baseline (1a8311d) and HEAD across 80 generated items and 40 PoB2 XMLs."""
+    """Compare upstream v1.10.3 (6aa0c27) and HEAD across 80 generated items and 40 PoB2 XMLs."""
     items: list[str] = []
     xmls: list[str] = []
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
+import app.pob_engine as pob_engine_mod
 from app.item_compare import character_impact_from_pob, compare_item_against_build
 from app.pob_engine import PobEngine, find_pob2_install
 from app.pob_parser import cache_build_xml, read_build_xml
@@ -153,6 +155,34 @@ def test_real_pob2_install_equips_an_item():
         assert result["item"].startswith("Storm Song")
         assert any(s["slot"] == "Weapon 1" for s in result["slots"])
         assert "Life" in result["base"]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.skipif(find_pob2_install() is None, reason="Path of Building 2 is not installed")
+def test_real_pob2_install_reports_resistances_the_build_ignores():
+    """Doryani's Prototype makes lightning resistance irrelevant, but only while it is worn."""
+    prototype = (
+        "Rarity: UNIQUE\nDoryani's Prototype\nScale Mail\n--------\n"
+        "Lightning Resistance does not affect Lightning damage taken"
+    )
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<PathOfBuilding2>'
+        '<Build level="70" className="Warrior" ascendClassName="None" targetVersion="0_1" mainSocketGroup="1"/>'
+        "<Items/><Skills/><Tree/><Config/></PathOfBuilding2>"
+    )
+    engine = PobEngine()
+    try:
+        worn = engine.equip_item(xml, prototype, "Body Armour")
+        assert worn is not None, engine.last_error
+        assert engine.audit_items(worn["xml"])["base"]["IgnoredResists"] == ["LightningResist"]
+        # The rare that would replace it does not have the effect
+        assert engine.try_mods(worn["xml"], "Body Armour", [["+50 to maximum Life"]])[0]["IgnoredResists"] == []
+
+        immune = engine.equip_item(xml, "Rarity: RARE\nDusk Coil\nIron Ring\n--------\nChaos Inoculation", "Ring 1")
+        assert immune is not None, engine.last_error
+        audit = engine.audit_items(immune["xml"])
+        assert audit["base"]["IgnoredResists"] == ["ChaosResist"]
     finally:
         engine.shutdown()
 
@@ -1400,3 +1430,221 @@ def test_worker_main_dispatches_all_ops_and_rejects_malformed_json_shapes(
     assert out_lines[0] == {"ok": True, "ready": True}
     assert out_lines[7] == {"ok": False, "error": "unknown op: nope"}
     assert "JSON object" in str(out_lines[8]["error"]) and "JSON object" in str(out_lines[9]["error"])
+
+
+@pytest.mark.skipif(find_pob2_install() is None, reason="Path of Building 2 is not installed")
+def test_real_pob2_install_compares_items_by_minion_dps():
+    """A build whose skill only summons: PoB2 keeps the damage in a separate minion output."""
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<PathOfBuilding2>'
+        '<Build level="70" className="Witch" ascendClassName="None" targetVersion="0_1" mainSocketGroup="1"/>'
+        '<Items/><Skills activeSkillSet="1"><SkillSet id="1"><Skill enabled="true" mainActiveSkill="1">'
+        '<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalArsonist" skillId="SummonSkeletalArsonistsPlayer" '
+        'nameSpec="Skeletal Arsonist" level="15" quality="0" enabled="true" count="1"/>'
+        "</Skill></SkillSet></Skills><Tree/><Config/></PathOfBuilding2>"
+    )
+    sceptre = "Rarity: RARE\nDoom Song\nRattling Sceptre\n--------\nMinions deal 50% increased Damage"
+    engine = PobEngine()
+    try:
+        result = engine.compare_item(xml, sceptre)
+        assert result is not None, engine.last_error
+        assert result["dps_stat"] == "MinionDPS" and not result["base"].get("CombinedDPS")
+        impact = character_impact_from_pob(result, "mainHand")
+        assert impact["dps_label"] == "Minion DPS" and impact["dps_after"] > impact["dps_before"] > 0
+
+        worn = engine.equip_item(xml, sceptre, "Weapon 1")
+        assert worn is not None and worn["dps_stat"] == "MinionDPS"
+        audit = engine.audit_items(worn["xml"])
+        assert audit["dps_stat"] == "MinionDPS"
+        assert audit["base"]["MinionDPS"] == pytest.approx(impact["dps_after"], abs=0.1)
+        assert audit["slots"][0]["without"]["MinionDPS"] == pytest.approx(impact["dps_before"], abs=0.1)
+    finally:
+        engine.shutdown()
+
+
+def test_the_end_of_a_worker_is_not_read_as_the_end_of_the_next_one(monkeypatch, tmp_path):
+    """It paused every calculation for ten minutes when PoB2 was started again right after it had stopped."""
+    worker = tmp_path / "worker.py"
+    worker.write_text('import sys\nprint(\'{"ready": true}\', flush=True)\nfor _ in sys.stdin: print(\'{"ok": true}\', flush=True)\n')
+
+    class _FakeSpec:
+        def __init__(self, args: list[str]) -> None:
+            self.cmd = [sys.executable, *args]
+            self.env = {}
+            self.creationflags = 0
+            self.preexec_fn = None
+
+    monkeypatch.setattr(pob_engine_mod, "WORKER", worker)
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pob_engine_mod, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(pob_engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pob_engine_mod, "build_linux_fs_args", lambda *_a, **_kw: [])
+    monkeypatch.setattr(pob_engine_mod, "sandbox_spawn_spec", lambda _exe, args: _FakeSpec(args))
+    monkeypatch.setattr(pob_engine_mod, "attach_windows_job_object", lambda _pid: None)
+    monkeypatch.setattr(pob_engine_mod, "close_windows_job_object", lambda _h: None)
+    engine = pob_engine_mod.PobEngine()
+    for _ in range(8):
+        engine._ensure_started()
+        assert engine._request({"op": "x"}, 10) == {"ok": True}
+        engine.shutdown()
+    assert engine.paused_for_s() == 0
+
+
+def test_late_stderr_of_an_old_worker_stays_out_of_the_next_ones_error():
+    class OldWorker:
+        stderr = ["old trouble\n"]
+
+    engine = pob_engine_mod.PobEngine()
+    old_tail = engine._stderr_tail
+    engine._stderr_tail = type(old_tail)(maxlen=20)  # a new worker has started
+    engine._stderr_reader(OldWorker(), old_tail)
+    assert list(old_tail) == ["old trouble"]
+    assert list(engine._stderr_tail) == []
+
+
+def test_installed_pob2_stamp_handles_missing_and_partial_installs(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: None)
+    assert pob_engine_mod.installed_pob2_stamp() == ""
+
+    (tmp_path / "manifest.xml").write_text("<Manifest/>", encoding="utf-8")
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: tmp_path)
+    parts = pob_engine_mod.installed_pob2_stamp().split("|")
+    assert parts[0] == str(tmp_path)
+    assert parts[1].isdigit()
+    assert parts[2:] == ["", ""]
+
+
+def test_normalize_optional_dict_list_guards_invalid_and_length():
+    assert pob_engine_mod._normalize_optional_dict_list("bad", 1) is None
+    assert pob_engine_mod._normalize_optional_dict_list([{"a": 1}], 2) is None
+    assert pob_engine_mod._normalize_optional_dict_list([{"a": 1}, "skipped", None], 3) == [{"a": 1}, None, None]
+
+
+def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
+    import time
+
+    engine = pob_engine_mod.PobEngine()
+    monkeypatch.setattr(engine, "available", lambda: True)
+    calls: list[tuple[str, dict[str, object]]] = []
+    responses: list[dict[str, object] | None] = []
+
+    def fake_run(_xml, payload, _timeout, verb):
+        calls.append((verb, payload))
+        return responses.pop(0) if responses else None
+
+    monkeypatch.setattr(engine, "_run_item_op", fake_run)
+
+    # try_supports: unavailable/None result, bad length, happy path
+    assert engine.try_supports("", 1, [], 1.0) is None
+    responses.append(None)
+    assert engine.try_supports("<b/>", 1, [[{}]], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": []})
+    assert engine.try_supports("<b/>", 1, [[{}]], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 2}, "skip"]})
+    assert engine.try_supports("<b/>", 1, [[{}], [{}]], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 2}, None]}
+
+    # support_conditions and rune_slots
+    assert engine.support_conditions("", 1) is None
+    responses.append({"ok": True, "supports": [{"index": 1}]})
+    assert engine.support_conditions("<b/>", 1) == [{"index": 1}]
+    assert engine.rune_slots("") is None
+    responses.append({"ok": True, "slots": []})
+    assert engine.rune_slots("<b/>") == {"ok": True, "slots": []}
+
+    # try_runes
+    assert engine.try_runes("<b/>", [], 1.0) is None
+    responses.append(None)
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": []})
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 5}]})
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 5}]}
+
+    # trade_weights with and without max_level
+    assert engine.trade_weights("", "Ring 1", []) is None
+    responses.append({"ok": True, "mods": []})
+    assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}]) == {"ok": True, "mods": []}
+    assert "max_level" not in calls[-1][1]["params"]
+    responses.append({"ok": True, "mods": []})
+    assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}], max_level=80) == {"ok": True, "mods": []}
+    assert calls[-1][1]["params"]["max_level"] == 80
+
+    # tree_state, try_tree, apply_tree, pick_damage_skill, dps_without_barrage
+    assert engine.tree_state("", 3) is None
+    responses.append({"ok": True, "nodes": []})
+    assert engine.tree_state("<b/>", 3) == {"ok": True, "nodes": []}
+    assert engine.try_tree("<b/>", [], 1.0) is None
+    responses.append(None)
+    assert engine.try_tree("<b/>", [{}], 1.0) is None
+    responses.append({"ok": True, "results": [{"Life": 1}, None]})
+    assert engine.try_tree("<b/>", [{}, {}], 1.0, weapon_set=1) == [{"Life": 1}, None]
+    assert engine.apply_tree("", [], [], []) is None
+    responses.append({"ok": True, "restored": True})
+    assert engine.apply_tree("<b/>", [], [], []) == {"ok": True, "restored": True}
+    assert engine.pick_damage_skill("") is None
+    responses.append({"ok": True, "changed": False})
+    assert engine.pick_damage_skill("<b/>", prefer="Spark") == {"ok": True, "changed": False}
+    assert engine.dps_without_barrage("<b/>") is None
+    barrage_xml = '<PathOfBuilding2><Gem skillId="BarragePlayer"/></PathOfBuilding2>'
+    responses.append({"ok": True, "dps": 123.4})
+    assert engine.dps_without_barrage(barrage_xml) == {"ok": True, "dps": 123.4}
+    responses.append({"ok": True, "dps": "bad"})
+    assert engine.dps_without_barrage(barrage_xml) is None
+
+    # item_mods: empty, backed off, success, error cleanup
+    assert engine.item_mods("") is None
+    engine._disabled_until = time.monotonic() + 60
+    assert engine.item_mods("Rarity: RARE") is None
+    engine._disabled_until = 0.0
+    killed: list[bool] = []
+    monkeypatch.setattr(engine, "_ensure_started", lambda: None)
+    monkeypatch.setattr(engine, "_kill", lambda: killed.append(True))
+    monkeypatch.setattr(engine, "_request", lambda _p, _t: {"ok": True, "mods": ["+1 Life"]})
+    assert engine.item_mods("Rarity: RARE") == {"ok": True, "mods": ["+1 Life"]}
+    monkeypatch.setattr(engine, "_request", lambda _p, _t: {"ok": False})
+    assert engine.item_mods("Rarity: RARE") is None
+
+    def _boom(_p, _t):
+        raise pob_engine_mod.PobEngineError("crashed")
+
+    monkeypatch.setattr(engine, "_request", _boom)
+    assert engine.item_mods("Rarity: RARE") is None
+    assert killed == [True]
+
+
+def test_worker_op_call_dispatches_all_structured_and_simple_ops():
+    import json
+    from app.pob_engine import worker as pob_worker
+
+    assert pob_worker._worker_op_call({"op": 123}) is None
+    assert pob_worker._worker_op_call({"op": "unknown"}) is None
+    assert pob_worker._worker_op_call({"op": "without_barrage"}) == ("poa_without_barrage", "")
+    assert pob_worker._worker_op_call({"op": "item_mods", "item": "Bow"}) == ("poa_item_mods", "Bow")
+
+    fn, arg = pob_worker._worker_op_call({"op": "damage_skill", "prefer": "Spark"})
+    assert fn == "poa_damage_skill" and json.loads(arg) == {"prefer": "Spark"}
+
+    fn, arg = pob_worker._worker_op_call({"op": "try_supports", "group": 2, "variants": [[{}]], "budget_ms": 500})
+    assert fn == "poa_try_supports" and json.loads(arg) == {"group": 2, "variants": [[{}]], "budget_ms": 500}
+
+    fn, arg = pob_worker._worker_op_call({"op": "support_conditions", "group": 1})
+    assert fn == "poa_support_conditions" and json.loads(arg) == {"group": 1}
+
+    fn, arg = pob_worker._worker_op_call({"op": "runes"})
+    assert fn == "poa_runes" and json.loads(arg) == {}
+
+    fn, arg = pob_worker._worker_op_call({"op": "runes", "variants": [{"Weapon 1": ["Iron Rune"]}], "budget_ms": 300})
+    assert fn == "poa_runes" and json.loads(arg) == {"variants": [{"Weapon 1": ["Iron Rune"]}], "budget_ms": 300}
+
+    fn, arg = pob_worker._worker_op_call({"op": "trade_weights", "params": {"slot": "Ring 1"}})
+    assert fn == "poa_trade_weights" and json.loads(arg) == {"slot": "Ring 1"}
+
+    fn, arg = pob_worker._worker_op_call({"op": "tree_state", "depth": 3})
+    assert fn == "poa_tree_state" and json.loads(arg) == {"depth": 3}
+
+    fn, arg = pob_worker._worker_op_call({"op": "try_tree", "variants": [{}], "budget_ms": 100})
+    assert fn == "poa_try_tree" and json.loads(arg) == {"variants": [{}], "budget_ms": 100}
+
+    fn, arg = pob_worker._worker_op_call({"op": "tree_apply", "xml": "<b/>", "add": [], "remove": [], "other_sets": []})
+    assert fn == "poa_tree_apply" and json.loads(arg) == {"xml": "<b/>", "add": [], "remove": [], "other_sets": []}
+

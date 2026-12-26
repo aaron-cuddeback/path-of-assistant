@@ -7,6 +7,12 @@ Usage (from backend/):
   python scripts/poe2_tool.py skills [--name ...] [--weapon ...] [--stat ...]
   python scripts/poe2_tool.py gems [--name ...] [--for-skill "<skill>"] [--query "<words>"] [--type all|skill|support]
       Every gem with its effect text from the installed Path of Building 2. --for-skill lists the supports that fit.
+  python scripts/poe2_tool.py support-gems --id <build id> [--skill "<skill>"] [--max-tier 1-5]
+      Which supports raise a skill's damage: each one that fits is put into the skill in Path of Building 2.
+      Without --skill the three skills with the most damage. --max-tier is the level of the uncut support gem.
+  python scripts/poe2_tool.py runes --id <build id> [--slot "Weapon 1"] [--try "Weapon 1=<rune>, <rune>" ...]
+      Runes measured in Path of Building 2 without socketing them: the best ones for each equipped item, or with --try
+      the build with exactly those runes (name the rune of every socket of that item; None = empty).
   python scripts/poe2_tool.py pob-build --id <build id> [--section Items|Skills|Tree|Config|Build|...]
       The raw PoB2 file of a loaded build; without --section the list of its parts.
   python scripts/poe2_tool.py tree-search [--query ...] [--type all|keystone|notable|ascendancy|small] [--class ...] [--ascendancy ...]
@@ -15,12 +21,20 @@ Usage (from backend/):
       (`new_points`) and `path` lists the new nodes in the order to take them. --start plans from a class start.
   python scripts/poe2_tool.py tree-nearby (--allocated "id,id,..." | --anchor <ClassOrNode>) [--max-distance 8] [--filter ...] [--class ...] [--ascendancy ...]
       With --allocated: Keystones / Notables not yet allocated, by new points needed from the allocated tree.
+  python scripts/poe2_tool.py passive-respec (--session <session id> [--api ...] | --build <build id>)
+                                         [--goal no_loss|dps|ehp] [--points 1-15] [--mode next|respec] [--weapon-set 0-3]
+      Which passives to take next (--mode next: N new points) or to swap (respec: refund up to N and spend them again),
+      measured with the installed Path of Building 2. --session asks the running app and shows it on the passive tree.
   python scripts/poe2_tool.py trade-link [--category ...] [--rarity ...] [--name ...] [--stat "+80 to maximum Life" ...]
-                                         [--min-pdps N] [--max-pdps N] [--max-level N] [--max-price N --currency exalted] [--league ...]
+                                         [--min-pdps N] [--max-pdps N] [--min-matches N] [--max-level N] [--max-price N --currency exalted] [--league ...]
       --stat takes exact mod text; a type prefix picks the mod source: "pseudo:+60 total maximum Life",
       "implicit:+30 to maximum Life", "rune:+12% to Fire Resistance" (also fractured, crafted, enchant, desecrated, sanctum, skill).
       Text that could mean several trade stats is left out of the link and listed in `stat_candidates`: run it again
       with the exact text of the candidate that is meant.
+  python scripts/poe2_tool.py trade-link --id <build id> --slot "Ring 1" [any filter above]
+      PoB2-weighted: the installed Path of Building 2 weighs every mod by how much it improves that build and the
+      search ranks items by the sum. `link_type` is "pob2_weighted", or "mod_filters" when PoB2 could not do it
+      (`weighted_unavailable` says why) and the link holds only the filters given here.
   python scripts/poe2_tool.py trade-price <same filters as trade-link>   (live price check; refuses near the API rate limit)
   python scripts/poe2_tool.py equip-compared --session <session id> [--slot left|right] [--api http://127.0.0.1:8765]
 
@@ -49,7 +63,11 @@ from app.passive_tree import get_passive_tree
 from app.pob_details import build_section
 from app.pob_engine import pob_engine
 from app.pob_gems import search_gems
+from app.passive_respec import GOALS, MAX_POINTS, MODES
 from app.tools.equip_compared import equip_last_compared
+from app.tools.passive_respec_tool import respec_for_build, respec_for_session, stored_build_xml
+from app.rune_advice import rune_advice, try_runes
+from app.support_advice import MAX_TIER, support_advice
 from app.tools.trade import EQUIPMENT_FILTERS, STAT_TYPE_ALIASES, STAT_TYPES, build_trade_search_link
 from app.tools.trade_price import price_check
 from app.tools.wiki import (
@@ -58,6 +76,7 @@ from app.tools.wiki import (
     query_poe2_skills,
     search_poe2_wiki,
 )
+from app.weighted_trade import build_trade_link
 
 
 def split_stat_type(raw: str) -> dict[str, str] | str:
@@ -103,10 +122,20 @@ def main() -> None:
 
     p_gm = sub.add_parser("gems", help="Skill and support gems from the installed Path of Building 2")
     p_gm.add_argument("--name", default=None)
-    p_gm.add_argument("--for-skill", default=None, help="Only the supports that fit this skill gem")
+    p_gm.add_argument("--for-skill", default=None, help="Only the supports that fit this skill (a gem, or a skill from a weapon, item or the passive tree)")
     p_gm.add_argument("--query", default=None, help="Words that must all be in the gem's text")
     p_gm.add_argument("--type", default="all", choices=["all", "skill", "support"])
     p_gm.add_argument("--limit", type=int, default=40)
+
+    p_su = sub.add_parser("support-gems", help="Support gem swaps for a loaded build, measured with the installed PoB2")
+    p_su.add_argument("--id", required=True)
+    p_su.add_argument("--skill", default=None, help="One skill of the build; without it the three with the most damage")
+    p_su.add_argument("--max-tier", type=int, default=None, choices=range(1, MAX_TIER + 1), help="Level of the uncut support gem")
+
+    p_ru = sub.add_parser("runes", help="Runes for a loaded build, measured with the installed PoB2")
+    p_ru.add_argument("--id", required=True)
+    p_ru.add_argument("--slot", default=None, help="One PoB2 slot, e.g. 'Weapon 1' or 'Body Armour'")
+    p_ru.add_argument("--try", dest="tries", action="append", default=[], help='"<slot>=<rune>, <rune>", once per item')
 
     p_pb = sub.add_parser("pob-build", help="The raw PoB2 file of a loaded build, part by part")
     p_pb.add_argument("--id", required=True)
@@ -143,6 +172,16 @@ def main() -> None:
     p_tn.add_argument("--class", dest="class_name", default=None, help="Character class for class-specific passives")
     p_tn.add_argument("--ascendancy", default=None, help="Character ascendancy for ascendancy-specific passives")
 
+    p_pr = sub.add_parser("passive-respec", help="Next passive points or a respec, measured with the installed PoB2")
+    p_source = p_pr.add_mutually_exclusive_group(required=True)
+    p_source.add_argument("--session", default=None, help="Session id of the chat: calculated by the running app")
+    p_source.add_argument("--build", default=None, help="PoB2 build id (40 characters): calculated here")
+    p_pr.add_argument("--goal", default="no_loss", choices=GOALS, help="no_loss: neither DPS nor EHP may fall")
+    p_pr.add_argument("--points", type=int, default=5, choices=range(1, MAX_POINTS + 1), metavar=f"1-{MAX_POINTS}")
+    p_pr.add_argument("--mode", default="respec", choices=MODES, help="next: spend new points; respec: refund and spend again")
+    p_pr.add_argument("--weapon-set", type=int, default=None, choices=range(4), help="0: shared passives only, 1-3: that set only")
+    p_pr.add_argument("--api", default=None, help="Path of Assistant server address (default http://127.0.0.1:8765)")
+
     p_tr = sub.add_parser("trade-link", help="Build a pathofexile.com/trade2 search URL with filters applied")
     p_tp = sub.add_parser("trade-price", help="Live price check (opt-in: TRADE_PRICE_CHECK_ENABLED=true; uses the trade site's undocumented API, "
         "not approved by GGG): cheapest listing + median asking price for the same filters",
@@ -170,12 +209,16 @@ def main() -> None:
         p_trade.add_argument("--max-level", type=int, default=None, help="Max required character level")
         p_trade.add_argument("--min-item-level", type=int, default=None)
         p_trade.add_argument("--corrupted", choices=["yes", "no"], default=None)
+        p_trade.add_argument("--min-matches", type=int, default=None, help="At least N of the --stat mods instead of all")
         p_trade.add_argument("--max-price", type=float, default=None)
         p_trade.add_argument("--currency", dest="price_currency", default=None, help="exalted (default), divine, chaos...")
         p_trade.add_argument(
             "--status", default=None, choices=["available", "securable", "onlineleague", "online", "any"],
             help="securable = instant buyout only; available (default) = buyout + in person",
         )
+
+    p_tr.add_argument("--id", dest="build_id", default=None, help="PoB2 build id: weigh the mods of --slot for this build")
+    p_tr.add_argument("--slot", default=None, help="PoB2 slot to improve, e.g. 'Ring 1', 'Weapon 2', 'Boots' (with --id)")
 
     p_eq = sub.add_parser(
         "equip-compared",
@@ -215,6 +258,20 @@ def main() -> None:
             out = search_gems(args.name, args.for_skill, args.query, args.type, max(1, args.limit))
         finally:
             pob_engine.shutdown()
+    elif args.cmd == "support-gems":
+        out = stored_build_xml(args.id)
+        if isinstance(out, str):
+            try:
+                out = support_advice(out, pob_engine, args.skill, args.max_tier)
+            finally:
+                pob_engine.shutdown()
+    elif args.cmd == "runes":
+        out = stored_build_xml(args.id)
+        if isinstance(out, str):
+            try:
+                out = try_runes(out, pob_engine, args.tries) if args.tries else rune_advice(out, pob_engine, args.slot)
+            finally:
+                pob_engine.shutdown()
     elif args.cmd == "pob-build":
         out = build_section(args.id, args.section)
     elif args.cmd == "tree-search":
@@ -272,14 +329,29 @@ def main() -> None:
         spec = {
             k: (int(v) if isinstance(v, float) and v.is_integer() else v)
             for k, v in vars(args).items()
-            if k != "cmd" and v is not None and v != []
+            if k not in ("cmd", "build_id", "slot") and v is not None and v != []
         }
         if args.corrupted:
             spec["corrupted"] = args.corrupted == "yes"
         stats = [split_stat_type(raw) for raw in args.stats]
         if stats:
             spec["stats"] = stats
-        out = asyncio.run((price_check if args.cmd == "trade-price" else build_trade_search_link)(spec))
+        if args.cmd == "trade-price":
+            out = asyncio.run(price_check(spec))
+        elif args.build_id and args.slot:
+            try:
+                out = asyncio.run(build_trade_link(args.build_id, args.slot, spec, build_trade_search_link))
+            finally:
+                pob_engine.shutdown()
+        elif args.build_id or args.slot:
+            out = {"error": "A PoB2-weighted link needs both --id <PoB2 build id> and --slot <PoB2 slot>."}
+        else:
+            out = asyncio.run(build_trade_search_link(spec))
+    elif args.cmd == "passive-respec":
+        options = {"goal": args.goal, "points": args.points, "mode": args.mode, "weapon_set": args.weapon_set}
+        out = (
+            respec_for_session(args.session, options, args.api) if args.session else respec_for_build(args.build or "", options)
+        )
     elif args.cmd == "equip-compared":
         out = equip_last_compared(args.session, slot=args.slot, api_base=args.api)
     else:

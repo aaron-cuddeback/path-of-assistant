@@ -252,7 +252,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     unauth_code, _ = _http_request(f"{url}/api/passive-tree/layout")
     auth_enforced = unauth_code == 401
     ui_checked, ui_ok = _doctor_ui_status(url)
-    ok = token_present and code == 200 and health.get("status") == "ok" and nodes == 5422 and auth_enforced and ui_ok
+    ok = token_present and code == 200 and health.get("status") == "ok" and nodes == 5443 and auth_enforced and ui_ok
     result = {
         "action": "doctor",
         "ok": ok,
@@ -292,7 +292,7 @@ def _drive_passive_tree(state: dict[str, object], token: str) -> tuple[bool, dic
     code, data = _http_json(f"{state['url']}/api/passive-tree/layout", token=token)
     raw_nodes = data.get("nodes")
     nodes = len(raw_nodes) if _is_obj_list(raw_nodes) else 0
-    ok = code == 200 and nodes == 4481
+    ok = code == 200 and nodes == 4500
     return ok, {"feature": "passive-tree", "ok": ok, "status": code, "version": data.get("version"), "node_count": nodes}
 
 
@@ -379,7 +379,7 @@ def _drive_mcp_tools(state: dict[str, object], _token: str) -> tuple[bool, dict[
         tools = _extract_mcp_tools(_mcp_rpc(proc, 2, "tools/list"))
         srch_resp = _mcp_rpc(proc, 3, "tools/call", {"name": "poe2_tree_search", "arguments": {"query": "Chaos Inoculation", "limit": 1}})
         srch = _as_str_dict(srch_resp.get("result"))
-        ok = len(tools) == 17 and not bool(srch.get("isError"))
+        ok = len(tools) == 18 and not bool(srch.get("isError"))
         return ok, {"feature": "mcp-tools", "ok": ok, "tool_count": len(tools), "tools": tools, "search_is_error": srch.get("isError")}
     finally:
         proc.terminate()

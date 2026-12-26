@@ -9,6 +9,8 @@ import {
   compareOverlayItem,
   parsePoE2Items,
 } from "@/lib/api";
+import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
+import { errorText } from "@/lib/translate";
 import ItemEquipPanel from "./ItemEquipPanel";
 
 interface ItemPasteModalProps {
@@ -31,6 +33,7 @@ export default function ItemPasteModal({
   onAskAI,
   askAIDisabled,
 }: ItemPasteModalProps) {
+  const { t, ts } = useI18n();
   const [rawText, setRawText] = useState("");
   const [parsed, setParsed] = useState<ParsedPoEItem[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -39,6 +42,10 @@ export default function ItemPasteModal({
   const [comparedText, setComparedText] = useState("");
   // Bumped whenever a running request no longer belongs to what is on screen
   const requestRef = useRef(0);
+  const { locName } = useLocalizedGameTexts(
+    (parsed ?? []).flatMap((item) => [item.name, item.base_type]).filter((name): name is string => Boolean(name)),
+    []
+  );
 
   // The build can change while the dialog is closed or another session is opened
   useEffect(() => {
@@ -60,22 +67,24 @@ export default function ItemPasteModal({
       if (request !== requestRef.current) return;
       if (items.length === 0) {
         setError(
-          "No valid PoE 2 Ctrl+C item text detected. Hover an item in-game, press Ctrl+C, and paste it below."
+          t("paste.invalid")
         );
       }
       setParsed(items);
-      if (items.length === 1 && buildSessionId) {
+      if (items.length === 1) {
         const res = await compareOverlayItem(text, {
           sessionId: buildSessionId,
           slotOverride: slot,
+          withoutBuild: !buildSessionId,
         });
         if (request !== requestRef.current) return;
         setComparedText(text);
-        setComparison(res.comparison);
+        // Without a build only the item's worth to other builds is new; a gem keeps the plain preview
+        if (buildSessionId || res.comparison.item_value) setComparison(res.comparison);
       }
     } catch (err) {
       if (request !== requestRef.current) return;
-      setError(err instanceof Error ? err.message : "Could not parse item text.");
+      setError(errorText("err.parse", err));
     } finally {
       if (request === requestRef.current) setLoading(false);
     }
@@ -98,17 +107,17 @@ export default function ItemPasteModal({
             <ClipboardPaste className="h-5 w-5 text-[#dfba78]" />
             <div>
               <h2 className="font-display text-base font-semibold text-[#f3e9dc]">
-                Paste PoE 2 Item (Ctrl+C)
+                {t("paste.title")}
               </h2>
               <p className="text-xs text-[#9c8985]">
-                Hover an item in Path of Exile 2, press Ctrl+C, and paste one or more items below.
+                {t("paste.body")}
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
             className="rounded p-1.5 text-[#9c8985] transition hover:bg-[#1d1012] hover:text-[#f3e9dc]"
-            aria-label="Close"
+            aria-label={t("settings.close")}
           >
             <X className="h-5 w-5" />
           </button>
@@ -140,7 +149,7 @@ export default function ItemPasteModal({
             <div className="space-y-2.5 rounded border border-[#4a2225] bg-[#090607] p-3.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[#dfba78]">
                 <Check className="h-4 w-4" />
-                Exact stats computed ({parsed.length} {parsed.length === 1 ? "item" : "items"})
+                {t("paste.computed", { n: parsed.length })}
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {parsed.map((item, idx) => (
@@ -149,15 +158,15 @@ export default function ItemPasteModal({
                     className="rounded border border-[#331a1c] bg-[#120a0b] p-3 text-xs"
                   >
                     <div className="font-semibold text-[#dfba78]">
-                      {item.name || item.base_type}
+                      {locName(item.name || item.base_type || "")}
                     </div>
                     <div className="text-[#9e8c88]">
-                      {item.rarity} {item.base_type}{" "}
-                      {item.item_level ? `• iLvl ${item.item_level}` : ""}
+                      {ts(item.rarity || "")} {locName(item.base_type || "")}{" "}
+                      {item.item_level ? `• ${ts("Item Level")} ${item.item_level}` : ""}
                     </div>
                     {item.dps && (
                       <div className="mt-2 grid grid-cols-2 gap-1 font-mono text-[11px] text-[#e6ddd4]">
-                        <div>Total DPS: {item.dps.total_dps}</div>
+                        <div>{t("paste.total_dps", { n: item.dps.total_dps })}</div>
                         <div>pDPS: {item.dps.physical_dps}</div>
                         <div>eDPS: {item.dps.elemental_dps}</div>
                         <div>APS: {item.dps.attacks_per_second}</div>
@@ -165,7 +174,7 @@ export default function ItemPasteModal({
                     )}
                     {item.resistances && (
                       <div className="mt-1.5 font-mono text-[11px] text-[#dfba78]">
-                        Total Ele Res: {item.resistances.total_elemental_res ?? 0}%
+                        {t("paste.total_res", { n: item.resistances.total_elemental_res ?? 0 })}
                       </div>
                     )}
                   </div>
@@ -198,7 +207,7 @@ export default function ItemPasteModal({
           )}
           {buildSessionId && parsed && parsed.length > 1 && (
             <div className="text-xs text-[#a69590]">
-              Paste one item at a time to compare it with your build and mark it as equipped.
+              {t("paste.one_at_a_time")}
             </div>
           )}
 
@@ -210,7 +219,7 @@ export default function ItemPasteModal({
               className="inline-flex items-center gap-1.5 rounded border border-[#4a2225] bg-[#190e10] px-3.5 py-2 text-xs font-medium text-[#dfba78] transition hover:border-[#9a2c2c] disabled:opacity-50"
             >
               <Calculator className="h-3.5 w-3.5" />
-              {loading ? "Calculating..." : buildSessionId ? "Compare with my build" : "Preview stats"}
+              {t(loading ? "paste.calculating" : buildSessionId ? "paste.compare" : "paste.preview")}
             </button>
             <button
               type="button"
@@ -218,7 +227,7 @@ export default function ItemPasteModal({
               disabled={!rawText.trim()}
               className="inline-flex items-center gap-1.5 rounded bg-gradient-to-r from-[#8f2626] to-[#b53535] px-4 py-2 text-xs font-semibold text-white shadow-[0_0_14px_rgba(181,53,53,0.3)] transition hover:brightness-110 disabled:opacity-50"
             >
-              Add to chat
+              {t("advice.add_chat")}
             </button>
           </div>
         </div>

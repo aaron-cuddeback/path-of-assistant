@@ -47,7 +47,9 @@ from app.pob_parser import (
     import_local_pob2_xml,
     import_pob2_build,
 )
+from app.passive_respec import MAX_POINTS
 from app.tools.equip_compared import equip_last_compared
+from app.tools.passive_respec_tool import respec_for_build
 from app.tools.trade import EQUIPMENT_FILTERS, build_trade_search_link
 from app.tools.trade_price import price_check
 from app.tools.wiki import (
@@ -56,6 +58,7 @@ from app.tools.wiki import (
     query_poe2_skills,
     search_poe2_wiki,
 )
+from app.weighted_trade import build_trade_link
 
 # Log strictly to stderr so stdout stays clean for MCP JSON-RPC frames.
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
@@ -131,6 +134,11 @@ def _reports_errors(fn):
     return run
 
 
+def _build_id(build: str) -> str:
+    """The id of a stored build from the `pob_xml_path` of an import result, or the id itself."""
+    return PurePosixPath(build.strip().replace("\\", "/")).stem
+
+
 def _unknown_class_origin(class_origin: str | None) -> dict[str, Any] | None:
     """An error for a `class_origin` that names nothing on the tree (it used to be ignored silently)."""
     if not class_origin or not class_origin.strip():
@@ -152,7 +160,7 @@ mcp = _MCPServer(
     instructions=(
         "Deterministic Path of Exile 2 (PoE 2) build and mechanics server. Every tool is read-only except "
         "`poe2_equip_compared`. Tool groups: "
-        "(1) Offline v1.0 Passive Skill Tree (5,422 nodes): `poe2_tree_search` (discover nodes/ascendancies), "
+        "(1) Offline v1.0 Passive Skill Tree: `poe2_tree_search` (discover nodes/ascendancies), "
         "`poe2_tree_nearby` (explore clusters within N hops), `poe2_tree_path` (exact BFS route cost and summed stats). "
         "(2) Live poe2wiki.net API (12h cache): `poe2_query_items` and `poe2_query_skills` (structured Cargo queries), "
         "`poe2_wiki_search` (full-text mechanics/articles), `poe2_wiki_page` (full Markdown for an exact title). "
@@ -177,7 +185,7 @@ mcp = _MCPServer(
 @mcp.tool(
     title="Search PoE 2 Passive Skill Tree",
     description=(
-        "Search the offline PoE 2 v1.0 Passive Skill Tree (5,422 nodes) by name, stat text, tier, class origin, or ascendancy.\n"
+        "Search the offline PoE 2 v1.0 Passive Skill Tree by name, stat text, tier, class origin, or ascendancy.\n"
         "Use when: discovering exact passive node names, inspecting Ascendancy nodes, or ranking candidates by point distance from a class start. "
         "Use `poe2_tree_path` for multi-node routing cost or `poe2_tree_nearby` for nodes within N hops of an anchor.\n"
         "Behavior: Read-only, offline, deterministic. Returns `tree_version`, `total_matches`, and `results` "
@@ -703,7 +711,11 @@ async def poe2_import_local_pob(
 async def poe2_search_gems(
     name: Annotated[str | None, Field(description="Part of the gem name in English, e.g. 'Rapid Attacks'.")] = None,
     for_skill: Annotated[
-        str | None, Field(description="Exact skill gem name, e.g. 'Lightning Arrow': only the supports that fit it are returned.")
+        str | None,
+        Field(
+            description="Exact skill name, e.g. 'Lightning Arrow' (a gem, or a skill from a weapon, item or the passive tree): "
+            "only the supports that fit it are returned."
+        ),
     ] = None,
     query: Annotated[
         str | None, Field(description="English words that must all be in the gem's name, tags or effect text, e.g. 'attack speed'.")
@@ -743,11 +755,45 @@ def poe2_pob_build_section(
         str | None, Field(description="Part to read, e.g. 'Items', 'Skills', 'Tree', 'Config', 'Notes' or 'Build'. Omit for the list.")
     ] = None,
 ) -> dict[str, Any]:
-    build_id = PurePosixPath(build.strip().replace("\\", "/")).stem
-    out = build_section(build_id, section)
+    out = build_section(_build_id(build), section)
     if "error" in out and "sections" not in out:
         out["error"] = "No stored PoB2 build with that id. Import it first and pass the `pob_xml_path` of the result."
     return out
+
+
+@mcp.tool(
+    title="Find Passive Respec or Next Passive Points",
+    description=(
+        "Find which passives a build should take next, or refund and replace, by letting the installed Path of Building 2 calculate each change.\n"
+        "Use when: the user asks where to put their next passive points, which passives can be refunded, or how to respec. "
+        "Call `poe2_import_pob` or `poe2_import_local_pob` first and pass its `pob_xml_path`.\n"
+        "Behavior: Read-only, offline; needs Path of Building 2 on this PC and can take around 20 seconds. Returns `remove` and `add` "
+        "(in the order to do them, `weapon_set` 0 = shared), `before`/`after` DPS and EHP, `changes` (other stats) and `summary`, or "
+        "`ok: false` with `message`. It is the best result found, not a proven optimum: say so, call it 'no DPS/EHP loss' and never "
+        "'free', and name what gets lower. `no_effect` marks refunds PoB2 cannot see, often a condition that is off in its Config."
+    ),
+    annotations=_OFFLINE_READONLY,
+)
+@_reports_errors
+async def poe2_passive_respec(
+    build: Annotated[
+        str, Field(min_length=1, description="The `pob_xml_path` an import tool returned, or just its 40-character file name.")
+    ],
+    goal: Annotated[
+        Literal["no_loss", "dps", "ehp"],
+        Field(description="no_loss: neither DPS nor EHP may fall. dps / ehp: raise that one; the other may fall by up to 2%."),
+    ] = "no_loss",
+    points: Annotated[int, Field(ge=1, le=MAX_POINTS, description="New points to spend, or passives to refund at most.")] = 5,
+    mode: Annotated[
+        Literal["next", "respec"], Field(description="next: spend new points only. respec: refund passives and spend their points again.")
+    ] = "respec",
+    weapon_set: Annotated[
+        int | None,
+        Field(ge=0, le=3, description="0: shared passives only; 1-3: that weapon set's only (the one PoB2 has active). Omit normally."),
+    ] = None,
+) -> dict[str, Any]:
+    options = {"goal": goal, "points": points, "mode": mode, "weapon_set": weapon_set}
+    return await asyncio.to_thread(respec_for_build, build, options)
 
 
 @mcp.tool(
@@ -807,8 +853,8 @@ class TradeStat(BaseModel):
             "exact stat ID like 'explicit.stat_3299347043'. The number is read where the stat has its '#'. "
             "Shorthand ('fire res 30', 'life 80') is used only when it can mean a single stat; otherwise the mod is left "
             "out and `stat_candidates` lists what it could be. "
-            "Exact lines from the Turkish client ('Maksimum cana +60') are also translated with the game's own text; "
-            "translate any other language to English PoE 2 terms first."
+            "Exact lines from the game client in another language ('Maksimum cana +60') are also translated with the game's own text; "
+            "translate anything else to English PoE 2 terms first."
         ),
     )
     min: float | None = Field(
@@ -842,7 +888,13 @@ _TRADE_LINK_DESCRIPTION = (
     "named in `unresolved`, and `stat_candidates` gives `{requested, candidates: [{id, text, type}]}`. Call again with the "
     "exact `text` (or `id`) of the candidate that is meant, or ask the user which one; do not present the link as complete "
     "while `unresolved` is not empty. "
-    "It never runs the search itself; for prices use `poe2_trade_price`. Results on the site are sorted cheapest first."
+    "It never runs the search itself; for prices use `poe2_trade_price`. Results on the site are sorted cheapest first.\n"
+    "PoB2-weighted search: give `build` and `slot` to find an upgrade for a slot of an imported PoB2 build. The installed "
+    "Path of Building 2 weighs every mod by how much it improves that build and the link ranks items by the sum (`weights`, "
+    "most helpful first); other filters such as `max_price` still apply. `link_type` is `pob2_weighted`, or `mod_filters` "
+    "when PoB2 could not weigh the slot (`weighted_unavailable` says why) and only the filters you gave are used: tell the "
+    "user which one they got. The weighted search needs a trade site login and can show items without the mods you "
+    "recommended, so give it as a second link: the main one names those mods in `stats` with `min_matches`."
 )
 
 _TRADE_PRICE_DESCRIPTION = (
@@ -879,8 +931,11 @@ _TRADE_PRICE_DESCRIPTION = (
 )
 
 
-def _trade_tool(name: str, title: str, description: str, runner: Any) -> Any:
-    """Register one trade tool. Both take the same filters, so the signature is written once."""
+def _trade_tool(name: str, title: str, description: str, runner: Any, *, weighted: bool = False) -> Any:
+    """Register one trade tool. Both take the same filters, so the signature is written once.
+
+    Only a ``weighted`` tool offers ``build`` and ``slot``.
+    """
 
     async def tool(
         category: Annotated[
@@ -901,7 +956,11 @@ def _trade_tool(name: str, title: str, description: str, runner: Any) -> Any:
         ] = None,
         stats: Annotated[
             list[TradeStat] | None,
-            Field(description="Modifier filters (all must match). Use exact mod text; see `stat_candidates` in the result when one is left out."),
+            Field(description="Modifier filters (all must match, unless `min_matches` is given). Use exact mod text; see `stat_candidates` in the result when one is left out."),
+        ] = None,
+        min_matches: Annotated[
+            int | None,
+            Field(ge=1, description="At least this many of `stats` must match instead of all. For an upgrade with 4 wanted mods use 3: few items have all."),
         ] = None,
         min_pdps: Annotated[float | None, Field(description="Minimum physical DPS (weapons).")] = None,
         max_pdps: Annotated[float | None, Field(description="Maximum physical DPS (weapons).")] = None,
@@ -941,21 +1000,37 @@ def _trade_tool(name: str, title: str, description: str, runner: Any) -> Any:
             str | None,
             Field(description="Trade league id, e.g. 'Conquerors of Wraeclast' or 'Standard' (case does not matter). Default: the current softcore league."),
         ] = None,
+        build: Annotated[
+            str | None,
+            Field(description="With `slot`: the `pob_xml_path` an import tool returned, or just its 40-character file name."),
+        ] = None,
+        slot: Annotated[
+            str | None,
+            Field(description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'."),
+        ] = None,
     ) -> dict[str, Any]:
         given = dict(locals())
         spec = {key: given[key] for key in _TRADE_SPEC_KEYS if given.get(key) is not None}
         if stats:
             spec["stats"] = [s.model_dump(exclude_none=True) if isinstance(s, TradeStat) else s for s in stats]
+        if build or slot:
+            if not (build and slot):
+                return {"error": "invalid_input", "message": "A PoB2-weighted link needs both `build` and `slot`."}
+            return await build_trade_link(_build_id(build), slot, spec, runner)
         return await runner(spec)
 
     tool.__name__ = tool.__qualname__ = name
+    if not weighted:
+        signature = inspect.signature(tool, eval_str=True)
+        kept = [p for key, p in signature.parameters.items() if key not in ("build", "slot")]
+        tool.__signature__ = signature.replace(parameters=kept)  # type: ignore[attr-defined]
     return mcp.tool(name=name, title=title, description=description, annotations=_NETWORK_READONLY)(_reports_errors(tool))
 
 
 _TRADE_SPEC_KEYS = (
     "category", "rarity", "item_name", "base_type",
     *(f"{bound}_{key}" for key in EQUIPMENT_FILTERS for bound in ("min", "max")),
-    "max_level", "min_item_level", "corrupted", "max_price", "price_currency", "status", "league",
+    "min_matches", "max_level", "min_item_level", "corrupted", "max_price", "price_currency", "status", "league",
 )
 
 
@@ -968,7 +1043,8 @@ async def _run_trade_price(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 poe2_trade_search_link = _trade_tool(
-    "poe2_trade_search_link", "Build PoE 2 Trade Search Link", _TRADE_LINK_DESCRIPTION, _run_trade_link
+    "poe2_trade_search_link", "Build PoE 2 Trade Search Link", _TRADE_LINK_DESCRIPTION, _run_trade_link,
+    weighted=True,
 )
 poe2_trade_price = _trade_tool("poe2_trade_price", "PoE 2 Trade Price Check", _TRADE_PRICE_DESCRIPTION, _run_trade_price)
 

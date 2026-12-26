@@ -718,3 +718,152 @@ def test_french_portuguese_and_japanese_items_translate_offline():
         assert text.endswith("Corrupted")
 
 
+# --- Korean client -------------------------------------------------------------------------
+# ASSEMBLED samples, not real client copies: every label, base type and mod line below is the game's
+# own Korean text (data/item_text_korean.json and ClientStrings), put together in the shape of an
+# English copy. What a Korean client prints for '(augmented)' and the mod tags is not confirmed, so
+# both the English and the Korean spelling are covered. Affix names are made up, and the armour sample
+# carries more properties (Spirit) than a real helmet, to read every label once.
+KOREAN_AND_ENGLISH = {
+    "normal": (
+        "아이템 종류: 활\n아이템 희귀도: 일반\n단궁\n--------\n물리 피해: 7-14\n치명타 명중 확률: 5.00%\n"
+        "초당 공격 횟수: 1.25\n--------\n아이템 레벨: 3\n",
+        "Item Class: Bows\nRarity: Normal\nShortbow\n--------\nPhysical Damage: 7-14\nCritical Hit Chance: 5.00%\n"
+        "Attacks per Second: 1.25\n--------\nItem Level: 3\n",
+    ),
+    "magic, two-letter base": (
+        "아이템 종류: 주얼\n아이템 희귀도: 마법\n잔혹한 루비\n--------\n아이템 레벨: 40\n--------\n물리 피해 12% 증가\n",
+        "Item Class: Jewels\nRarity: Magic\n잔혹한 Ruby\n--------\nItem Level: 40\n--------\n12% increased Physical Damage\n",
+    ),
+    "rare weapon": (
+        "아이템 종류: 활\n아이템 희귀도: 희귀\n독사의 노래\n단궁\n--------\n퀄리티: +20% (augmented)\n"
+        "물리 피해: 32-63 (augmented)\n화염 피해: 10-20 (augmented)\n치명타 명중 확률: 5.00% (augmented)\n"
+        "초당 공격 횟수: 1.45 (augmented)\n--------\n요구 사항: 레벨 65, 민첩 120\n--------\n홈: S S\n--------\n"
+        "아이템 레벨: 80\n--------\n물리 피해 5~10 추가\n물리 피해 120% 증가\n화염 피해 10~20 추가\n공격 속도 16% 증가\n정확도 +150\n",
+        "Item Class: Bows\nRarity: Rare\n독사의 노래\nShortbow\n--------\nQuality: +20% (augmented)\n"
+        "Physical Damage: 32-63 (augmented)\nFire Damage: 10-20 (augmented)\nCritical Hit Chance: 5.00% (augmented)\n"
+        "Attacks per Second: 1.45 (augmented)\n--------\nRequires: Level 65, Dex 120\n--------\nSockets: S S\n--------\n"
+        "Item Level: 80\n--------\nAdds 5 to 10 Physical Damage\n120% increased Physical Damage\nAdds 10 to 20 Fire Damage\n"
+        "16% increased Attack Speed\n+150 to Accuracy Rating\n",
+    ),
+    "unique": (
+        "아이템 종류: 투구\n아이템 희귀도: 고유\n금테\n펠트 모자\n--------\n회피: 45 (augmented)\n--------\n"
+        "아이템 레벨: 30\n--------\n모든 원소 저항 +35%\n발견하는 아이템 희귀도 20% 증가\n--------\n왕은 결코 잊지 않는다.\n",
+        "Item Class: Helmets\nRarity: Unique\nGoldrim\nFelt Cap\n--------\nEvasion Rating: 45 (augmented)\n--------\n"
+        "Item Level: 30\n--------\n+35% to all Elemental Resistances\n20% increased Rarity of Items found\n--------\n"
+        "왕은 결코 잊지 않는다.\n",
+    ),
+    "armour, Korean tags, corrupted": (
+        "아이템 종류: 투구\n아이템 희귀도: 희귀\n폭풍의 왕관\n챙 헬름\n--------\n방어도: 1,240 (augmented)\n"
+        "회피: 85\n에너지 보호막: 96\n정신력: 30\n--------\n요구사항:\n레벨: 45\n힘: 60\n--------\n홈: S S\n--------\n"
+        "아이템 레벨: 78\n--------\n화염 저항 +12% (룬)\n--------\n마나 최대치 +31 (고정 속성)\n--------\n"
+        "생명력 최대치 +85 (제작된)\n냉기 저항 +32% (분열된) — 변경이 불가능한 값\n카오스 저항 +23% (훼손된)\n"
+        "이동 속도 10% 증가 (인챈트)\n--------\n타락\n",
+        "Item Class: Helmets\nRarity: Rare\n폭풍의 왕관\nBrimmed Helm\n--------\nArmour: 1,240 (augmented)\n"
+        "Evasion Rating: 85\nEnergy Shield: 96\nSpirit: 30\n--------\nRequirements:\nLevel: 45\nStr: 60\n--------\n"
+        "Sockets: S S\n--------\nItem Level: 78\n--------\n+12% to Fire Resistance (rune)\n--------\n"
+        "+31 to maximum Mana (implicit)\n--------\n+85 to maximum Life (crafted)\n"
+        "+32% to Cold Resistance (fractured) — Unscalable Value\n+23% to Chaos Resistance (desecrated)\n"
+        "10% increased Movement Speed (enchant)\n--------\nCorrupted\n",
+    ),
+    "ring, English tags, twice corrupted": (
+        "아이템 종류: 반지\n아이템 희귀도: 희귀\n독사 고리\n루비 반지\n--------\n아이템 레벨: 79\n--------\n"
+        "화염 저항 +25% (implicit)\n--------\n번개 저항 +18% (rune)\n생명력 최대치 +60 (crafted)\n--------\n두 번 타락\n",
+        "Item Class: Rings\nRarity: Rare\n독사 고리\nRuby Ring\n--------\nItem Level: 79\n--------\n"
+        "+25% to Fire Resistance (implicit)\n--------\n+18% to Lightning Resistance (rune)\n"
+        "+60 to maximum Life (crafted)\n--------\nTwice Corrupted\n",
+    ),
+    "unidentified": (
+        "아이템 종류: 반지\n아이템 희귀도: 희귀\n루비 반지\n--------\n아이템 레벨: 80\n--------\n미확인\n",
+        "Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\nItem Level: 80\n--------\nUnidentified\n",
+    ),
+    # Tier headers exactly as the Korean ClientStrings build them: the '레벨' forms have no space before '('
+    "advanced copy": (
+        "아이템 종류: 투구\n아이템 희귀도: 희귀\n폭풍의 왕관\n챙 헬름\n--------\n방어도: 240 (augmented)\n--------\n"
+        "아이템 레벨: 78\n--------\n{ 고정 속성 부여 — 마나 }\n마나 최대치 +31(25-34)\n--------\n"
+        '{ 접두어 속성 부여 "건장한" (등급: 3) — 생명력 }\n생명력 최대치 +85(80-90)\n'
+        '{ 제작된 접두어 속성 부여 "강화된"(등급: 2, 레벨: 40) — 방어도 }\n방어도 17(15-26)% 증가\n'
+        '{ 분열된 접미어 속성 부여 "빙하"(단계: 1, 레벨: 55) — 냉기, 저항 }\n냉기 저항 +32(30-35)% — 변경이 불가능한 값\n'
+        '{ 훼손된 접미어 속성 부여 "공허" (단계: 4) — 카오스, 저항 }\n카오스 저항 +23(20-23)%\n'
+        "{ 타락 향상 }\n화염 저항 +12(10-15)%\n{ 향상 }\n힘 +9(5-10)\n",
+        "Item Class: Helmets\nRarity: Rare\n폭풍의 왕관\nBrimmed Helm\n--------\nArmour: 240 (augmented)\n--------\n"
+        "Item Level: 78\n--------\n+31(25-34) to maximum Mana\n--------\n+85(80-90) to maximum Life\n"
+        "17(15-26)% increased Armour\n+32(30-35)% to Cold Resistance — Unscalable Value\n"
+        "+23(20-23)% to Chaos Resistance\n+12(10-15)% to Fire Resistance\n+9(5-10) to Strength\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", KOREAN_AND_ENGLISH)
+def test_korean_item_becomes_its_english_twin(name):
+    from app.item_compare import apply_english_metrics
+    from app.item_parser import parse_poe2_items
+    from app.item_translate import detect_language, translate_item_offline
+
+    korean, english = KOREAN_AND_ENGLISH[name]
+    assert detect_language(korean) == "korean"
+    out = translate_item_offline(korean)
+    assert out.get("text") == english.strip(), out
+    assert out["source"] == "game data"
+    # Same numbers as the English copy: DPS, defences, resistances, life
+    (item,), (twin,) = parse_poe2_items(korean), parse_poe2_items(english)
+    apply_english_metrics(item, out["text"])
+    for key in ("item_class", "rarity", "base_type", "item_level", "quality", "sockets",
+                "properties", "dps", "defences", "resistances", "highlights", "rune_mods"):
+        assert item.get(key) == twin.get(key), key
+
+
+def test_korean_base_type_is_matched_as_a_whole_word():
+    """Korean puts spaces between words; two-letter gem names ('지진', '파괴') also start other words."""
+    from app.item_text_table import load_table
+
+    table = load_table("korean")
+    assert table.header_name("잔혹한 단궁") == ("잔혹한 Shortbow", True)
+    assert table.header_name("힘의 대검") == ("힘의 Greatsword", True)
+    assert table.header_name("지진의 루비") == ("지진의 Ruby", True)
+    assert table.header_name("파괴자의 루비 반지") == ("파괴자의 Ruby Ring", True)
+    assert table.header_name("파괴자들") == ("파괴자들", False)
+
+
+def test_korean_rare_name_keeps_its_own_words():
+    """'절망' is also the gem Despair; the name line above the base type is free text."""
+    from app.item_translate import translate_item_offline
+
+    korean, _ = KOREAN_AND_ENGLISH["unidentified"]
+    out = translate_item_offline(korean.replace("루비 반지", "절망 고리\n루비 반지"))
+    assert "Rarity: Rare\n절망 고리\nRuby Ring\n" in out["text"]
+
+
+def test_korean_values_are_not_split_into_label_syllables():
+    """'과' (Family), '속' (Group) and '종' (Genus) are labels, but inside a word they mean nothing."""
+    from app.item_text_table import load_table
+
+    table = load_table("korean")
+    assert table.words_in("레벨65, 힘50") == "Level65, Str50"
+    assert table.words_in("힘과 65") is None
+
+
+@pytest.mark.parametrize("tag", ["어떤말", "강화됨"])
+def test_unknown_word_after_a_property_value_does_not_block_the_item(tag):
+    from app.item_translate import translate_item_offline
+
+    korean, english = KOREAN_AND_ENGLISH["rare weapon"]
+    out = translate_item_offline(korean.replace("augmented", tag))
+    assert out["ok"] is True, out
+    assert out["text"] == english.replace(" (augmented)", "").strip()
+
+    # Only a tag right after the number is dropped: other unknown text is still reported
+    for line in ("물리 피해: 32-63 어떤말", "물리 피해: 어떤말", "메모: 5 (어떤말)", "원소 피해: 5-9 (어떤말)"):
+        bad = translate_item_offline(korean.replace("물리 피해: 32-63 (augmented)", line))
+        assert bad["ok"] is False and bad["unknown"] == [line]
+
+
+def test_korean_reverse_table_localizes_tooltips():
+    from app.item_text_table import load_gem_table, load_passive_table, load_reverse_table
+
+    rev = load_reverse_table("ko")
+    assert rev is not None
+    assert rev.localize_name("Shortbow") == "단궁"
+    assert rev.localize_stat("+42 to maximum Life") == "생명력 최대치 +42"
+    assert load_passive_table("ko").fallback is rev
+    assert load_gem_table("ko").fallback is rev

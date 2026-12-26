@@ -129,7 +129,7 @@ class PassiveTreeEngine:
         node = self.nodes.get(nid)
         if not node:
             return False
-        if node.get("isOnlyImage") or node.get("ascendancyName"):
+        if node.get("isOnlyImage") or node.get("ascendancyName") or node.get("isQuestReward"):
             return False
         return True
 
@@ -144,6 +144,8 @@ class PassiveTreeEngine:
             return "jewel_socket"
         if node.get("classesStart"):
             return "class_start"
+        if node.get("isQuestReward"):
+            return "quest_reward"
         return "small"
 
     def resolve_start_id(self, start_name: str) -> tuple[str | None, str]:
@@ -637,7 +639,7 @@ class PassiveTreeEngine:
             if kind == "ascendancy":
                 if not node.get("isAscendancyStart"):  # the ascendancy's own start node is free too
                     ascendancy_points += 1
-            else:
+            elif kind != "quest_reward":  # given by a quest, costs no point
                 passive_points += 1
             stats = [str(st) for st in (node.get("stats") or [])]
             if nid in chosen:

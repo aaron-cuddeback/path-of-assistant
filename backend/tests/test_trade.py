@@ -188,6 +188,15 @@ def test_resolve_stat_fuzzy_pseudo_and_ids():
     assert "error" in resolve_stat("completely unknown modifier", DATA["stats"])
 
 
+@pytest.mark.parametrize("item_class, category", [
+    ("Staves", "weapon.staff"), ("Quarterstaves", "weapon.warstaff"), ("Foci", "armour.focus"),
+])
+def test_resolve_category_knows_the_games_irregular_plurals(item_class, category):
+    """The item class line of a Ctrl+C copy."""
+    filters = [{"filters": [{"id": "category", "option": {"options": [{"id": category, "text": "x"}]}}]}]
+    assert resolve_category(item_class, filters) == category
+
+
 def test_resolve_category_and_items():
     assert resolve_category("two hand sword", DATA["filters"]) == "weapon.twosword"
     assert resolve_category("Two-Handed Sword", DATA["filters"]) == "weapon.twosword"
@@ -330,10 +339,10 @@ def test_turkish_unique_and_category_names():
 
 def test_unmatched_filters_are_listed_as_unresolved():
     out = build_trade_query(
-        {"category": "кольцо", "item_name": "Nope", "stats": ["+60 zu maximalem Leben", "+60 to maximum Life"]},
+        {"category": "кольцо", "item_name": "Nope", "stats": ["+60 do maksymalnego życia", "+60 to maximum Life"]},
         DATA,
     )
-    assert out["unresolved"] == ["item_name: Nope", "category: кольцо", "stat: +60 zu maximalem Leben"]
+    assert out["unresolved"] == ["item_name: Nope", "category: кольцо", "stat: +60 do maksymalnego życia"]
     assert len(out["resolved_stats"]) == 1
 
 
@@ -379,6 +388,12 @@ def test_spanish_game_names_and_mods_translate():
     assert translate_game_name("デュアルストリングボウ", "item") == "Dualstring Bow"
     assert translate_game_mod("最大ライフ +60") == "+60 to maximum Life"
     assert translate_game_mod("火耐性 ＋30％") == "+30% to Fire Resistance"
+    # Korean
+    assert translate_game_name("투구", "category") == "Helmets"
+    assert translate_game_name("반지", "category") == "Rings"
+    assert translate_game_name("단궁", "item") == "Shortbow"
+    assert translate_game_mod("생명력 최대치 +60") == "+60 to maximum Life"
+    assert translate_game_mod("화염 저항 ＋30％") == "+30% to Fire Resistance"
 
     out = build_trade_query(
         {

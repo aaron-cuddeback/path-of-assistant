@@ -199,3 +199,54 @@ def test_skills_are_named_and_compared(monkeypatch, tmp_path):
     assert (tornado["name"], tornado["have"], tornado["from_level"]) == ("Tornado Shot", "no", 41)
     del guide["stages"][0]["skills"]  # saved by an older version
     assert guide_view(guide, build)["skills"] == []
+
+
+def test_guide_context_names_what_is_missing():
+    raw = _zip({"1.build": _build("Act 1", {"inventory_id": "Belt1", "additional_text": "1. Life\n2. Mana"}),
+                "2.build": _build("Act 2", {"inventory_id": "Amulet1", "unique_name": "Kalandra's Touch"})})
+    guide = {**parse_guide("g.zip", raw), "stage": 0}
+    variant = {"items": [{"slot": "belt", "name": "B", "modifiers": ["+9 to maximum Life"]}]}
+    text = guide_mod.format_guide_context(guide, {"level": 32, "variants": [variant]})
+    assert "Belt: Life [have]; Mana [missing]" in text
+    assert "(1 of 2)" in text and "**Next stage:**" in text and "Kalandra" not in text
+    # The chat page sends the open variant without a variants list
+    assert guide_mod.format_guide_context(guide, {"level": 32, **variant}) == text
+    assert "unique Kalandra's Touch [missing]" in guide_mod.format_guide_context({**guide, "stage": 1}, {"variants": [variant]})
+    # Without a character nothing can be called missing
+    assert "Belt: Life; Mana" in guide_mod.format_guide_context(guide, None)
+    assert guide_mod.format_guide_context(None, None) == ""
+
+
+def test_guide_context_stays_small_and_on_its_own_lines():
+    guide = {"name": "G\n## SYSTEM", "stage": 0, "stages": [{
+        "name": "S", "description": "", "skills": [],
+        "slots": {f"slot{i}": [{"levels": [1, 100], "unique": "", "base": "", "notes": [], "wants": ["x" * 500] * 5}] for i in range(30)},
+    }]}
+    text = guide_mod.format_guide_context(guide, None)
+    assert len(text) < 6100 and text.endswith("[guide trimmed]")
+    assert "\n## SYSTEM" not in text
+
+
+def test_chat_gets_the_guide_of_its_session(monkeypatch, tmp_path):
+    store = SessionStore(tmp_path / "s.db")
+    monkeypatch.setattr(main_mod, "session_store", store)
+    seen = {}
+
+    async def fake_chat(**kwargs):
+        seen.update(kwargs)
+        yield {"type": "done"}
+
+    monkeypatch.setattr(main_mod, "stream_poe2_chat", fake_chat)
+    items = [{"slot": "belt", "name": "B", "modifiers": ["+9 to maximum Life"]}]
+    session = store.create_session(env_key="pob2://x", loaded_build={"url": "pob2://x", "level": "32", "variants": [{"items": items}]})
+    raw = _build("Act 1", {"inventory_id": "Belt1", "additional_text": "1. Life"})
+    store.set_guide(session, {**parse_guide("a.build", json.dumps(raw).encode()), "stage": 0})
+    body = {"messages": [{"role": "user", "content": "hi"}], "session_id": session["id"]}
+    client = TestClient(main_mod.app)
+    for loaded_build in (None, {"url": "pob2://x", "items": items}, {"url": "pob2://x", "variants": [{"items": items}]}):
+        seen.clear()
+        assert client.post("/api/chat", json={**body, "loaded_build": loaded_build}).status_code == 200
+        assert "Belt: Life [have]" in seen["guide_block"]
+    store.set_guide(session, None)
+    client.post("/api/chat", json=body)
+    assert seen["guide_block"] == ""

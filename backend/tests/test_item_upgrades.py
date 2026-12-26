@@ -98,6 +98,7 @@ def test_trade_search_asks_for_the_lowest_roll():
     mods = [_mod("Prefix", 1, "A", "Adds (6-9) to (11-16) Physical Damage"), _mod("Suffix", 1, "B", "+(16-20)% to Fire Resistance")]
     spec = trade_spec("Bow", mods, 32)
     assert spec["category"] == "Bow" and spec["max_level"] == 32
+    assert spec["min_matches"] == 3 and spec["roll_share"] == 0.8
     assert spec["stats"] == [{"text": "Adds 6 to 11 Physical Damage", "min": 8.5}, {"text": "+16% to Fire Resistance"}]
 
 
@@ -137,3 +138,23 @@ def test_only_trade_links_open_in_the_default_browser(monkeypatch):
         assert client.post("/api/open-trade-link", json={"url": bad}).status_code == 400
     assert client.post("/api/open-trade-link", json={"url": good}, headers={"Origin": "https://evil.test"}).status_code == 403
     assert opened == [good]
+
+
+def test_a_resistance_the_build_ignores_is_worth_nothing():
+    # Chaos Inoculation and Doryani's Prototype
+    base = {**BASE, "ChaosResist": -60, "LightningResist": -181, "IgnoredResists": ["LightningResist", "ChaosResist"]}
+    assert score(base, {**base, "ChaosResist": 20, "LightningResist": -84}, "CombinedDPS") == 0
+    assert score(base, {**base, "FireResist": 20}, "CombinedDPS") == 3.0
+    # Replacing the item with the effect costs what the missing resistance is worth
+    without = {**base, "IgnoredResists": ["ChaosResist"]}
+    assert round(score(base, without, "CombinedDPS"), 1) == round(-(75 + 181) * 0.3, 1)
+
+
+def test_an_ignored_resistance_is_neither_suggested_nor_listed():
+    def pob(slot, variants):
+        return [{**stats, "IgnoredResists": ["FireResist"]} for stats in _fake_pob(slot, variants)]
+
+    audit = {**_audit(20), "base": {**BASE, "IgnoredResists": ["FireResist"]}}
+    upgrade = find_upgrades(audit, pob)[0]
+    assert [m["lines"][0] for m in upgrade["mods"]] == ["(10-20)% increased Damage", "+(10-20) to maximum Life"]
+    assert "Fire res" not in [row["label"] for row in upgrade["compare"]]

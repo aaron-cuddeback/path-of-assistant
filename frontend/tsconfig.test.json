@@ -15,6 +15,8 @@
     "src/lib/auth.ts",
     "src/lib/sse.ts",
     "src/lib/api.ts",
+    "src/lib/messages.ts",
+    "src/lib/translate.ts",
     "tests/**/*.ts"
   ]
 }

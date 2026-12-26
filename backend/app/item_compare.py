@@ -4,10 +4,10 @@ import re
 from typing import Any
 
 from app.item_parser import (
-    CONDITIONAL_MOD_PREFIXES,
     HIGHLIGHT_PATTERNS,
     NOT_AN_ITEM_MESSAGE,
-    RES_PATTERNS,
+    UNCOUNTED_MOD_PREFIXES,
+    add_mod_resistances,
     looks_like_item_copy,
     parse_poe2_items,
     parse_single_item,
@@ -325,26 +325,16 @@ def _extract_metrics_from_equipped(equipped: dict[str, Any]) -> dict[str, Any]:
     highlights: dict[str, int] = {}
 
     for mod in mods:
-        if mod.startswith(CONDITIONAL_MOD_PREFIXES):
-            continue  # a rune's Bonded stat: only PoB2 knows whether the character benefits
-        all_ele = RES_PATTERNS["all_elemental"].search(mod)
-        if all_ele:
-            val = int(all_ele.group(1) or all_ele.group(2))
-            res_totals["fire"] += val
-            res_totals["cold"] += val
-            res_totals["lightning"] += val
-
-        for elem in ("fire", "cold", "lightning", "chaos"):
-            m = RES_PATTERNS[elem].search(mod)
-            if m:
-                res_totals[elem] += int(m.group(1) or m.group(2))
+        if mod.startswith(UNCOUNTED_MOD_PREFIXES):
+            continue  # a rune's Bonded stat (only PoB2 knows whether it works) or a minion's stat
+        add_mod_resistances(mod, res_totals)
 
         for stat_key, pat in HIGHLIGHT_PATTERNS.items():
             m = pat.search(mod)
             if m:
                 highlights[stat_key] = highlights.get(stat_key, 0) + int(m.group(1))
 
-    non_zero_res = {k: v for k, v in res_totals.items() if v > 0}
+    non_zero_res = {k: v for k, v in res_totals.items() if v}
     if non_zero_res:
         non_zero_res["total_elemental_res"] = (
             res_totals["fire"] + res_totals["cold"] + res_totals["lightning"]
@@ -530,6 +520,19 @@ def _paperdoll_slot_in_use(pob_slot: Any) -> str | None:
     return _POB_TO_PAPERDOLL.get(re.sub(r"^(Weapon \d)(?: Swap| Set 3)$", r"\1", str(pob_slot)))
 
 
+# The attribute lines under "Requirements:" of a copied item, which PoB2 reports as unread mods
+_REQUIREMENT_LINE_RE = re.compile(r"^(?:Str|Dex|Int|Level): \d+\b")
+
+
+# A smaller gap than this between the DPS with and without Barrage is not worth a second number
+BARRAGE_MIN_SHARE = 0.02
+
+
+def barrage_matters(dps: float | None, without: float | None) -> bool:
+    """Whether ``without`` (the DPS with Barrage off) is a real number clearly below ``dps``."""
+    return bool(dps and without and without < dps * (1 - BARRAGE_MIN_SHARE))
+
+
 def character_impact_from_pob(
     pob_calc: dict[str, Any] | None, matched_slot: str | None
 ) -> dict[str, Any] | None:
@@ -564,15 +567,21 @@ def character_impact_from_pob(
         "pob_slot": chosen.get("slot"),
         "slot": matched_slot,
         "dps_stat": dps_stat,
-        "dps_label": "Full DPS" if dps_stat == "FullDPS" else "Combined DPS",
+        "dps_label": {"FullDPS": "Full DPS", "MinionDPS": "Minion DPS"}.get(dps_stat, "Combined DPS"),
         "dps_before": round(dps_before, 1) if dps_before is not None else None,
         "dps_after": round(dps_after, 1) if dps_after is not None else None,
         "dps_pct": None,
         # Mod lines PoB2 could not read: they are left out of the numbers above
-        "unsupported": [str(x) for x in (pob_calc.get("unsupported") or []) if x],
+        "unsupported": [str(x) for x in (pob_calc.get("unsupported") or []) if x and not _REQUIREMENT_LINE_RE.match(str(x))],
     }
     if dps_before and dps_after is not None and dps_before > 0:
         impact["dps_pct"] = round((dps_after - dps_before) / dps_before * 100.0, 1)
+    # PoB2's DPS counts Barrage on every shot; these are the shots it does not empower
+    off = pob_calc.get("without_barrage") or {}
+    off_before, off_after = off.get("before"), (off.get("after") or {}).get(chosen.get("slot"))
+    if off_after is not None and (barrage_matters(dps_before, off_before) or barrage_matters(dps_after, off_after)):
+        impact["dps_before_without_barrage"] = round(float(off_before or 0), 1)
+        impact["dps_after_without_barrage"] = round(float(off_after), 1)
 
     for key, label in (("Life", "life"), ("EnergyShield", "energy_shield"), ("TotalEHP", "ehp")):
         b, a = _num(base, key), _num(after, key)

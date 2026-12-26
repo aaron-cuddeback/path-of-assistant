@@ -41,6 +41,7 @@ function GemHoverCard({
   localizedFallback: string;
   box: DOMRect;
 }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState({ left: box.right + 10, top: box.top });
 
@@ -77,7 +78,7 @@ function GemHoverCard({
         </div>
         {detail && (
           <span className="shrink-0 rounded bg-[#1e130b] px-1.5 py-0.5 text-[9px] uppercase text-[#e2b66d]">
-            {detail.support ? "Support" : "Skill"}
+            {t(detail.support ? "skills.support" : "skills.skill")}
           </span>
         )}
       </div>
@@ -128,7 +129,7 @@ function GuideSkills({
             <div key={i}>
               <div
                 className="flex items-center gap-2 font-semibold text-[#f3e8dc]"
-                title={HAVE[skill.have].label}
+                title={t(HAVE[skill.have].label)}
               >
                 {HAVE[skill.have].icon}
                 <span>
@@ -147,11 +148,7 @@ function GuideSkills({
                   <div
                     key={j}
                     className="ml-5 mt-0.5 flex items-center gap-2 text-[#cfc3bc]"
-                    title={
-                      support.have === "partly"
-                        ? "You use another tier of this gem"
-                        : HAVE[support.have].label
-                    }
+                    title={t(support.have === "partly" ? "have.other_tier" : HAVE[support.have].label)}
                   >
                     {HAVE[support.have].icon}
                     <span>
@@ -178,7 +175,7 @@ export default function SkillsGrid({
   gemRequirements,
   onSelectElement,
 }: SkillsGridProps) {
-  const { lang, t } = useI18n();
+  const { lang, t, ts } = useI18n();
   const [guideSkills, setGuideSkills] = useState<GuideSkill[]>([]);
   const [gemDetails, setGemDetails] = useState<Record<string, GemDetail>>({});
   const [hoveredGem, setHoveredGem] = useState<{
@@ -246,15 +243,15 @@ export default function SkillsGrid({
             <div className="flex items-center gap-2">
               <span className="text-[#9c8985]">{t("skills.requirements")}</span>
               <span className="font-semibold text-[#e05b5b]">
-                Str {gemRequirements.str ?? 0}
+                {ts("Strength")} {gemRequirements.str ?? 0}
               </span>
               <span className="text-[#5a2c30]">•</span>
               <span className="font-semibold text-[#69c97a]">
-                Dex {gemRequirements.dex ?? 0}
+                {ts("Dexterity")} {gemRequirements.dex ?? 0}
               </span>
               <span className="text-[#5a2c30]">•</span>
               <span className="font-semibold text-[#7b9cf5]">
-                Int {gemRequirements.int ?? 0}
+                {ts("Intelligence")} {gemRequirements.int ?? 0}
               </span>
             </div>
           )}
@@ -314,8 +311,7 @@ export default function SkillsGrid({
                     <div className="truncate text-[10px] text-[#8a7672]">({skill.name})</div>
                   )}
                   <div className="text-[11px] text-[#9c8985]">
-                    {skill.supports.length}{" "}
-                    {skill.supports.length === 1 ? "support gem" : "support gems"}
+                    {t("skills.supports", { n: skill.supports.length })}
                   </div>
                 </div>
                 <GripVertical className="h-4 w-4 text-[#6e5557] opacity-40 group-hover:opacity-100" />
@@ -324,7 +320,7 @@ export default function SkillsGrid({
               {/* Linked Support Gems */}
               <div className="space-y-2 p-3">
                 {skill.supports.length === 0 ? (
-                  <div className="py-1 text-xs text-[#6e5a57]">No linked support gems</div>
+                  <div className="py-1 text-xs text-[#6e5a57]">{t("skills.no_supports")}</div>
                 ) : (
                   skill.supports.map((sub) => {
                     const lSub = gemDetails[sub.name]?.localized_name || locName(sub.name);

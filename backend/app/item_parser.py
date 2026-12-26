@@ -21,25 +21,41 @@ _THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 # The first header line of an item copy in any client language: 'Item Class: Rings', 'Rarity: Rare'
 _HEADER_LABEL_RE = re.compile(r"^[^\s:：{}\[\]\"'<>=/\\][^:：{}\[\]\"<>=/\\]{0,40}[:：]\s*\S")
 
+
+def _signed_res_pattern(english: str, turkish: str) -> re.Pattern[str]:
+    """A gain anywhere in the mod, or a loss that starts it.
+
+    'Enemies Frozen by you have -8% to Cold Resistance' is a loss too, but not the character's.
+    """
+    return re.compile(
+        rf"(?:(\+\d+|^-\d+)% to {english}|{turkish} %\+?(\d+)|^{turkish} %(-\d+))", re.IGNORECASE
+    )
+
+
+def _res_pattern(english: str, turkish: str) -> re.Pattern[str]:
+    """One resistance, alone or as either half of a mod with two: '+17% to Cold and Chaos Resistances'."""
+    return _signed_res_pattern(
+        rf"(?:\w+ and )?{english}(?: and \w+)? Resistance",
+        rf"{turkish}(?: ve \w+)? Diren(?:cine|çlerine)",
+    )
+
+
 RES_PATTERNS = {
-    "fire": re.compile(
-        r"(?:\+(\d+)% to Fire Resistance|Ateş Direncine %\+?(\d+))", re.IGNORECASE
-    ),
-    "cold": re.compile(
-        r"(?:\+(\d+)% to Cold Resistance|Soğuk Direncine %\+?(\d+))", re.IGNORECASE
-    ),
-    "lightning": re.compile(
-        r"(?:\+(\d+)% to Lightning Resistance|Yıldırım Direncine %\+?(\d+))",
-        re.IGNORECASE,
-    ),
-    "chaos": re.compile(
-        r"(?:\+(\d+)% to Chaos Resistance|Kaos Direncine %\+?(\d+))", re.IGNORECASE
-    ),
-    "all_elemental": re.compile(
-        r"(?:\+(\d+)% to all Elemental Resistances|Tüm Elemental Dirençlere %\+?(\d+))",
-        re.IGNORECASE,
-    ),
+    "fire": _res_pattern("Fire", "Ateş"),
+    "cold": _res_pattern("Cold", "Soğuk"),
+    "lightning": _res_pattern("Lightning", "Yıldırım"),
+    "chaos": _res_pattern("Chaos", "Kaos"),
+    "all_elemental": _signed_res_pattern("all Elemental Resistances", "Tüm Elemental Dirençlere"),
 }
+
+
+def add_mod_resistances(mod: str, totals: dict[str, int]) -> None:
+    """Add what one mod gives or takes to ``totals`` (fire, cold, lightning, chaos)."""
+    for key, pattern in RES_PATTERNS.items():
+        m = pattern.search(mod)
+        if m:
+            for elem in ("fire", "cold", "lightning") if key == "all_elemental" else (key,):
+                totals[elem] += int(m.group(m.lastindex))
 
 ITEM_CLASS_PREFIXES = (
     "Item Class:",
@@ -52,6 +68,7 @@ ITEM_CLASS_PREFIXES = (
     "物品種類：",
     "アイテムクラス:",
     "アイテムクラス：",
+    "아이템 종류:",
 )
 RARITY_PREFIXES = (
     "Rarity:",
@@ -66,6 +83,7 @@ RARITY_PREFIXES = (
     "稀有度：",
     "レアリティ:",
     "レアリティ：",
+    "아이템 희귀도:",
 )
 
 RARITY_NORMALIZE = {
@@ -98,6 +116,12 @@ RARITY_NORMALIZE = {
     "ユニーク": "Unique",
     "カレンシー": "Currency",
     "ジェム": "Gem",
+    "일반": "Normal",
+    "마법": "Magic",
+    "희귀": "Rare",
+    "고유": "Unique",
+    "화폐": "Currency",
+    "젬": "Gem",
 }
 
 DEFENCE_PREFIX_MAP = {
@@ -108,14 +132,19 @@ DEFENCE_PREFIX_MAP = {
     "Kaçınma:": "evasion_rating",
     "Energy Shield:": "energy_shield",
     "Enerji Kalkanı:": "energy_shield",
-    "Block Chance:": "block_chance",
+    "Block chance:": "block_chance",
     "Blok Şansı:": "block_chance",
     "Spirit:": "spirit",
     "Ruh:": "spirit",
 }
 
-# Mod lines that only apply under a condition the item text does not show
-CONDITIONAL_MOD_PREFIXES = ("Bonded:",)
+# Mod lines that are listed but not added to the character's own stats
+UNCOUNTED_MOD_PREFIXES = (
+    # Only applies under a condition the item text does not show
+    "Bonded:",
+    # The stat goes to someone else. 'You and Allies in your Presence have ...' is the character's too.
+    "Minions ", "Minyonlar ", "Allies ", "Companions ", "Totems ", "Raised Zombies ", "Enemies ",
+)
 
 HIGHLIGHT_PATTERNS = {
     "max_life": re.compile(r"\+(\d+) to maximum Life", re.IGNORECASE),
@@ -211,7 +240,7 @@ def looks_like_item_copy(text: str) -> bool:
 
     * a known Item Class label on its first line, or a known Rarity label on its first or second
       line (English, Turkish; Rarity only: German, French, Spanish, Portuguese, Russian), or
-    * for a client language without known labels (Korean, Japanese, Thai, Chinese): exactly the game's
+    * for a client language without known labels (such as Thai): exactly the game's
       shape, two 'Label: value' lines and one or two name lines, followed by at least two
       separators and a 'Label: number' line such as the item level.
     """
@@ -435,28 +464,18 @@ def parse_single_item(raw_text: str) -> dict[str, Any]:
             cleaned_rune = re.sub(r"\s*\((?:rune|r[uü]n)\)\s*$", "", mod, flags=re.IGNORECASE).strip()
             if cleaned_rune:
                 rune_mods.append(cleaned_rune)
-        if mod.startswith(CONDITIONAL_MOD_PREFIXES):
+        if mod.startswith(UNCOUNTED_MOD_PREFIXES):
             # 'Bonded: +40 to maximum Life (rune)': a rune's Bonded stat only works with the passive
             # that grants Bonded modifiers, so it is listed but not counted. PoB2 knows the character.
             continue
-        all_ele_match = RES_PATTERNS["all_elemental"].search(mod)
-        if all_ele_match:
-            val = int(all_ele_match.group(1) or all_ele_match.group(2))
-            res_totals["fire"] += val
-            res_totals["cold"] += val
-            res_totals["lightning"] += val
-
-        for elem in ("fire", "cold", "lightning", "chaos"):
-            m = RES_PATTERNS[elem].search(mod)
-            if m:
-                res_totals[elem] += int(m.group(1) or m.group(2))
+        add_mod_resistances(mod, res_totals)
 
         for stat_key, pattern in HIGHLIGHT_PATTERNS.items():
             m = pattern.search(mod)
             if m:
                 highlights[stat_key] = highlights.get(stat_key, 0) + int(m.group(1))
 
-    non_zero_res = {k: v for k, v in res_totals.items() if v > 0}
+    non_zero_res = {k: v for k, v in res_totals.items() if v}
     if non_zero_res:
         non_zero_res["total_elemental_res"] = (
             res_totals["fire"] + res_totals["cold"] + res_totals["lightning"]
