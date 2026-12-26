@@ -621,3 +621,564 @@ def test_unexpected_spawn_exception_cleans_up_and_triggers_backoff(monkeypatch, 
         assert killed == ["kill"]
         assert waited == [2]
 
+
+def _setup_fake_spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, stdout_text: str = "") -> dict[str, list[object]]:
+    import io
+
+    import app.pob_engine as engine_mod
+
+    state: dict[str, list[object]] = {"killed": [], "waited": [], "created_dirs": [], "closed_jobs": []}
+
+    class FakeSpec:
+        cmd = ["python", "worker.py"]
+        env: dict[str, str] = {}
+        creationflags = 0
+        preexec_fn = None
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+            self.stdout = io.StringIO(stdout_text)
+            self.stderr = io.StringIO("")
+            self.stdin = io.StringIO()
+
+        def poll(self) -> int | None:
+            return None if self.alive else -9
+
+        def kill(self) -> None:
+            state["killed"].append("kill")
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            state["waited"].append(timeout)
+            return -9
+
+    orig_mkdtemp = engine_mod.tempfile.mkdtemp
+
+    def track_mkdtemp(*args: object, **kwargs: object) -> str:
+        d = Path(orig_mkdtemp(*args, **kwargs))
+        state["created_dirs"].append(d)
+        return str(d)
+
+    monkeypatch.setattr(engine_mod.tempfile, "mkdtemp", track_mkdtemp)
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", lambda _exe, _args: FakeSpec())
+    monkeypatch.setattr(engine_mod.subprocess, "Popen", lambda *_a, **_k: FakeProc())
+    monkeypatch.setattr(engine_mod, "attach_windows_job_object", lambda _proc: 42)
+    monkeypatch.setattr(engine_mod, "close_windows_job_object", lambda handle: state["closed_jobs"].append(handle))
+    return state
+
+
+@pytest.mark.parametrize("fail_stage", ["attach_job", "boot_read"])
+def test_keyboard_interrupt_during_start_cleans_up_without_backoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fail_stage: str
+) -> None:
+    import app.pob_engine as engine_mod
+
+    state = _setup_fake_spawn(monkeypatch, tmp_path)
+    engine = PobEngine()
+
+    if fail_stage == "attach_job":
+        def interrupt_job(_proc: object) -> int | None:
+            raise KeyboardInterrupt("ctrl-c")
+
+        monkeypatch.setattr(engine_mod, "attach_windows_job_object", interrupt_job)
+        expected_closed = [None]
+    else:
+        def interrupt_read(_timeout: float) -> dict[str, object]:
+            raise KeyboardInterrupt("ctrl-c")
+
+        monkeypatch.setattr(engine, "_read_json", interrupt_read)
+        expected_closed = [42]
+
+    with pytest.raises(KeyboardInterrupt):
+        engine._ensure_started()
+
+    assert engine.paused_for_s() == 0.0
+    assert engine.last_error == ""
+    assert engine.last_error_kind == ""
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert state["closed_jobs"] == expected_closed
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_invalid_json_during_boot_raises_pob_engine_error_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path, stdout_text="{not valid json\n")
+    engine = PobEngine()
+
+    with pytest.raises(engine_mod.PobEngineError, match="invalid JSON"):
+        engine._ensure_started()
+
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    assert engine.last_error_kind == "engine"
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._user_dir is None
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert state["closed_jobs"] == [42]
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_cleanup_continues_when_terminate_proc_raises_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path)
+    engine = PobEngine()
+    terminate_calls: list[object] = []
+
+    def fail_terminate(proc: object) -> None:
+        terminate_calls.append(proc)
+        raise OSError("permission denied")
+
+    def fail_boot(_timeout: float) -> dict[str, object]:
+        raise engine_mod.PobEngineError("boot failed")
+
+    monkeypatch.setattr(engine, "_terminate_proc", fail_terminate)
+    monkeypatch.setattr(engine, "_read_json", fail_boot)
+
+    with pytest.raises(engine_mod.PobEngineError, match="boot failed"):
+        engine._ensure_started()
+
+    assert len(terminate_calls) == 1
+    assert state["closed_jobs"] == [42]
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_cleanup_completes_before_back_off_on_boot_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path)
+    engine = PobEngine()
+    events: list[str] = []
+    real_cleanup = engine._cleanup_resources
+    real_back_off = engine._back_off
+
+    def spy_cleanup(proc: object, job_handle: int | None) -> None:
+        events.append("cleanup")
+        real_cleanup(proc, job_handle)
+
+    def spy_back_off(exc: object) -> None:
+        assert state["killed"] == ["kill"]
+        assert engine._proc is None
+        assert engine._job_handle is None
+        assert engine._user_dir is None
+        created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+        assert len(created) == 1
+        assert not created[0].exists()
+        events.append("back_off")
+        real_back_off(exc)
+
+    def fail_boot(_timeout: float) -> dict[str, object]:
+        raise engine_mod.PobEngineError("boot failed")
+
+    monkeypatch.setattr(engine, "_cleanup_resources", spy_cleanup)
+    monkeypatch.setattr(engine, "_back_off", spy_back_off)
+    monkeypatch.setattr(engine, "_read_json", fail_boot)
+
+    with pytest.raises(engine_mod.PobEngineError, match="boot failed"):
+        engine._ensure_started()
+
+    assert events == ["cleanup", "back_off"]
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+
+
+@pytest.mark.parametrize("exc_cls", ["pob_error", "keyboard_interrupt"])
+def test_cleanup_continues_when_close_job_raises_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exc_cls: str
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path)
+    engine = PobEngine()
+    close_calls: list[int | None] = []
+
+    def fail_close(handle: int | None) -> None:
+        close_calls.append(handle)
+        raise OSError("handle closed")
+
+    monkeypatch.setattr(engine_mod, "close_windows_job_object", fail_close)
+    if exc_cls == "pob_error":
+        def fail_boot(_timeout: float) -> dict[str, object]:
+            raise engine_mod.PobEngineError("original boot error")
+
+        monkeypatch.setattr(engine, "_read_json", fail_boot)
+        with pytest.raises(engine_mod.PobEngineError, match="original boot error"):
+            engine._ensure_started()
+        assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    else:
+        def interrupt_boot(_timeout: float) -> dict[str, object]:
+            raise KeyboardInterrupt("ctrl-c")
+
+        monkeypatch.setattr(engine, "_read_json", interrupt_boot)
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+            engine._ensure_started()
+        assert engine.paused_for_s() == 0.0
+
+    assert close_calls == [42]
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_thread_start_failure_during_boot_cleans_up_without_leak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path)
+    engine = PobEngine()
+
+    def fail_start(self: object) -> None:
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(engine_mod.threading.Thread, "start", fail_start)
+
+    with pytest.raises(engine_mod.PobEngineError, match="cannot start thread"):
+        engine._ensure_started()
+
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert state["closed_jobs"] == [42]
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    assert engine.last_error_kind == "engine"
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_non_object_json_during_boot_raises_pob_engine_error_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: 1000.0)
+    state = _setup_fake_spawn(monkeypatch, tmp_path, stdout_text="{}\n")
+    monkeypatch.setattr(engine_mod.json, "loads", lambda _line: ["not-a-dict"])
+    engine = PobEngine()
+
+    with pytest.raises(engine_mod.PobEngineError, match="non-object JSON"):
+        engine._ensure_started()
+
+    assert engine.paused_for_s() == engine_mod.FAILURE_BACKOFF_S
+    assert engine.last_error_kind == "engine"
+    assert engine._proc is None
+    assert engine._job_handle is None
+    assert engine._loaded_key is None
+    assert engine._user_dir is None
+    assert state["killed"] == ["kill"]
+    assert state["waited"] == [2]
+    assert state["closed_jobs"] == [42]
+    created = [p for p in state["created_dirs"] if isinstance(p, Path)]
+    assert len(created) == 1
+    assert not created[0].exists()
+
+
+def test_stale_reader_and_stderr_threads_do_not_poison_restarted_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import threading
+    from collections.abc import Callable, Iterable, Mapping
+
+    from app.pob_engine import PobEngine
+    from app.security.pob_sandbox import SandboxSpawnSpec
+
+    release_proc0 = threading.Event()
+    proc0_stdout_started = threading.Event()
+    proc0_stderr_started = threading.Event()
+    created_threads: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    def _tracking_thread(
+        *,
+        target: Callable[..., object] | None = None,
+        args: Iterable[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+        daemon: bool | None = None,
+    ) -> threading.Thread:
+        t = real_thread(target=target, args=args, kwargs=kwargs, daemon=daemon)
+        created_threads.append(t)
+        return t
+
+    class _BlockedIter:
+        def __init__(self, started: threading.Event, lines: list[str]) -> None:
+            self._started = started
+            self._lines = lines
+
+        def __iter__(self):
+            self._started.set()
+            release_proc0.wait(timeout=5.0)
+            yield from self._lines
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self, stdout: object, stderr: object) -> None:
+            self.stdout = stdout
+            self.stderr = stderr
+            self.stdin = io.StringIO()
+            self.alive = True
+            self.pid = 12345
+
+        def poll(self) -> int | None:
+            return None if self.alive else 1
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.alive = False
+            return 1
+
+        def kill(self) -> None:
+            self.alive = False
+
+    class _Proc1Stdout:
+        def __init__(self) -> None:
+            self._items = iter(['{"ok": true, "ready": true}\n', '{"ok": true, "audit": "fresh"}\n'])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            return next(self._items)
+
+        def close(self) -> None:
+            pass
+
+    procs = [
+        _FakeProc(
+            stdout=_BlockedIter(proc0_stdout_started, ['{"ok": true, "ready": true}\n']),
+            stderr=_BlockedIter(proc0_stderr_started, ["stale stderr from proc0\n"]),
+        ),
+        _FakeProc(
+            stdout=_Proc1Stdout(),
+            stderr=io.StringIO(""),
+        ),
+    ]
+    spawn_idx = 1
+
+    def _fake_popen(*_a: object, **_k: object) -> _FakeProc:
+        nonlocal spawn_idx
+        proc = procs[spawn_idx]
+        spawn_idx += 1
+        return proc
+
+    monkeypatch.setattr("app.pob_engine.find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr("app.pob_engine.find_luajit_library", lambda _install: None)
+    monkeypatch.setattr("app.pob_engine.build_linux_fs_args", lambda *_a, **_k: [])
+    monkeypatch.setattr("app.pob_engine.sandbox_spawn_spec", lambda exe, args: SandboxSpawnSpec(cmd=[exe, *args], env={}, creationflags=0, preexec_fn=None))
+    monkeypatch.setattr("app.pob_engine.attach_windows_job_object", lambda _proc: None)
+    monkeypatch.setattr("app.pob_engine.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr("app.pob_engine.threading.Thread", _tracking_thread)
+
+    eng = PobEngine()
+    proc0 = procs[0]
+    line_q0 = eng._lines
+    setattr(eng, "_proc", proc0)
+    t_out = real_thread(target=eng._reader, args=(proc0, line_q0), daemon=True)
+    t_err = real_thread(target=eng._stderr_reader, args=(proc0, eng._stderr_tail), daemon=True)
+    t_out.start()
+    t_err.start()
+    assert proc0_stdout_started.wait(timeout=2.0)
+    assert proc0_stderr_started.wait(timeout=2.0)
+
+    proc0.alive = False
+    eng._ensure_started()
+    assert eng._proc is procs[1]
+    assert eng._lines is not line_q0
+
+    release_proc0.set()
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    assert not t_out.is_alive()
+    assert not t_err.is_alive()
+
+    assert "stale stderr from proc0" not in list(eng._stderr_tail)
+    reply = eng._read_json(timeout=2.0)
+    assert reply == {"ok": True, "audit": "fresh"}
+    eng.shutdown()
+    for t in created_threads:
+        t.join(timeout=2.0)
+
+
+def test_find_pob2_install_platform_candidates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "_configured_install_dir", lambda: "")
+    monkeypatch.delenv("POB2_INSTALL_DIR", raising=False)
+
+    win_dir = tmp_path / "win_appdata" / "Path of Building Community (PoE2)"
+    win_dir.mkdir(parents=True)
+    (win_dir / "Launch.lua").write_text("", encoding="utf-8")
+    (win_dir / "lua51.dll").write_text("", encoding="utf-8")
+    (win_dir / "Modules").mkdir()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "win_appdata"))
+    assert engine_mod.find_pob2_install() == win_dir
+
+    mac_home = tmp_path / "mac_home"
+    mac_dir = mac_home / "Library" / "Application Support" / "RustyPathOfBuilding2"
+    mac_dir.mkdir(parents=True)
+    (mac_dir / "Launch.lua").write_text("", encoding="utf-8")
+    (mac_dir / "Modules").mkdir()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: mac_home))
+    assert engine_mod.find_pob2_install() == mac_dir
+
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    assert engine_mod.find_pob2_install() is None
+
+
+def test_build_worker_args_includes_luajit_and_windows_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    args = engine_mod._build_worker_args(tmp_path, "/opt/libluajit.so", tmp_path / "user")
+    assert "--luajit-lib" in args and "/opt/libluajit.so" in args
+    assert "--windows-job-sandbox" in args
+
+
+def test_try_mods_normalizes_results_and_rejects_invalid_shapes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    engine = PobEngine()
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: None)
+    assert engine.try_mods("<xml/>", "Weapon 1", [["a"]]) is None
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"results": "bad"})
+    assert engine.try_mods("<xml/>", "Weapon 1", [["a"]]) is None
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"results": [{"dps": 100.0}, {}]})
+    assert engine.try_mods("<xml/>", "Weapon 1", [["a"], ["b"]]) == [{"dps": 100.0}, None]
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"results": [{"dps": 100.0}, {1: "bad"}]})
+    assert engine.try_mods("<xml/>", "Weapon 1", [["a"], ["b"]]) is None
+
+
+def test_reader_and_read_line_error_paths() -> None:
+    import queue
+
+    import app.pob_engine as engine_mod
+
+    engine = PobEngine()
+    q: queue.Queue[str | None] = queue.Queue()
+
+    class _NoStdoutProc:
+        stdout = None
+
+    engine._reader(_NoStdoutProc(), q)
+    assert q.get_nowait() is None
+
+    with pytest.raises(engine_mod.PobEngineError, match="timed out"):
+        engine._read_line(0.01)
+
+    engine._stderr_tail.append("boom")
+    engine._lines.put(None)
+    with pytest.raises(engine_mod.PobEngineError, match="exited: boom"):
+        engine._read_line(0.01)
+
+
+def test_ensure_started_reuses_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = PobEngine()
+
+    class _LiveProc:
+        def poll(self) -> None:
+            return None
+
+    engine._proc = _LiveProc()
+    monkeypatch.setattr("app.pob_engine.find_pob2_install", lambda: pytest.fail("should not re-discover"))
+    engine._ensure_started()
+
+
+def test_equip_item_and_item_op_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import app.pob_engine as engine_mod
+
+    engine = PobEngine()
+    assert engine.equip_item("", "item", "Ring 1") is None
+
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(engine, "_ensure_started", lambda: None)
+    replies = [{"ok": True}, {"ok": True, "xml": ""}]
+    monkeypatch.setattr(engine, "_request", lambda _p, _t: replies.pop(0))
+    assert engine.equip_item("<xml/>", "item", "Ring 1") is None
+    assert engine.last_error_kind == "item"
+
+    assert engine._handle_item_op_error(0, engine_mod.PobEngineError("Path of Building 2 is not installed")) is True
+    assert engine.last_error_kind == "not_installed"
+
+    engine._disabled_until = engine_mod.time.monotonic() + 60.0
+    assert engine._run_item_op("<xml/>", {"op": "compare"}, 1.0, "compare") is None
+
+
+def test_find_pob2_install_resolves_src_subdirectory_on_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    import app.pob_engine as engine_mod
+
+    repo_dir = tmp_path / "pob2_repo"
+    src_dir = repo_dir / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "Launch.lua").write_text("", encoding="utf-8")
+    (src_dir / "Modules").mkdir()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(engine_mod, "_configured_install_dir", lambda: "")
+    monkeypatch.setenv("POB2_INSTALL_DIR", str(repo_dir))
+    assert engine_mod.find_pob2_install() == src_dir
