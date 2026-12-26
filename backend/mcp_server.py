@@ -49,7 +49,7 @@ from app.pob_parser import (
 )
 from app.passive_respec import MAX_POINTS
 from app.tools.equip_compared import equip_last_compared
-from app.tools.passive_respec_tool import respec_for_build
+from app.tools.passive_respec_tool import respec_for_build, respec_for_session
 from app.tools.trade import EQUIPMENT_FILTERS, build_trade_search_link
 from app.tools.trade_price import price_check
 from app.tools.wiki import (
@@ -766,7 +766,8 @@ def poe2_pob_build_section(
     description=(
         "Find which passives a build should take next, or refund and replace, by letting the installed Path of Building 2 calculate each change.\n"
         "Use when: the user asks where to put their next passive points, which passives can be refunded, or how to respec. "
-        "Call `poe2_import_pob` or `poe2_import_local_pob` first and pass its `pob_xml_path`.\n"
+        "Pass `session_id` for the active Path of Assistant session (so the passive tree highlights the result), or call "
+        "`poe2_import_pob` / `poe2_import_local_pob` first and pass its `pob_xml_path` as `build` for standalone MCP.\n"
         "Behavior: Read-only, offline; needs Path of Building 2 on this PC and can take around 20 seconds. Returns `remove` and `add` "
         "(in the order to do them, `weapon_set` 0 = shared), `before`/`after` DPS and EHP, `changes` (other stats) and `summary`, or "
         "`ok: false` with `message`. It is the best result found, not a proven optimum: say so, call it 'no DPS/EHP loss' and never "
@@ -777,8 +778,11 @@ def poe2_pob_build_section(
 @_reports_errors
 async def poe2_passive_respec(
     build: Annotated[
-        str, Field(min_length=1, description="The `pob_xml_path` an import tool returned, or just its 40-character file name.")
-    ],
+        str | None, Field(description="The `pob_xml_path` an import tool returned, or just its 40-character file name. Omit when `session_id` is passed.")
+    ] = None,
+    session_id: Annotated[
+        str | None, Field(description="Active Path of Assistant session id. When passed, runs through the running app so the passive tree marks the result.")
+    ] = None,
     goal: Annotated[
         Literal["no_loss", "dps", "ehp"],
         Field(description="no_loss: neither DPS nor EHP may fall. dps / ehp: raise that one; the other may fall by up to 2%."),
@@ -793,7 +797,13 @@ async def poe2_passive_respec(
     ] = None,
 ) -> dict[str, Any]:
     options = {"goal": goal, "points": points, "mode": mode, "weapon_set": weapon_set}
-    return await asyncio.to_thread(respec_for_build, build, options)
+    sid = (session_id or "").strip()
+    if sid:
+        return await asyncio.to_thread(respec_for_session, sid, options)
+    build_ref = (build or "").strip()
+    if build_ref:
+        return await asyncio.to_thread(respec_for_build, build_ref, options)
+    return {"ok": False, "error": "invalid_input", "message": "Provide either `session_id` or `build`."}
 
 
 @mcp.tool(
@@ -803,6 +813,7 @@ async def poe2_passive_respec(
         "Use ONLY when the user says they equipped the item they just compared; never because you recommended it.\n"
         "Behavior: The only tool that changes anything: it updates the app's own session build (undoable in the app), never PoB2's "
         "files or the game. Needs the Path of Assistant app running on this PC and a recent comparison with a PoB2 result. "
+        "Pass optional `session_id` to target an active session, or omit it to use the session of the last overlay comparison. "
         "Returns `ok: true` with `item`, `slot_label` and `replaced`, or `ok: false` with `error` and a `message` to relay "
         "(nothing changed). On `slot_required` ask the user which slot, then call again with `slot`."
     ),
@@ -810,11 +821,15 @@ async def poe2_passive_respec(
 )
 @_reports_errors
 async def poe2_equip_compared(
+    session_id: Annotated[
+        str | None, Field(description="Active Path of Assistant session id. Omit to use the session of the last overlay comparison.")
+    ] = None,
     slot: Annotated[
         str | None, Field(description="Only when the item fits two slots, e.g. 'left' or 'right' for a ring. Otherwise omit.")
     ] = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(equip_last_compared, None, slot=slot)
+    sid = (session_id or "").strip() or None
+    return await asyncio.to_thread(equip_last_compared, sid, slot=slot)
 
 
 @mcp.tool(

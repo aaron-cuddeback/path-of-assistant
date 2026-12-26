@@ -456,6 +456,35 @@ def test_mcp_tool_calculates_an_imported_build(monkeypatch):
     assert seen == {"build": "x.xml", "goal": "dps", "points": 5, "mode": "respec", "weapon_set": None}
 
 
+def test_mcp_tool_accepts_session_id_and_rejects_missing_target(monkeypatch):
+    import mcp_server
+
+    session_calls = []
+    build_calls = []
+    monkeypatch.setattr(
+        mcp_server,
+        "respec_for_session",
+        lambda session_id, options: session_calls.append((session_id, options)) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "respec_for_build",
+        lambda build, options: build_calls.append((build, options)) or {"ok": True},
+    )
+    res = asyncio.run(
+        mcp_server.poe2_passive_respec(session_id=" sess-1 ", goal="ehp", points=3, mode="next", weapon_set=1)
+    )
+    assert res["ok"] is True
+    assert session_calls == [("sess-1", {"goal": "ehp", "points": 3, "mode": "next", "weapon_set": 1})]
+    assert build_calls == []
+
+    missing_default = asyncio.run(mcp_server.poe2_passive_respec())
+    missing_blank = asyncio.run(mcp_server.poe2_passive_respec(build="  ", session_id="  "))
+    assert missing_default["ok"] is False and missing_default["error"] == "invalid_input"
+    assert missing_blank["ok"] is False and missing_blank["error"] == "invalid_input"
+    assert len(session_calls) == 1 and build_calls == []
+
+
 # --- chat ---------------------------------------------------------------------------
 
 PLAN = {"ok": True, "remove": [{"id": "1", "name": "N1"}], "add": [], "summary": "refund 1"}
@@ -498,7 +527,8 @@ def _chat_turn(monkeypatch, tmp_path, text, tool, build=True, leftover=None):
 @pytest.mark.parametrize("text", ["where do my next 5 points go?", "\u6b21\u306e\u30dd\u30a4\u30f3\u30c8\u306f\uff1f", "hello"])
 def test_chat_model_gets_the_tool_in_every_language_and_its_result_is_shown_and_saved(monkeypatch, tmp_path, text):
     sid, prompt, plans, saved = _chat_turn(monkeypatch, tmp_path, text, PLAN)
-    assert f"passive-respec --session {sid} --api http://127.0.0.1:8793 --goal" in prompt
+    assert f'poe2_passive_respec(session_id="{sid}", goal=' in prompt
+    assert "scripts/poe2_tool.py" not in prompt
     assert plans == [PLAN] and saved["passive_plan"] == PLAN and saved["content"] == "Answer."
 
 
