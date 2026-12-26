@@ -125,6 +125,14 @@ def _evaluate_view_mjs(actions: list[str]) -> dict[str, object]:
     return {str(k): v for k, v in loaded.items()}
 
 
+def _class_method_symbols(cls_node: ast.ClassDef) -> set[str]:
+    return {
+        f"{cls_node.name}.{member.name}"
+        for member in cls_node.body
+        if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
 def _module_symbols(py_path: Path) -> set[str]:
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
     symbols: set[str] = set()
@@ -132,10 +140,20 @@ def _module_symbols(py_path: Path) -> set[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             symbols.add(node.name)
         if isinstance(node, ast.ClassDef):
-            for member in node.body:
-                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    symbols.add(f"{node.name}.{member.name}")
+            symbols.update(_class_method_symbols(node))
     return symbols
+
+
+def _parse_symbol_line(stripped: str, current_file: str | None, by_file: dict[str, list[str]]) -> str | None:
+    file_match = re.fullmatch(r"`([^`]+\.py)`:", stripped)
+    if file_match:
+        name = file_match.group(1)
+        by_file[name] = []
+        return name
+    sym_match = re.fullmatch(r"-\s+`([A-Za-z_][A-Za-z0-9_.]*)`", stripped)
+    if sym_match and current_file is not None:
+        by_file[current_file].append(sym_match.group(1))
+    return current_file
 
 
 def _parse_coverage_symbols(body: str) -> dict[str, list[str]]:
@@ -144,70 +162,74 @@ def _parse_coverage_symbols(body: str) -> dict[str, list[str]]:
     by_file: dict[str, list[str]] = {}
     current_file: str | None = None
     for line in section_match.group(1).splitlines():
-        file_match = re.fullmatch(r"`([^`]+\.py)`:", line.strip())
-        if file_match:
-            current_file = file_match.group(1)
-            by_file[current_file] = []
-            continue
-        sym_match = re.fullmatch(r"-\s+`([A-Za-z_][A-Za-z0-9_.]*)`", line.strip())
-        if sym_match and current_file is not None:
-            by_file[current_file].append(sym_match.group(1))
+        current_file = _parse_symbol_line(line.strip(), current_file, by_file)
     assert by_file
     return by_file
 
 
-def test_formal_view_mjs_and_statechart_md() -> None:
-    actions = _extract_tla_actions()
-    info = _evaluate_view_mjs(actions)
-    assert isinstance(info["title"], str) and info["title"].strip()
-    colors = info["colors"]
-    assert isinstance(colors, dict) and set(colors.values()) <= VALID_COLORS
-    groups = info["groups"]
-    assert isinstance(groups, list) and all(g in colors for g in groups)
-
-    tla_var_re = re.compile(r"\b(?:" + "|".join(v for v in TLA_VARS if "_" in v) + r")\b|\bworker\s*[=']")
-    states = info["states"]
-    assert isinstance(states, list) and states
-    for label in states:
+def _assert_clean_labels(labels: object, pattern: re.Pattern[str], kind: str) -> list[str]:
+    assert isinstance(labels, list) and labels
+    clean: list[str] = []
+    for label in labels:
         assert isinstance(label, str) and label.strip()
-        assert tla_var_re.search(label) is None, f"raw TLA+ var leaked in state label: {label}"
+        assert pattern.search(label) is None, f"raw TLA+ token leaked in {kind} label: {label}"
+        clean.append(label)
+    return clean
 
-    step_labels = info["stepLabels"]
-    assert isinstance(step_labels, list) and step_labels
-    for label in step_labels:
-        assert isinstance(label, str) and label.strip()
-        assert not any(act in label for act in actions), f"raw TLA+ action leaked in step label: {label}"
 
+def _assert_statechart_md(states: list[str]) -> None:
     md_text = STATECHART_MD.read_text(encoding="utf-8")
     mermaid_match = re.search(r"(?ms)```mermaid\s*(stateDiagram-v2.*?|---.*?stateDiagram-v2.*?)```", md_text)
     assert mermaid_match is not None
     chart = mermaid_match.group(1)
     arrows = [ln for ln in chart.splitlines() if "-->" in ln and "[*]" not in ln]
     assert 1 <= len(arrows) <= 20, f"expected <= 20 arrows, got {len(arrows)}"
-    for state_label in states:
-        assert state_label in chart
-    for rule in EXPECTED_RULES:
-        assert f"`{rule}`" in md_text
+    missing_states = set(states) - {s for s in states if s in chart}
+    missing_rules = [rule for rule in EXPECTED_RULES if f"`{rule}`" not in md_text]
+    assert not missing_states and not missing_rules
+
+
+def _assert_view_metadata(info: dict[str, object]) -> None:
+    title = info["title"]
+    colors = info["colors"]
+    groups = info["groups"]
+    assert isinstance(title, str) and bool(title.strip())
+    assert isinstance(colors, dict)
+    assert set(colors.values()) <= VALID_COLORS
+    assert isinstance(groups, list)
+    assert set(groups) <= set(colors)
+
+
+def test_formal_view_mjs_and_statechart_md() -> None:
+    actions = _extract_tla_actions()
+    info = _evaluate_view_mjs(actions)
+    _assert_view_metadata(info)
+
+    tla_var_re = re.compile(r"\b(?:" + "|".join(v for v in TLA_VARS if "_" in v) + r")\b|\bworker\s*[=']")
+    action_re = re.compile("|".join(re.escape(act) for act in actions))
+    states = _assert_clean_labels(info["states"], tla_var_re, "state")
+    _assert_clean_labels(info["stepLabels"], action_re, "step")
+    _assert_statechart_md(states)
+
+
+def _assert_coverage_symbols_exist(by_file: dict[str, list[str]]) -> None:
+    for rel_path, symbols in by_file.items():
+        full_path = REPO / rel_path
+        assert full_path.is_file(), f"missing modeled file {rel_path}"
+        defined = _module_symbols(full_path)
+        missing = [sym for sym in symbols if sym not in defined]
+        assert not missing, f"coverage map symbols missing from {rel_path}: {missing}"
 
 
 def test_formal_verification_skill_integrity() -> None:
     fm, body = _parse_frontmatter(FORMAL_SKILL_MD)
     assert fm.get("name") == "verify-pob-engine-formal"
     assert isinstance(fm.get("description"), str) and fm["description"].strip()
+    assert "/statechart" in body and "scripts/statechart" not in body
 
-    assert "/statechart" in body
-    assert "scripts/statechart" not in body
-
-    by_file = _parse_coverage_symbols(body)
-    for rel_path, symbols in by_file.items():
-        full_path = REPO / rel_path
-        assert full_path.is_file(), f"missing modeled file {rel_path}"
-        defined = _module_symbols(full_path)
-        for sym in symbols:
-            assert sym in defined, f"coverage map symbol {sym} missing from {rel_path}"
-
-    for ref in re.findall(r"`((?:backend|formal|scripts|tests)/[^`\s*]+)`", body):
-        assert (REPO / ref).exists(), f"missing referenced path in formal SKILL.md: {ref}"
+    _assert_coverage_symbols_exist(_parse_coverage_symbols(body))
+    refs = re.findall(r"`((?:backend|formal|scripts|tests)/[^`\s*]+)`", body)
+    assert all((REPO / ref).exists() for ref in refs)
 
     sha_match = re.search(r"sync-commit:\s*([0-9a-f]{40})", body)
     assert sha_match is not None, "missing 40-char sync-commit SHA"
@@ -217,25 +239,29 @@ def test_formal_verification_skill_integrity() -> None:
     assert check.returncode == 0, f"sync-commit {sha_match.group(1)} not found in git history"
 
 
+def _assert_markdown_links(base_dir: Path, text: str, label: str) -> None:
+    missing = [t for t in re.findall(r"\]\(([^)#]+)\)", text) if not (base_dir / t).is_file()]
+    assert not missing, f"broken links in {label}: {missing}"
+
+
+def _assert_feature_doc(fname: str, readme: str) -> None:
+    fpath = FEATURES_DIR / fname
+    assert fpath.is_file(), f"missing feature map file {fname}"
+    content = fpath.read_text(encoding="utf-8")
+    headings = ("## Sub-features", "## How to get to it (user POV)", "## Driving it with ", "## Gotchas")
+    assert all(h in content for h in headings), f"{fname} missing required headings"
+    assert f"({fname})" in readme, f"features/README.md missing link to {fname}"
+
+
 def test_verify_app_skill_and_feature_map() -> None:
     fm, body = _parse_frontmatter(APP_SKILL_MD)
     assert fm.get("name") == "verify-path-of-assistant"
     assert isinstance(fm.get("description"), str) and fm["description"].strip()
-
-    for target in re.findall(r"\]\(([^)#]+)\)", body):
-        assert (APP_SKILL_DIR / target).is_file(), f"broken link in SKILL.md: {target}"
-
+    _assert_markdown_links(APP_SKILL_DIR, body, "SKILL.md")
     readme = (FEATURES_DIR / "README.md").read_text(encoding="utf-8")
-    for target in re.findall(r"\]\(([^)#]+)\)", readme):
-        assert (FEATURES_DIR / target).is_file(), f"broken link in features/README.md: {target}"
-
+    _assert_markdown_links(FEATURES_DIR, readme, "features/README.md")
     for fname in EXPECTED_FEATURES:
-        fpath = FEATURES_DIR / fname
-        assert fpath.is_file(), f"missing feature map file {fname}"
-        content = fpath.read_text(encoding="utf-8")
-        for heading in ("## Sub-features", "## How to get to it (user POV)", "## Driving it with ", "## Gotchas"):
-            assert heading in content, f"{fname} missing heading prefix {heading!r}"
-        assert f"({fname})" in readme, f"features/README.md missing link to {fname}"
+        _assert_feature_doc(fname, readme)
 
 
 def test_drive_py_minimal_env_and_fail_closed_token(
