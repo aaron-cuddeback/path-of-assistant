@@ -85,12 +85,12 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 
 ## Sync commit
 
-- `sync-commit: c1748a1b5bebe32596e3daa8b61683d8f4acde8a`
+- `sync-commit: ea012bd74149418e568abe6162f409700519ec8e`
 
 Check whether covered code changed since the last verified commit:
 
 ```bash
-git diff c1748a1b5bebe32596e3daa8b61683d8f4acde8a..HEAD -- backend/app/pob_engine/__init__.py backend/app/security/pob_sandbox.py formal/ scripts/verify_pob_tla_traces.py
+git diff ea012bd74149418e568abe6162f409700519ec8e..HEAD -- backend/app/pob_engine/__init__.py backend/app/security/pob_sandbox.py formal/ scripts/verify_pob_tla_traces.py
 ```
 
 Advance `sync-commit` only after rerunning the verifier and confirming the model still describes the code at the new commit.
