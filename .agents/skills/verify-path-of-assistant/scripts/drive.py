@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -16,10 +17,31 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import TypeGuard
 
 REPO = Path(__file__).resolve().parents[4]
 BACKEND = REPO / "backend"
-
+FEATURE_NAMES: tuple[str, ...] = (
+    "auth-boundaries",
+    "passive-tree",
+    "item-parsing",
+    "overlay-sse",
+    "mcp-tools",
+    "web-ui",
+)
+_ALLOWED_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "WINDIR",
+    "LANG",
+    "LC_ALL",
+    "PYTHONPATH",
+)
 BOW_SAMPLE = (
     "Item Class: Bows\nRarity: Rare\nStorm Song\nDualstring Bow\n--------\n"
     "Quality: +20% (augmented)\nPhysical Damage: 80-120 (augmented)\n"
@@ -27,10 +49,30 @@ BOW_SAMPLE = (
 )
 
 
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _as_str_dict(val: object) -> dict[str, object]:
+    if not _is_obj_dict(val):
+        raise ValueError("Expected JSON object")
+    return {str(k): v for k, v in val.items()}
+
+
+def _minimal_env(extra: dict[str, str]) -> dict[str, str]:
+    env = {key: os.environ[key] for key in _ALLOWED_ENV_KEYS if key in os.environ}
+    env.update(extra)
+    return env
+
+
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def _pid_alive(pid: int) -> bool:
@@ -41,21 +83,107 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _http_json(url: str, data: dict | None = None, timeout: float = 5.0, token: str | None = None) -> tuple[int, dict]:
-    body = None
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read()
+
+
+def _http_json(
+    url: str,
+    data: dict[str, object] | None = None,
+    token: str | None = None,
+) -> tuple[int, dict[str, object]]:
     headers: dict[str, str] = {}
+    body: bytes | None = None
+    method = "GET"
     if token:
         headers["X-POA-Token"] = token
     if data is not None:
-        body = json.dumps(data).encode("utf-8")
+        method = "POST"
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+        body = json.dumps(data).encode("utf-8")
+    status, raw = _http_request(url, method=method, headers=headers, body=body)
+    decoded: object = json.loads(raw.decode("utf-8"))
+    return status, _as_str_dict(decoded)
 
 
-def _read_state(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _raw_http_probe(port: int, method: str, path: str, headers: dict[str, str]) -> tuple[int, str]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.putrequest(method, path, skip_host=True)
+        if not any(k.lower() == "host" for k in headers):
+            conn.putheader("Host", f"127.0.0.1:{port}")
+        for key, value in headers.items():
+            conn.putheader(key, value)
+        conn.endheaders()
+        resp = conn.getresponse()
+        return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
+def _read_state(path: Path) -> dict[str, object]:
+    decoded: object = json.loads(path.read_text(encoding="utf-8"))
+    return _as_str_dict(decoded)
+
+
+def _require_token(state: dict[str, object]) -> str:
+    raw_tf = state.get("token_file")
+    if not isinstance(raw_tf, str) or not raw_tf.strip():
+        raise RuntimeError("Missing token_file in state JSON; refusing unauthenticated drive.")
+    tf = Path(raw_tf)
+    if not tf.is_file():
+        raise RuntimeError(f"Missing or empty server token file: {tf}")
+    token = tf.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError(f"Missing or empty server token file: {tf}")
+    return token
+
+
+def _wait_for_server(proc: subprocess.Popen[bytes], url: str, token_file: Path) -> bool:
+    for _ in range(80):
+        if proc.poll() is not None:
+            return False
+        if _server_ready(url, token_file):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _server_ready(url: str, token_file: Path) -> bool:
+    try:
+        code, payload = _http_json(f"{url}/api/health")
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return False
+    return code == 200 and payload.get("status") == "ok" and token_file.is_file() and bool(token_file.read_text(encoding="utf-8").strip())
+
+
+def _stop_pid(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return not _pid_alive(pid)
+    for _ in range(30):
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except OSError:
+        pass
+    return not _pid_alive(pid)
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
@@ -63,21 +191,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
     evidence_dir = Path(args.evidence_dir).resolve()
     evidence_dir.mkdir(parents=True, exist_ok=True)
     state_file.parent.mkdir(parents=True, exist_ok=True)
-
-    python_bin = args.python or sys.executable
+    python_bin = str(args.python or sys.executable)
     port = _free_port()
     tmpdir = Path(tempfile.mkdtemp(prefix="poa_verify_"))
     token_file = tmpdir / "server_token"
     log_path = tmpdir / "uvicorn.log"
-    env = {
-        **os.environ,
-        "TMPDIR": str(tmpdir),
-        "TEMP": str(tmpdir),
-        "TMP": str(tmpdir),
-        "POA_TOKEN_FILE": str(token_file),
-        "PYTHONUNBUFFERED": "1",
-    }
-
+    env = _minimal_env(
+        {"TMPDIR": str(tmpdir), "TEMP": str(tmpdir), "TMP": str(tmpdir), "POA_TOKEN_FILE": str(token_file), "PYTHONUNBUFFERED": "1"}
+    )
+    popen_extra = {"start_new_session": True} if os.name != "nt" else {}
     with open(log_path, "wb") as log_fp:
         proc = subprocess.Popen(
             [python_bin, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
@@ -85,139 +207,262 @@ def cmd_launch(args: argparse.Namespace) -> int:
             env=env,
             stdout=log_fp,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **popen_extra,
         )
-
     url = f"http://127.0.0.1:{port}"
-    ready = False
-    for _ in range(60):
-        if proc.poll() is not None:
-            break
-        try:
-            code, payload = _http_json(f"{url}/api/health", timeout=1.0)
-            if code == 200 and payload.get("status") == "ok":
-                ready = True
-                break
-        except (urllib.error.URLError, TimeoutError, ValueError):
-            time.sleep(0.1)
-
-    if not ready:
-        try:
-            os.kill(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
+    if not _wait_for_server(proc, url, token_file):
+        _stop_pid(proc.pid)
         detail = log_path.read_text(encoding="utf-8", errors="replace")[-500:]
         shutil.rmtree(tmpdir, ignore_errors=True)
-        print(f"ERROR: uvicorn failed to reach usable /api/health: {detail}", file=sys.stderr)
+        print(f"ERROR: uvicorn failed to reach usable /api/health with token file: {detail}", file=sys.stderr)
         return 1
-
     state = {"pid": proc.pid, "port": port, "url": url, "tmpdir": str(tmpdir), "token_file": str(token_file), "python": python_bin}
     state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"action": "launch", "ok": True, **state}))
     return 0
 
 
+def _doctor_token_present(state: dict[str, object]) -> bool:
+    try:
+        _require_token(state)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _doctor_ui_status(url: str) -> tuple[bool, bool]:
+    has_ui = (REPO / "frontend" / "out" / "index.html").is_file()
+    if not has_ui:
+        return False, True
+    status, body = _http_request(f"{url}/")
+    return True, status == 200 and b"<html" in body.lower()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     state = _read_state(Path(args.state_file))
-    alive = _pid_alive(int(state["pid"]))
-    if not alive:
+    pid = int(str(state["pid"]))
+    if not _pid_alive(pid):
         print(json.dumps({"action": "doctor", "ok": False, "reason": "pid_not_alive"}))
         return 1
-    code, health = _http_json(f"{state['url']}/api/health", timeout=5.0)
-    nodes = (health.get("passive_tree") or {}).get("nodes")
-    has_ui = (REPO / "frontend" / "out" / "index.html").is_file()
-    ui_ok = True
-    if has_ui:
-        with urllib.request.urlopen(f"{state['url']}/", timeout=5.0) as resp:
-            ui_ok = resp.status == 200 and b"<html" in resp.read().lower()
-    ok = code == 200 and health.get("status") == "ok" and nodes == 5422 and ui_ok
-    print(json.dumps({"action": "doctor", "ok": ok, "pid": state["pid"], "nodes": nodes, "ui_checked": has_ui, "ui_ok": ui_ok}))
+    url = str(state["url"])
+    token_present = _doctor_token_present(state)
+    code, health = _http_json(f"{url}/api/health")
+    pt = health.get("passive_tree")
+    nodes = pt.get("nodes") if _is_obj_dict(pt) else None
+    unauth_code, _ = _http_request(f"{url}/api/passive-tree/layout")
+    auth_enforced = unauth_code == 401
+    ui_checked, ui_ok = _doctor_ui_status(url)
+    ok = token_present and code == 200 and health.get("status") == "ok" and nodes == 5422 and auth_enforced and ui_ok
+    result = {
+        "action": "doctor",
+        "ok": ok,
+        "pid": pid,
+        "token_present": token_present,
+        "nodes": nodes,
+        "auth_enforced": auth_enforced,
+        "unauth_status": unauth_code,
+        "ui_checked": ui_checked,
+        "ui_ok": ui_ok,
+    }
+    print(json.dumps(result))
     return 0 if ok else 1
+
+
+def _drive_auth_boundaries(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
+    port = int(str(state["port"]))
+    probes: tuple[tuple[str, str, str, dict[str, str], int], ...] = (
+        ("missing_token_api", "GET", "/api/passive-tree/layout", {}, 401),
+        ("bad_token_api", "GET", "/api/passive-tree/layout", {"X-POA-Token": "invalid-verify-token"}, 401),
+        ("missing_token_sse", "GET", "/api/overlay/events", {}, 401),
+        ("evil_host_header", "GET", "/api/health", {"Host": f"evil.example.com:{port}"}, 403),
+        ("cross_origin_header", "GET", "/api/health", {"Origin": "http://evil.example.com"}, 403),
+        ("disabled_updater", "POST", "/api/update", {"X-POA-Token": token}, 410),
+    )
+    checks: dict[str, dict[str, object]] = {}
+    all_ok = True
+    for name, method, path, headers, expected in probes:
+        status, _body = _raw_http_probe(port, method, path, headers)
+        passed = status == expected
+        all_ok = all_ok and passed
+        checks[name] = {"expected": expected, "actual": status, "ok": passed}
+    return all_ok, {"feature": "auth-boundaries", "ok": all_ok, "checks": checks}
+
+
+def _drive_passive_tree(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
+    code, data = _http_json(f"{state['url']}/api/passive-tree/layout", token=token)
+    raw_nodes = data.get("nodes")
+    nodes = len(raw_nodes) if _is_obj_list(raw_nodes) else 0
+    ok = code == 200 and nodes == 4481
+    return ok, {"feature": "passive-tree", "ok": ok, "status": code, "version": data.get("version"), "node_count": nodes}
+
+
+def _extract_physical_dps(data: dict[str, object]) -> float | None:
+    items = data.get("items")
+    if not _is_obj_list(items) or not items or not _is_obj_dict(items[0]):
+        return None
+    dps = items[0].get("dps")
+    val = dps.get("physical_dps") if _is_obj_dict(dps) else None
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def _drive_item_parsing(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
+    code, data = _http_json(f"{state['url']}/api/parse-item", data={"raw_text": BOW_SAMPLE}, token=token)
+    dps = _extract_physical_dps(data)
+    ok = code == 200 and dps == 150.0
+    return ok, {"feature": "item-parsing", "ok": ok, "status": code, "physical_dps": dps, "body": data}
+
+
+def _drive_overlay_sse(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
+    req = urllib.request.Request(f"{state['url']}/api/overlay/events", headers={"X-POA-Token": token})
+    first_data = ""
+    with urllib.request.urlopen(req, timeout=5.0) as resp:
+        status = int(resp.status)
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line.startswith("data:"):
+                first_data = line[5:].strip()
+                break
+    parsed = _as_str_dict(json.loads(first_data)) if first_data else {}
+    ok = status == 200 and parsed.get("type") == "connected"
+    return ok, {"feature": "overlay-sse", "ok": ok, "status": status, "first_event": parsed}
+
+
+def _mcp_rpc(
+    proc: subprocess.Popen[str],
+    mid: int | None,
+    method: str,
+    params: dict[str, object] | None = None,
+) -> dict[str, object]:
+    msg: dict[str, object] = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        msg["id"] = mid
+    if params is not None:
+        msg["params"] = params
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("MCP stdio pipes are not open")
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    if mid is None:
+        return {}
+    while True:
+        ln = proc.stdout.readline()
+        if not ln:
+            raise RuntimeError("EOF from MCP")
+        decoded = _as_str_dict(json.loads(ln))
+        if decoded.get("id") == mid:
+            return decoded
+
+
+def _extract_mcp_tools(list_resp: dict[str, object]) -> list[str]:
+    result = _as_str_dict(list_resp.get("result"))
+    raw_tools = result.get("tools")
+    if not _is_obj_list(raw_tools):
+        return []
+    return sorted(str(t.get("name")) for t in raw_tools if _is_obj_dict(t) and t.get("name"))
+
+
+def _drive_mcp_tools(state: dict[str, object], _token: str) -> tuple[bool, dict[str, object]]:
+    tmpdir = Path(tempfile.mkdtemp(prefix="poa_mcp_drv_"))
+    env = _minimal_env({"TMPDIR": str(tmpdir), "TEMP": str(tmpdir), "TMP": str(tmpdir)})
+    proc = subprocess.Popen(
+        [str(state["python"]), str(BACKEND / "mcp_server.py")],
+        cwd=str(BACKEND),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _mcp_rpc(proc, 1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify", "version": "1.0"}})
+        _mcp_rpc(proc, None, "notifications/initialized")
+        tools = _extract_mcp_tools(_mcp_rpc(proc, 2, "tools/list"))
+        srch_resp = _mcp_rpc(proc, 3, "tools/call", {"name": "poe2_tree_search", "arguments": {"query": "Chaos Inoculation", "limit": 1}})
+        srch = _as_str_dict(srch_resp.get("result"))
+        ok = len(tools) == 17 and not bool(srch.get("isError"))
+        return ok, {"feature": "mcp-tools", "ok": ok, "tool_count": len(tools), "tools": tools, "search_is_error": srch.get("isError")}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _check_html_route(url: str) -> dict[str, object]:
+    status, raw = _http_request(url)
+    text = raw.decode("utf-8", errors="replace")
+    lower = text.lower()
+    has_html = "<html" in lower
+    has_google_fonts = "fonts.googleapis.com" in lower
+    has_raw_es = "new EventSource(" in text
+    ok = status == 200 and has_html and not has_google_fonts and not has_raw_es
+    return {"status": status, "has_html": has_html, "has_google_fonts": has_google_fonts, "has_raw_event_source": has_raw_es, "ok": ok}
+
+
+def _has_static_frontend(frontend_out: Path) -> bool:
+    has_index = (frontend_out / "index.html").is_file()
+    has_overlay = (frontend_out / "overlay.html").is_file() or (frontend_out / "overlay" / "index.html").is_file()
+    return has_index and has_overlay
+
+
+def _drive_web_ui(
+    state: dict[str, object],
+    _token: str,
+    frontend_out: Path | None = None,
+) -> tuple[bool, dict[str, object]]:
+    out_dir = frontend_out if frontend_out is not None else (REPO / "frontend" / "out")
+    if not _has_static_frontend(out_dir):
+        msg = "Static export missing. Run: npm ci --ignore-scripts --no-audit --no-fund && NEXT_PUBLIC_API_URL=\"\" npm run build in frontend/."
+        return False, {"feature": "web-ui", "ok": False, "error": msg}
+    url = str(state["url"])
+    root_res = _check_html_route(f"{url}/")
+    overlay_res = _check_html_route(f"{url}/overlay")
+    ok = bool(root_res["ok"]) and bool(overlay_res["ok"])
+    return ok, {"feature": "web-ui", "ok": ok, "routes": {"/": root_res, "/overlay": overlay_res}}
+
+
+_DRIVERS = {
+    "auth-boundaries": _drive_auth_boundaries,
+    "passive-tree": _drive_passive_tree,
+    "item-parsing": _drive_item_parsing,
+    "overlay-sse": _drive_overlay_sse,
+    "mcp-tools": _drive_mcp_tools,
+    "web-ui": _drive_web_ui,
+}
+
+
+def _run_one_feature(
+    feature: str,
+    state: dict[str, object],
+    token: str,
+    evidence_dir: Path,
+) -> tuple[bool, Path]:
+    ok, out = _DRIVERS[feature](state, token)
+    ev_file = evidence_dir / f"{feature}.json"
+    ev_file.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return ok, ev_file
 
 
 def cmd_drive(args: argparse.Namespace) -> int:
     state = _read_state(Path(args.state_file))
     evidence_dir = Path(args.evidence_dir).resolve()
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    url = state["url"]
-    feature = args.feature
-    tf = Path(state["token_file"]) if state.get("token_file") else (BACKEND / "data" / "server_token")
-    token = tf.read_text(encoding="utf-8").strip() if tf.is_file() else None
-
-    if feature == "passive-tree":
-        code, data = _http_json(f"{url}/api/passive-tree/layout", timeout=10.0, token=token)
-        nodes = len(data.get("nodes") or [])
-        out = {"feature": feature, "status": code, "version": data.get("version"), "node_count": nodes}
-        ok = code == 200 and nodes == 4481
-    elif feature == "item-parsing":
-        code, data = _http_json(f"{url}/api/parse-item", data={"raw_text": BOW_SAMPLE}, timeout=5.0, token=token)
-        dps = ((data.get("items") or [{}])[0].get("dps") or {}).get("physical_dps")
-        out = {"feature": feature, "status": code, "physical_dps": dps, "body": data}
-        ok = code == 200 and dps == 150.0
-    elif feature == "overlay-sse":
-        hdrs = {"X-POA-Token": token} if token else {}
-        req = urllib.request.Request(f"{url}/api/overlay/events", headers=hdrs)
-        first_data = ""
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            status = resp.status
-            for raw in resp:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line.startswith("data:"):
-                    first_data = line[5:].strip()
-                    break
-        parsed = json.loads(first_data) if first_data else {}
-        out = {"feature": feature, "status": status, "first_event": parsed}
-        ok = status == 200 and parsed.get("type") == "connected"
-    elif feature == "mcp-tools":
-        tmpdir = Path(tempfile.mkdtemp(prefix="poa_mcp_drv_"))
-        proc = subprocess.Popen(
-            [state["python"], str(BACKEND / "mcp_server.py")],
-            cwd=str(BACKEND),
-            env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", ""), "TMPDIR": str(tmpdir)},
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            def rpc(mid: int | None, method: str, params: dict | None = None) -> dict | None:
-                msg: dict = {"jsonrpc": "2.0", "method": method}
-                if mid is not None:
-                    msg["id"] = mid
-                if params is not None:
-                    msg["params"] = params
-                assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(json.dumps(msg) + "\n")
-                proc.stdin.flush()
-                if mid is None:
-                    return None
-                while True:
-                    ln = proc.stdout.readline()
-                    if not ln:
-                        raise RuntimeError("EOF from MCP")
-                    d = json.loads(ln)
-                    if d.get("id") == mid:
-                        return d
-
-            rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify", "version": "1.0"}})
-            rpc(None, "notifications/initialized")
-            tools = sorted(t["name"] for t in rpc(2, "tools/list")["result"]["tools"])
-            srch = rpc(3, "tools/call", {"name": "poe2_tree_search", "arguments": {"query": "Chaos Inoculation", "limit": 1}})["result"]
-            out = {"feature": feature, "tool_count": len(tools), "tools": tools, "search_is_error": srch.get("isError")}
-            ok = len(tools) == 17 and not srch.get("isError")
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    else:
-        print(f"ERROR: unknown feature {feature}", file=sys.stderr)
-        return 2
-
-    ev_file = evidence_dir / f"{feature}.json"
-    ev_file.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    token = _require_token(state)
+    feature = str(args.feature)
+    if feature == "all":
+        results: dict[str, bool] = {}
+        for name in FEATURE_NAMES:
+            ok, _ev = _run_one_feature(name, state, token, evidence_dir)
+            results[name] = ok
+        all_ok = all(results.values())
+        summary = {"feature": "all", "ok": all_ok, "results": results}
+        ev_file = evidence_dir / "all.json"
+        ev_file.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"action": "drive", "feature": "all", "ok": all_ok, "evidence": str(ev_file)}))
+        return 0 if all_ok else 1
+    ok, ev_file = _run_one_feature(feature, state, token, evidence_dir)
     print(json.dumps({"action": "drive", "feature": feature, "ok": ok, "evidence": str(ev_file)}))
     return 0 if ok else 1
 
@@ -228,24 +473,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         print(json.dumps({"action": "cleanup", "ok": True, "already_clean": True}))
         return 0
     state = _read_state(state_file)
-    pid = int(state["pid"])
-    if _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        for _ in range(30):
-            if not _pid_alive(pid):
-                break
-            time.sleep(0.1)
-        if _pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    shutil.rmtree(state["tmpdir"], ignore_errors=True)
+    pid = int(str(state["pid"]))
+    exited = _stop_pid(pid)
+    shutil.rmtree(str(state["tmpdir"]), ignore_errors=True)
     state_file.unlink(missing_ok=True)
-    exited = not _pid_alive(pid)
     print(json.dumps({"action": "cleanup", "ok": exited, "pid": pid, "exited": exited}))
     return 0 if exited else 1
 
@@ -253,27 +484,22 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-
     p_l = sub.add_parser("launch")
     p_l.add_argument("--python", default=None)
     p_l.add_argument("--state-file", required=True)
     p_l.add_argument("--evidence-dir", required=True)
     p_l.set_defaults(func=cmd_launch)
-
     p_d = sub.add_parser("doctor")
     p_d.add_argument("--state-file", required=True)
     p_d.set_defaults(func=cmd_doctor)
-
     p_dr = sub.add_parser("drive")
-    p_dr.add_argument("feature", choices=["passive-tree", "item-parsing", "overlay-sse", "mcp-tools"])
+    p_dr.add_argument("feature", choices=[*FEATURE_NAMES, "all"])
     p_dr.add_argument("--state-file", required=True)
     p_dr.add_argument("--evidence-dir", required=True)
     p_dr.set_defaults(func=cmd_drive)
-
     p_c = sub.add_parser("cleanup")
     p_c.add_argument("--state-file", required=True)
     p_c.set_defaults(func=cmd_cleanup)
-
     args = parser.parse_args()
     return int(args.func(args))
 
