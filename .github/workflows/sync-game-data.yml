@@ -60,10 +60,10 @@ jobs:
             echo "NO_CHANGES=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          while IFS= read -r path; do
-            case "$path" in
+          while IFS= read -r changed_path; do
+            case "$changed_path" in
               backend/data/*.json|docs/REFERENCE.md) ;;
-              *) echo "Unexpected file changed: $path" >&2; exit 1 ;;
+              *) echo "Unexpected file changed: $changed_path" >&2; exit 1 ;;
             esac
           done <<< "$CHANGED"
           python scripts/fitness_checks.py

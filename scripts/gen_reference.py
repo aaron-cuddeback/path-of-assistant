@@ -6,7 +6,6 @@ import argparse
 import ast
 import difflib
 import hashlib
-import importlib.util
 import json
 import re
 import shutil
@@ -17,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 DEFAULT_OUT = ROOT / "docs" / "REFERENCE.md"
 
 NATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -27,29 +27,58 @@ NATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 URL_RE = re.compile(r"https?://[^\s'\"`<>)\]},;]+")
 SKIP_DIRS = frozenset({".git", "node_modules", ".next", "out", ".venv", "__pycache__", "dist", ".pytest_cache"})
+DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+_DOMAIN_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".lua")
+_ACTIVE_API_HOSTS = frozenset({"generativelanguage.googleapis.com", "www.poe2wiki.net", "poe2wiki.net"})
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0"})
 
 
-def _tracked_files(root: Path) -> list[str]:
-    git_dir = root / ".git"
+def _is_top_level_data_json(rel: str) -> bool:
+    if not rel.startswith("backend/data/") or not rel.endswith(".json"):
+        return False
+    return "/" not in rel[len("backend/data/") :]
+
+
+def _add_untracked_data_files(root: Path, git_bin: str, base_files: set[str]) -> None:
+    extra = subprocess.run(
+        [git_bin, "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", "backend/data/*.json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if extra.returncode != 0:
+        return
+    for line in extra.stdout.splitlines():
+        rel = line.strip()
+        if _is_top_level_data_json(rel):
+            base_files.add(rel)
+
+
+def _git_tracked_files(root: Path) -> list[str] | None:
     git_bin = shutil.which("git")
-    if git_dir.exists() and git_bin:
-        proc = subprocess.run(
-            [git_bin, "-C", str(root), "ls-files"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return sorted(line.strip() for line in proc.stdout.splitlines() if line.strip())
+    if not git_bin or not (root / ".git").exists():
+        return None
+    proc = subprocess.run([git_bin, "-C", str(root), "ls-files"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    base_files = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    _add_untracked_data_files(root, git_bin, base_files)
+    return sorted(base_files)
+
+
+def _walk_repo_files(root: Path) -> list[str]:
     files: list[str] = []
     for p in root.rglob("*"):
         if not p.is_file():
             continue
-        rel_parts = p.relative_to(root).parts
-        if any(part in SKIP_DIRS for part in rel_parts):
-            continue
-        files.append(p.relative_to(root).as_posix())
+        if not any(part in SKIP_DIRS for part in p.relative_to(root).parts):
+            files.append(p.relative_to(root).as_posix())
     return sorted(files)
+
+
+def _tracked_files(root: Path) -> list[str]:
+    git_files = _git_tracked_files(root)
+    return git_files if git_files is not None else _walk_repo_files(root)
 
 
 def _json_record_count(data: object) -> str:
@@ -64,33 +93,29 @@ def _json_record_count(data: object) -> str:
 
 def _collect_data_tables(root: Path, tracked: list[str]) -> list[tuple[str, int, str, str]]:
     rows: list[tuple[str, int, str, str]] = []
-    data_rels = sorted(
-        rel for rel in tracked if rel.startswith("backend/data/") and rel.endswith(".json") and "/" not in rel[len("backend/data/") :]
-    )
-    for rel in data_rels:
+    for rel in sorted(r for r in tracked if _is_top_level_data_json(r)):
         p = root / rel
         if not p.is_file():
             continue
         raw = p.read_bytes().replace(b"\r\n", b"\n")
         sha = hashlib.sha256(raw).hexdigest()[:16]
         try:
-            parsed: object = json.loads(raw.decode("utf-8"))
-            count_desc = _json_record_count(parsed)
+            count_desc = _json_record_count(json.loads(raw.decode("utf-8")))
         except ValueError:
             count_desc = "invalid-json"
         rows.append((rel, len(raw), count_desc, sha))
     return rows
 
 
+def _is_backend_source(rel: str) -> bool:
+    return rel.startswith("backend/") and rel.endswith(".py") and "/tests/" not in f"/{rel}"
+
+
 def _collect_native_hooks(root: Path, tracked: list[str]) -> list[tuple[str, list[str]]]:
     rows: list[tuple[str, list[str]]] = []
     for rel in tracked:
-        if not rel.startswith("backend/") or not rel.endswith(".py"):
-            continue
-        if "/tests/" in f"/{rel}":
-            continue
         p = root / rel
-        if not p.is_file():
+        if not _is_backend_source(rel) or not p.is_file():
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
         hits = [label for label, rx in NATIVE_PATTERNS if rx.search(text)]
@@ -99,95 +124,137 @@ def _collect_native_hooks(root: Path, tracked: list[str]) -> list[tuple[str, lis
     return rows
 
 
-DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+def _extract_valid_host(raw_url: str) -> str | None:
+    try:
+        host = (urlsplit(raw_url).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host or host in _LOCAL_HOSTS or DOMAIN_RE.match(host) is None:
+        return None
+    return host
+
+
+def _scan_file_domains(root: Path, rel: str, by_domain: dict[str, set[str]]) -> None:
+    p = root / rel
+    if not p.is_file() or p.suffix not in _DOMAIN_SUFFIXES:
+        return
+    for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        for raw_url in URL_RE.findall(line):
+            host = _extract_valid_host(raw_url)
+            if host is not None:
+                by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
 
 
 def _collect_domains(root: Path, tracked: list[str]) -> list[tuple[str, str, list[str]]]:
     by_domain: dict[str, set[str]] = {}
     for rel in tracked:
-        if not rel.startswith(("backend/app/", "frontend/src/")):
-            continue
-        p = root / rel
-        if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".js", ".jsx", ".lua"):
-            continue
-        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            for raw_url in URL_RE.findall(line):
-                try:
-                    host = (urlsplit(raw_url).hostname or "").lower()
-                except ValueError:
-                    continue
-                if not host or host in ("127.0.0.1", "localhost", "0.0.0.0"):
-                    continue
-                if not DOMAIN_RE.match(host):
-                    continue
-                by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
+        if rel.startswith(("backend/app/", "frontend/src/")):
+            _scan_file_domains(root, rel, by_domain)
     rows: list[tuple[str, str, list[str]]] = []
     for host in sorted(by_domain):
-        refs = sorted(by_domain[host])
-        kind = "active-api" if host in ("generativelanguage.googleapis.com", "www.poe2wiki.net", "poe2wiki.net") else "link-or-metadata"
-        rows.append((host, kind, refs[:4]))
+        kind = "active-api" if host in _ACTIVE_API_HOSTS else "link-or-metadata"
+        rows.append((host, kind, sorted(by_domain[host])[:4]))
     return rows
 
 
-def _collect_release_exclusions(root: Path) -> tuple[list[str], list[str]]:
-    build_py = root / "installer" / "build_release.py"
-    updater_py = root / "backend" / "app" / "updater.py"
-    excluded: list[str] = []
+def _string_sequence_from_assign(node: ast.Assign, target_name: str) -> list[str]:
+    has_target = any(isinstance(t, ast.Name) and t.id == target_name for t in node.targets)
+    if not has_target or not isinstance(node.value, (ast.Tuple, ast.List, ast.Set)):
+        return []
+    return [elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+
+
+def _extract_excluded_prefixes(build_py: Path) -> list[str]:
+    if not build_py.is_file():
+        return []
+    tree = ast.parse(build_py.read_text(encoding="utf-8", errors="ignore"))
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            out.extend(_string_sequence_from_assign(node, "EXCLUDED_PREFIXES"))
+    return out
+
+
+def _extract_protected_paths(root: Path) -> list[str]:
+    if not (root / "backend" / "app" / "updater.py").is_file():
+        return []
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    import _updater_policy
+
+    mod = _updater_policy.load_updater_module(root, "_poa_ref_updater")
     protected: list[str] = []
-    if build_py.is_file():
-        tree = ast.parse(build_py.read_text(encoding="utf-8", errors="ignore"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "EXCLUDED_PREFIXES":
-                        if isinstance(node.value, (ast.Tuple, ast.List, ast.Set)):
-                            for elt in node.value.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    excluded.append(elt.value)
-    if updater_py.is_file():
-        spec = importlib.util.spec_from_file_location("_poa_ref_updater", updater_py)
-        if spec is not None and spec.loader is not None:
-            saved_path = list(sys.path)
-            saved_mods = {k: v for k, v in sys.modules.items() if k == "app" or k.startswith("app.")}
-            try:
-                for k in list(saved_mods):
-                    del sys.modules[k]
-                sys.path.insert(0, str(root / "backend"))
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                for const_name in ("PROTECTED_EXACT", "PROTECTED_DATA_PREFIXES"):
-                    val = getattr(mod, const_name, ())
-                    if isinstance(val, (tuple, list, set, frozenset)):
-                        for item in val:
-                            if isinstance(item, str):
-                                protected.append(f"{const_name}:{item}")
-            finally:
-                sys.path[:] = saved_path
-                for k in list(sys.modules):
-                    if k == "app" or k.startswith("app."):
-                        del sys.modules[k]
-                sys.modules.update(saved_mods)
+    for const_name in ("PROTECTED_EXACT", "PROTECTED_DATA_PREFIXES"):
+        val = getattr(mod, const_name, ())
+        if isinstance(val, (tuple, list, set, frozenset)):
+            protected.extend(f"{const_name}:{item}" for item in val if isinstance(item, str))
+    return protected
+
+
+def _collect_release_exclusions(root: Path) -> tuple[list[str], list[str]]:
+    excluded = _extract_excluded_prefixes(root / "installer" / "build_release.py")
+    protected = _extract_protected_paths(root)
     return sorted(set(excluded)), sorted(set(protected))
+
+
+def _frontend_inventory(root: Path) -> tuple[list[str], list[str], list[str]]:
+    fe_dir = root / "frontend"
+    fe_app = fe_dir / "src" / "app"
+    fe_fonts_dir = fe_app / "fonts"
+    fe_pages = sorted(p.relative_to(root).as_posix() for p in fe_app.rglob("page.tsx")) if fe_app.is_dir() else []
+    fe_fonts = sorted(p.relative_to(root).as_posix() for p in fe_fonts_dir.glob("*.woff2")) if fe_fonts_dir.is_dir() else []
+    fe_configs = sorted(p.relative_to(root).as_posix() for p in fe_dir.glob("next.config.*")) if fe_dir.is_dir() else []
+    return fe_configs, fe_pages, fe_fonts
+
+
+def _count_area_groups(tracked: list[str]) -> Counter[str]:
+    groups: Counter[str] = Counter()
+    for rel in tracked:
+        groups[rel.split("/", 1)[0] if "/" in rel else "(root)"] += 1
+    return groups
+
+
+def _append_data_and_frontend_sections(
+    lines: list[str],
+    data_rows: list[tuple[str, int, str, str]],
+    fe_inv: tuple[list[str], list[str], list[str]],
+) -> None:
+    fe_configs, fe_pages, fe_fonts = fe_inv
+    lines.extend(["", "## Game data tables (`backend/data/*.json`)", "", "| File | Bytes | Shape | SHA-256 (16 hex) |", "| --- | ---: | --- | --- |"])
+    lines.extend(f"| `{rel}` | {size} | {count_desc} | `{sha}` |" for rel, size, count_desc, sha in data_rows)
+    lines.extend([
+        "",
+        "## Frontend static export inventory",
+        "",
+        f"- Config files `{', '.join(fe_configs) or 'none'}`",
+        f"- App routes `{', '.join(fe_pages) or 'none'}`",
+        f"- Vendored fonts `{', '.join(fe_fonts) or 'none'}`",
+    ])
+
+
+def _append_security_sections(
+    lines: list[str],
+    native_rows: list[tuple[str, list[str]]],
+    domain_rows: list[tuple[str, str, list[str]]],
+    excluded: list[str],
+    protected: list[str],
+) -> None:
+    lines.extend(["", "## Native library and OS isolation hooks", "", "| File | Hooks |", "| --- | --- |"])
+    lines.extend(f"| `{rel}` | {', '.join(hits)} |" for rel, hits in native_rows)
+    lines.extend(["", "## Outbound domains in application code", "", "| Domain | Category | Sample references |", "| --- | --- | --- |"])
+    for host, kind, refs in domain_rows:
+        ref_str = ", ".join(f"`{r}`" for r in refs)
+        lines.append(f"| `{host}` | {kind} | {ref_str} |")
+    lines.extend(["", "## Release archive exclusions and protected paths", "", "### `EXCLUDED_PREFIXES` (`installer/build_release.py`)", ""])
+    lines.extend(f"- `{item}`" for item in excluded)
+    lines.extend(["", "### Protected updater paths (`backend/app/updater.py`)", ""])
+    lines.extend(f"- `{item}`" for item in protected)
+    lines.append("")
 
 
 def generate_markdown(root: Path) -> str:
     tracked = _tracked_files(root)
-    groups: Counter[str] = Counter()
-    for rel in tracked:
-        top = rel.split("/", 1)[0] if "/" in rel else "(root)"
-        groups[top] += 1
-
-    data_rows = _collect_data_tables(root, tracked)
-    native_rows = _collect_native_hooks(root, tracked)
-    domain_rows = _collect_domains(root, tracked)
-    excluded, protected = _collect_release_exclusions(root)
-
-    fe_app = root / "frontend" / "src" / "app"
-    fe_pages = sorted(p.relative_to(root).as_posix() for p in fe_app.rglob("page.tsx")) if fe_app.is_dir() else []
-    fe_fonts_dir = fe_app / "fonts"
-    fe_fonts = sorted(p.relative_to(root).as_posix() for p in fe_fonts_dir.glob("*.woff2")) if fe_fonts_dir.is_dir() else []
-    fe_configs = sorted(p.relative_to(root).as_posix() for p in (root / "frontend").glob("next.config.*")) if (root / "frontend").is_dir() else []
-
+    groups = _count_area_groups(tracked)
     lines: list[str] = [
         "# Path of Assistant Reference",
         "",
@@ -201,65 +268,10 @@ def generate_markdown(root: Path) -> str:
         "| Area | Files |",
         "| --- | ---: |",
     ]
-    for area in sorted(groups):
-        lines.append(f"| `{area}` | {groups[area]} |")
-
-    lines.extend([
-        "",
-        "## Game data tables (`backend/data/*.json`)",
-        "",
-        "| File | Bytes | Shape | SHA-256 (16 hex) |",
-        "| --- | ---: | --- | --- |",
-    ])
-    for rel, size, count_desc, sha in data_rows:
-        lines.append(f"| `{rel}` | {size} | {count_desc} | `{sha}` |")
-
-    lines.extend([
-        "",
-        "## Frontend static export inventory",
-        "",
-        f"- Config files `{', '.join(fe_configs) or 'none'}`",
-        f"- App routes `{', '.join(fe_pages) or 'none'}`",
-        f"- Vendored fonts `{', '.join(fe_fonts) or 'none'}`",
-        "",
-        "## Native library and OS isolation hooks",
-        "",
-        "| File | Hooks |",
-        "| --- | --- |",
-    ])
-    for rel, hits in native_rows:
-        lines.append(f"| `{rel}` | {', '.join(hits)} |")
-
-    lines.extend([
-        "",
-        "## Outbound domains in application code",
-        "",
-        "| Domain | Category | Sample references |",
-        "| --- | --- | --- |",
-    ])
-    for host, kind, refs in domain_rows:
-        ref_str = ", ".join(f"`{r}`" for r in refs)
-        lines.append(f"| `{host}` | {kind} | {ref_str} |")
-
-    lines.extend([
-        "",
-        "## Release archive exclusions and protected paths",
-        "",
-        "### `EXCLUDED_PREFIXES` (`installer/build_release.py`)",
-        "",
-    ])
-    for item in excluded:
-        lines.append(f"- `{item}`")
-
-    lines.extend([
-        "",
-        "### Protected updater paths (`backend/app/updater.py`)",
-        "",
-    ])
-    for item in protected:
-        lines.append(f"- `{item}`")
-
-    lines.append("")
+    lines.extend(f"| `{area}` | {groups[area]} |" for area in sorted(groups))
+    _append_data_and_frontend_sections(lines, _collect_data_tables(root, tracked), _frontend_inventory(root))
+    excluded, protected = _collect_release_exclusions(root)
+    _append_security_sections(lines, _collect_native_hooks(root, tracked), _collect_domains(root, tracked), excluded, protected)
     return "\n".join(lines)
 
 
@@ -279,15 +291,47 @@ def check_frontend_out(root: Path) -> str | None:
     return None
 
 
-def main() -> int:
+def _check_drift(out_path: Path, generated: str, target_root: Path) -> int:
+    if not out_path.is_file():
+        print(f"DRIFT: missing {out_path}", file=sys.stderr)
+        return 1
+    existing = out_path.read_text(encoding="utf-8")
+    if existing != generated:
+        diff = "".join(
+            difflib.unified_diff(
+                existing.splitlines(keepends=True),
+                generated.splitlines(keepends=True),
+                fromfile=str(out_path),
+                tofile="generated",
+            )
+        )
+        print("DRIFT detected in docs/REFERENCE.md:\n" + diff, file=sys.stderr)
+        return 1
+    print(f"REFERENCE_OK {out_path.relative_to(target_root).as_posix()}")
+    return 0
+
+
+def _run_frontend_out_check(target_root: Path) -> int:
+    err = check_frontend_out(target_root)
+    if err:
+        print(f"FRONTEND_OUT_FAIL: {err}", file=sys.stderr)
+        return 1
+    print("FRONTEND_OUT_OK")
+    return 0
+
+
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--check-frontend-out", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def main() -> int:
+    args = _parse_args()
     target_root = args.root.resolve()
     out_path = args.output.resolve() if args.output else (target_root / "docs" / "REFERENCE.md")
     generated = generate_markdown(target_root)
@@ -296,33 +340,11 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(generated, encoding="utf-8", newline="\n")
         print(f"WROTE {out_path}")
-
-    if args.check:
-        if not out_path.is_file():
-            print(f"DRIFT: missing {out_path}", file=sys.stderr)
-            return 1
-        existing = out_path.read_text(encoding="utf-8")
-        if existing != generated:
-            diff = "".join(
-                difflib.unified_diff(
-                    existing.splitlines(keepends=True),
-                    generated.splitlines(keepends=True),
-                    fromfile=str(out_path),
-                    tofile="generated",
-                )
-            )
-            print("DRIFT detected in docs/REFERENCE.md:\n" + diff, file=sys.stderr)
-            return 1
-        print(f"REFERENCE_OK {out_path.relative_to(target_root).as_posix()}")
-
-    if args.check_frontend_out:
-        err = check_frontend_out(target_root)
-        if err:
-            print(f"FRONTEND_OUT_FAIL: {err}", file=sys.stderr)
-            return 1
-        print("FRONTEND_OUT_OK")
-
-    if not args.write and not args.check and not args.check_frontend_out:
+    if args.check and _check_drift(out_path, generated, target_root) != 0:
+        return 1
+    if args.check_frontend_out and _run_frontend_out_check(target_root) != 0:
+        return 1
+    if not any((args.write, args.check, args.check_frontend_out)):
         sys.stdout.write(generated)
     return 0
 

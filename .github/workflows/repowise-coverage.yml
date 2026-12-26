@@ -2,7 +2,7 @@ name: repowise-coverage
 
 on:
   pull_request:
-    branches: [main, hardened, "stack/**"]
+    branches: [main, hardened, "stack/**", "hardening/**"]
   push:
     branches: [main]
   workflow_dispatch:
@@ -100,6 +100,7 @@ jobs:
           source =
               backend
               scripts
+              installer
           omit =
               backend/tests/*
               tests/*
@@ -117,11 +118,11 @@ jobs:
           else
             export COVERAGE_CORE=sysmon
             python -m coverage run --parallel-mode \
-              --source=backend,scripts \
+              --source=backend,scripts,installer \
               --omit='backend/tests/*' \
               -m pytest -q -rs backend/tests
             python -m coverage run --parallel-mode \
-              --source=backend,scripts \
+              --source=backend,scripts,installer \
               --omit='backend/tests/*' \
               -m pytest -q -rs tests/security tests/characterization tests/differential tests/ci
             python -m coverage combine
