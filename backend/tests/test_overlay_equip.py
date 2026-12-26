@@ -663,3 +663,67 @@ def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, mine, bef
     session = _sync(env, opened)["session"]
     assert session["id"] == sid
     assert session["character_memory"]["notes"] == expected
+
+
+def test_local_server_token_sources_and_fallbacks(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("POA_SERVER_TOKEN", "  env-secret  ")
+    assert equip_compared._local_server_token() == "env-secret"
+
+    monkeypatch.delenv("POA_SERVER_TOKEN", raising=False)
+    tok_file = tmp_path / "server_token"
+    tok_file.write_text("  file-secret \n", encoding="utf-8")
+    monkeypatch.setenv("POA_TOKEN_FILE", str(tok_file))
+    assert equip_compared._local_server_token() == "file-secret"
+
+    monkeypatch.setenv("POA_TOKEN_FILE", str(tmp_path / "missing_token"))
+    assert equip_compared._local_server_token() == ""
+
+    monkeypatch.setattr(Path, "is_file", lambda _self: (_ for _ in ()).throw(OSError("denied")))
+    assert equip_compared._local_server_token() == ""
+
+
+def test_post_to_app_attaches_token_and_rejects_bad_payload(monkeypatch, tmp_path: Path):
+    import io
+    import json
+    import urllib.request
+
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._buf = io.BytesIO(body)
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    bodies = [json.dumps({"ok": True}).encode("utf-8"), json.dumps({"missing": "ok"}).encode("utf-8"), b"[]"]
+
+    def _fake_urlopen(req, timeout=0):
+        captured["token"] = req.get_header("X-poa-token")
+        captured["timeout"] = timeout
+        return _FakeResp(bodies.pop(0))
+
+    monkeypatch.setenv("POA_SERVER_TOKEN", "hdr-tok")
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    assert equip_compared.post_to_app("/api/overlay/equip-last-compared", {}, "http://127.0.0.1:8765", "Nothing") == {"ok": True}
+    assert captured["token"] == "hdr-tok"
+    assert equip_compared.post_to_app("/api/overlay/equip-last-compared", {}, "http://127.0.0.1:8765", "Nothing")["error"] == "unexpected_response"
+    assert equip_compared.post_to_app("/api/overlay/equip-last-compared", {}, "http://127.0.0.1:8765", "Nothing")["error"] == "unexpected_response"
+
+    monkeypatch.delenv("POA_SERVER_TOKEN", raising=False)
+    monkeypatch.delenv("POA_TOKEN_FILE", raising=False)
+    default_tok = Path(equip_compared.__file__).resolve().parents[2] / "data" / "server_token"
+    monkeypatch.setattr(equip_compared, "__file__", str(tmp_path / "app" / "tools" / "equip_compared.py"))
+    tok_dir = tmp_path / "data"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "server_token").write_text("default-tok\n", encoding="utf-8")
+    assert default_tok != tok_dir / "server_token"
+    assert equip_compared._local_server_token() == "default-tok"
+

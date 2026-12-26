@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import TypeGuard
 
@@ -299,21 +300,22 @@ def _str_field(req: dict[str, object], key: str) -> str:
     return str(val) if val else ""
 
 
+_STRUCTURED_LUA_OPS: dict[str, tuple[str, Callable[[dict[str, object]], object]]] = {
+    "equip": ("poa_equip", lambda req: {"item": _str_field(req, "item"), "slot": _str_field(req, "slot")}),
+    "try_mods": ("poa_try_mods", lambda req: {"slot": _str_field(req, "slot"), "variants": req.get("variants") or []}),
+    "damage_skill": ("poa_damage_skill", lambda req: {"prefer": _str_field(req, "prefer")}),
+    "try_supports": ("poa_try_supports", lambda req: {k: req.get(k) for k in ("group", "variants", "budget_ms")}),
+    "support_conditions": ("poa_support_conditions", lambda req: {"group": req.get("group")}),
+    "runes": ("poa_runes", lambda req: {k: req[k] for k in ("variants", "budget_ms") if k in req}),
+    "trade_weights": ("poa_trade_weights", lambda req: req.get("params") or {}),
+}
+
+
 def _structured_op_call(op: str, req: dict[str, object]) -> tuple[str, str] | None:
-    if op == "equip":
-        return "poa_equip", json.dumps({"item": _str_field(req, "item"), "slot": _str_field(req, "slot")})
-    if op == "try_mods":
-        return "poa_try_mods", json.dumps({"slot": _str_field(req, "slot"), "variants": req.get("variants") or []})
-    if op == "damage_skill":
-        return "poa_damage_skill", json.dumps({"prefer": _str_field(req, "prefer")})
-    if op == "try_supports":
-        return "poa_try_supports", json.dumps({k: req.get(k) for k in ("group", "variants", "budget_ms")})
-    if op == "support_conditions":
-        return "poa_support_conditions", json.dumps({"group": req.get("group")})
-    if op == "runes":
-        return "poa_runes", json.dumps({k: req[k] for k in ("variants", "budget_ms") if k in req})
-    if op == "trade_weights":
-        return "poa_trade_weights", json.dumps(req.get("params") or {})
+    entry = _STRUCTURED_LUA_OPS.get(op)
+    if entry is not None:
+        lua_fn, build_payload = entry
+        return lua_fn, json.dumps(build_payload(req))
     if op in _TREE_FUNCTIONS:
         return _TREE_FUNCTIONS[op], json.dumps({k: v for k, v in req.items() if k != "op"})
     return None

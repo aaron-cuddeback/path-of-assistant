@@ -1500,3 +1500,151 @@ def test_late_stderr_of_an_old_worker_stays_out_of_the_next_ones_error():
     engine._stderr_reader(OldWorker(), old_tail)
     assert list(old_tail) == ["old trouble"]
     assert list(engine._stderr_tail) == []
+
+
+def test_installed_pob2_stamp_handles_missing_and_partial_installs(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: None)
+    assert pob_engine_mod.installed_pob2_stamp() == ""
+
+    (tmp_path / "manifest.xml").write_text("<Manifest/>", encoding="utf-8")
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: tmp_path)
+    parts = pob_engine_mod.installed_pob2_stamp().split("|")
+    assert parts[0] == str(tmp_path)
+    assert parts[1].isdigit()
+    assert parts[2:] == ["", ""]
+
+
+def test_normalize_optional_dict_list_guards_invalid_and_length():
+    assert pob_engine_mod._normalize_optional_dict_list("bad", 1) is None
+    assert pob_engine_mod._normalize_optional_dict_list([{"a": 1}], 2) is None
+    assert pob_engine_mod._normalize_optional_dict_list([{"a": 1}, "skipped", None], 3) == [{"a": 1}, None, None]
+
+
+def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
+    import time
+
+    engine = pob_engine_mod.PobEngine()
+    monkeypatch.setattr(engine, "available", lambda: True)
+    calls: list[tuple[str, dict[str, object]]] = []
+    responses: list[dict[str, object] | None] = []
+
+    def fake_run(_xml, payload, _timeout, verb):
+        calls.append((verb, payload))
+        return responses.pop(0) if responses else None
+
+    monkeypatch.setattr(engine, "_run_item_op", fake_run)
+
+    # try_supports: unavailable/None result, bad length, happy path
+    assert engine.try_supports("", 1, [], 1.0) is None
+    responses.append(None)
+    assert engine.try_supports("<b/>", 1, [[{}]], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": []})
+    assert engine.try_supports("<b/>", 1, [[{}]], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 2}, "skip"]})
+    assert engine.try_supports("<b/>", 1, [[{}], [{}]], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 2}, None]}
+
+    # support_conditions and rune_slots
+    assert engine.support_conditions("", 1) is None
+    responses.append({"ok": True, "supports": [{"index": 1}]})
+    assert engine.support_conditions("<b/>", 1) == [{"index": 1}]
+    assert engine.rune_slots("") is None
+    responses.append({"ok": True, "slots": []})
+    assert engine.rune_slots("<b/>") == {"ok": True, "slots": []}
+
+    # try_runes
+    assert engine.try_runes("<b/>", [], 1.0) is None
+    responses.append(None)
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": []})
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) is None
+    responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 5}]})
+    assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 5}]}
+
+    # trade_weights with and without max_level
+    assert engine.trade_weights("", "Ring 1", []) is None
+    responses.append({"ok": True, "mods": []})
+    assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}]) == {"ok": True, "mods": []}
+    assert "max_level" not in calls[-1][1]["params"]
+    responses.append({"ok": True, "mods": []})
+    assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}], max_level=80) == {"ok": True, "mods": []}
+    assert calls[-1][1]["params"]["max_level"] == 80
+
+    # tree_state, try_tree, apply_tree, pick_damage_skill, dps_without_barrage
+    assert engine.tree_state("", 3) is None
+    responses.append({"ok": True, "nodes": []})
+    assert engine.tree_state("<b/>", 3) == {"ok": True, "nodes": []}
+    assert engine.try_tree("<b/>", [], 1.0) is None
+    responses.append(None)
+    assert engine.try_tree("<b/>", [{}], 1.0) is None
+    responses.append({"ok": True, "results": [{"Life": 1}, None]})
+    assert engine.try_tree("<b/>", [{}, {}], 1.0, weapon_set=1) == [{"Life": 1}, None]
+    assert engine.apply_tree("", [], [], []) is None
+    responses.append({"ok": True, "restored": True})
+    assert engine.apply_tree("<b/>", [], [], []) == {"ok": True, "restored": True}
+    assert engine.pick_damage_skill("") is None
+    responses.append({"ok": True, "changed": False})
+    assert engine.pick_damage_skill("<b/>", prefer="Spark") == {"ok": True, "changed": False}
+    assert engine.dps_without_barrage("<b/>") is None
+    barrage_xml = '<PathOfBuilding2><Gem skillId="BarragePlayer"/></PathOfBuilding2>'
+    responses.append({"ok": True, "dps": 123.4})
+    assert engine.dps_without_barrage(barrage_xml) == {"ok": True, "dps": 123.4}
+    responses.append({"ok": True, "dps": "bad"})
+    assert engine.dps_without_barrage(barrage_xml) is None
+
+    # item_mods: empty, backed off, success, error cleanup
+    assert engine.item_mods("") is None
+    engine._disabled_until = time.monotonic() + 60
+    assert engine.item_mods("Rarity: RARE") is None
+    engine._disabled_until = 0.0
+    killed: list[bool] = []
+    monkeypatch.setattr(engine, "_ensure_started", lambda: None)
+    monkeypatch.setattr(engine, "_kill", lambda: killed.append(True))
+    monkeypatch.setattr(engine, "_request", lambda _p, _t: {"ok": True, "mods": ["+1 Life"]})
+    assert engine.item_mods("Rarity: RARE") == {"ok": True, "mods": ["+1 Life"]}
+    monkeypatch.setattr(engine, "_request", lambda _p, _t: {"ok": False})
+    assert engine.item_mods("Rarity: RARE") is None
+
+    def _boom(_p, _t):
+        raise pob_engine_mod.PobEngineError("crashed")
+
+    monkeypatch.setattr(engine, "_request", _boom)
+    assert engine.item_mods("Rarity: RARE") is None
+    assert killed == [True]
+
+
+def test_worker_op_call_dispatches_all_structured_and_simple_ops():
+    import json
+    from app.pob_engine import worker as pob_worker
+
+    assert pob_worker._worker_op_call({"op": 123}) is None
+    assert pob_worker._worker_op_call({"op": "unknown"}) is None
+    assert pob_worker._worker_op_call({"op": "without_barrage"}) == ("poa_without_barrage", "")
+    assert pob_worker._worker_op_call({"op": "item_mods", "item": "Bow"}) == ("poa_item_mods", "Bow")
+
+    fn, arg = pob_worker._worker_op_call({"op": "damage_skill", "prefer": "Spark"})
+    assert fn == "poa_damage_skill" and json.loads(arg) == {"prefer": "Spark"}
+
+    fn, arg = pob_worker._worker_op_call({"op": "try_supports", "group": 2, "variants": [[{}]], "budget_ms": 500})
+    assert fn == "poa_try_supports" and json.loads(arg) == {"group": 2, "variants": [[{}]], "budget_ms": 500}
+
+    fn, arg = pob_worker._worker_op_call({"op": "support_conditions", "group": 1})
+    assert fn == "poa_support_conditions" and json.loads(arg) == {"group": 1}
+
+    fn, arg = pob_worker._worker_op_call({"op": "runes"})
+    assert fn == "poa_runes" and json.loads(arg) == {}
+
+    fn, arg = pob_worker._worker_op_call({"op": "runes", "variants": [{"Weapon 1": ["Iron Rune"]}], "budget_ms": 300})
+    assert fn == "poa_runes" and json.loads(arg) == {"variants": [{"Weapon 1": ["Iron Rune"]}], "budget_ms": 300}
+
+    fn, arg = pob_worker._worker_op_call({"op": "trade_weights", "params": {"slot": "Ring 1"}})
+    assert fn == "poa_trade_weights" and json.loads(arg) == {"slot": "Ring 1"}
+
+    fn, arg = pob_worker._worker_op_call({"op": "tree_state", "depth": 3})
+    assert fn == "poa_tree_state" and json.loads(arg) == {"depth": 3}
+
+    fn, arg = pob_worker._worker_op_call({"op": "try_tree", "variants": [{}], "budget_ms": 100})
+    assert fn == "poa_try_tree" and json.loads(arg) == {"variants": [{}], "budget_ms": 100}
+
+    fn, arg = pob_worker._worker_op_call({"op": "tree_apply", "xml": "<b/>", "add": [], "remove": [], "other_sets": []})
+    assert fn == "poa_tree_apply" and json.loads(arg) == {"xml": "<b/>", "add": [], "remove": [], "other_sets": []}
+
