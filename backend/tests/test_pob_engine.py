@@ -1182,3 +1182,221 @@ def test_find_pob2_install_resolves_src_subdirectory_on_linux(
     monkeypatch.setattr(engine_mod, "_configured_install_dir", lambda: "")
     monkeypatch.setenv("POB2_INSTALL_DIR", str(repo_dir))
     assert engine_mod.find_pob2_install() == src_dir
+
+
+def test_skill_details_and_all_gems_validate_dict_list_payloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    engine = PobEngine()
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"skills": [{"name": "Arc"}]})
+    assert engine.skill_details("<PathOfBuilding2/>") == [{"name": "Arc"}]
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"skills": ["not-a-dict"]})
+    assert engine.skill_details("<PathOfBuilding2/>") is None
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"skills": [{1: "bad-key"}]})
+    assert engine.skill_details("<PathOfBuilding2/>") is None
+
+    monkeypatch.setattr(engine, "_ensure_started", lambda: None)
+    monkeypatch.setattr(engine, "_request", lambda *_a: {"gems": [{"name": "Spark"}]})
+    assert engine.all_gems() == [{"name": "Spark"}]
+    monkeypatch.setattr(engine, "_request", lambda *_a: {"gems": [42]})
+    assert engine.all_gems() is None
+    monkeypatch.setattr(engine, "_request", lambda *_a: {"gems": [{1: "bad-key"}]})
+    assert engine.all_gems() is None
+
+
+def test_try_mods_handles_falsy_slot_and_rejects_non_string_key_dict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    engine = PobEngine()
+
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"results": [{"dps": 100.0}, {}]})
+    assert engine.try_mods("<PathOfBuilding2/>", "Weapon 1", [["a"], ["b"]]) == [{"dps": 100.0}, None]
+    monkeypatch.setattr(engine, "_run_item_op", lambda *_a: {"results": [{1: "bad"}]})
+    assert engine.try_mods("<PathOfBuilding2/>", "Weapon 1", [["a"]]) is None
+
+
+def test_configured_install_dir_reads_settings_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import app.config as cfg_mod
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(cfg_mod, "get_settings", lambda: types.SimpleNamespace(pob2_install_dir="  /opt/pob2  "))
+    assert engine_mod._configured_install_dir() == "/opt/pob2"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ImportError("no cfg"),
+        OSError("io"),
+        RuntimeError("rt"),
+        AttributeError("attr"),
+        TypeError("type"),
+        ValueError("val"),
+    ],
+)
+def test_configured_install_dir_returns_empty_on_caught_errors(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    import app.config as cfg_mod
+    import app.pob_engine as engine_mod
+
+    def _boom() -> object:
+        raise exc
+
+    monkeypatch.setattr(cfg_mod, "get_settings", _boom)
+    assert engine_mod._configured_install_dir() == ""
+
+
+@pytest.mark.parametrize(
+    "exc_cls_name",
+    ["PobEngineError", "OSError", "RuntimeError", "ValueError"],
+)
+def test_warm_up_catches_expected_failures_and_sets_engine_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exc_cls_name: str
+) -> None:
+    import app.pob_engine as engine_mod
+
+    exc_map: dict[str, type[Exception]] = {
+        "PobEngineError": engine_mod.PobEngineError,
+        "OSError": OSError,
+        "RuntimeError": RuntimeError,
+        "ValueError": ValueError,
+    }
+    monkeypatch.setattr(engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    engine = PobEngine()
+
+    def _fail_start() -> None:
+        raise exc_map[exc_cls_name](f"boom-{exc_cls_name}")
+
+    class _SyncThread:
+        def __init__(self, target: object, daemon: bool = True) -> None:
+            self._target = target
+            self._daemon = daemon
+
+        def start(self) -> None:
+            assert callable(self._target)
+            self._target()
+
+    monkeypatch.setattr(engine, "_ensure_started", _fail_start)
+    monkeypatch.setattr(engine_mod.threading, "Thread", _SyncThread)
+    engine.warm_up()
+    assert engine.last_error_kind == "engine"
+    assert engine.last_error == f"boom-{exc_cls_name}"
+
+
+def test_worker_ascii_path_returns_none_without_ctypes_windll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.pob_engine import worker as pob_worker
+
+    monkeypatch.delattr(pob_worker.ctypes, "windll", raising=False)
+    assert pob_worker._ascii_path(Path("C:/türkçe/pob2")) is None
+
+
+def _parse_worker_reply(raw: str) -> dict[str, object]:
+    import json
+
+    parsed: object = json.loads(raw)
+    assert isinstance(parsed, dict)
+    assert set(parsed.keys()) <= {"ok", "ready", "error"}
+    return {str(k): v for k, v in parsed.items()}
+
+
+def test_worker_main_recovers_from_argument_error_on_boot_and_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ctypes
+    import io
+    import sys
+
+    from app.pob_engine import worker as pob_worker
+    from app.security import pob_sandbox
+
+    monkeypatch.setattr(pob_sandbox, "verify_worker_sandbox_enforced", lambda **_k: None)
+    monkeypatch.setattr(sys, "argv", ["worker.py", str(tmp_path), "--windows-job-sandbox"])
+
+    def _bad_boot(*_a: object, **_k: object) -> object:
+        raise ctypes.ArgumentError("bad arg on boot")
+
+    monkeypatch.setattr(pob_worker, "boot", _bad_boot)
+    assert pob_worker.main() == 1
+    boot_reply = _parse_worker_reply(capsys.readouterr().out.strip())
+    assert boot_reply == {
+        "ok": False,
+        "ready": False,
+        "error": "PoB2 failed to start: bad arg on boot",
+    }
+
+    class _BadLua:
+        def call(self, name: str, _arg: str) -> str:
+            raise ctypes.ArgumentError(f"bad arg on {name}")
+
+    monkeypatch.setattr(pob_worker, "boot", lambda *_a, **_k: _BadLua())
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op": "audit"}\n'))
+    assert pob_worker.main() == 0
+    lines = [_parse_worker_reply(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert lines == [
+        {"ok": True, "ready": True},
+        {"ok": False, "error": "bad arg on poa_audit"},
+    ]
+
+
+def test_worker_main_dispatches_all_ops_and_rejects_malformed_json_shapes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+    import json
+    import sys
+
+    from app.pob_engine import worker as pob_worker
+    from app.security import pob_sandbox
+
+    seen_ops: list[str] = []
+
+    class _GoodLua:
+        def call(self, name: str, arg: str) -> str:
+            seen_ops.append(name)
+            return "[]" if arg == "bad-reply" else json.dumps({"ok": True})
+
+    sandbox_calls: list[object] = []
+    monkeypatch.setattr(pob_sandbox, "apply_linux_fs_isolation", lambda m, ro, rw: sandbox_calls.append((m, ro, rw)))
+    monkeypatch.setattr(pob_sandbox, "verify_worker_sandbox_enforced", lambda **_k: None)
+    monkeypatch.setattr(pob_worker, "boot", lambda *_a, **_k: _GoodLua())
+    monkeypatch.setattr(pob_worker.sys, "platform", "linux")
+    monkeypatch.setattr(
+        sys, "argv", ["worker.py", str(tmp_path), "--linux-fs-sandbox", "--user-dir", str(tmp_path / "u"), "--luajit-lib", "lib.so"]
+    )
+    stdin_lines = "\n".join([
+        "",
+        '{"op": "load", "xml": "<b/>"}',
+        '{"op": "compare", "item": "ring"}',
+        '{"op": "equip", "item": "ring", "slot": "Ring 1"}',
+        '{"op": "try_mods", "slot": "Ring 1", "variants": [["+10 life"]]}',
+        '{"op": "gems"}',
+        '{"op": "skills"}',
+        '{"op": "nope"}',
+        "[]",
+        '{"op": "load", "xml": "bad-reply"}',
+    ])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_lines + "\n"))
+    assert pob_worker.main() == 0
+    assert len(sandbox_calls) == 1
+    assert seen_ops == ["poa_load_build", "poa_compare", "poa_equip", "poa_try_mods", "poa_gems", "poa_skills", "poa_load_build"]
+    out_lines = [_parse_worker_reply(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert out_lines[0] == {"ok": True, "ready": True}
+    assert out_lines[7] == {"ok": False, "error": "unknown op: nope"}
+    assert "JSON object" in str(out_lines[8]["error"]) and "JSON object" in str(out_lines[9]["error"])

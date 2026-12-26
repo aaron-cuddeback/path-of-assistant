@@ -99,9 +99,11 @@ jobs:
           cache: "pip"
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install hash-locked runtime dependencies
+      - name: Install hash-locked runtime dependencies and pinned dev checks
         shell: pwsh
-        run: python -m pip install --require-hashes -r backend/requirements.lock.txt
+        run: |
+          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
       - name: Run fast CI fitness checks
         shell: pwsh
@@ -110,6 +112,10 @@ jobs:
       - name: Check drift-free reference documentation and built frontend output
         shell: pwsh
         run: python scripts/gen_reference.py --check --check-frontend-out
+
+      - name: Enforce diagnostic baseline ratchet
+        shell: pwsh
+        run: python scripts/check_diagnostic_ratchet.py --check --python (Get-Command python).Source
 
       - name: Run backend tests on Windows
         shell: pwsh

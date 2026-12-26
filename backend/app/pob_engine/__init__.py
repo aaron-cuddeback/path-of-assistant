@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, TypeGuard
 
@@ -52,6 +53,27 @@ def _as_str_dict(val: object) -> dict[str, object] | None:
     return {str(k): v for k, v in val.items()}
 
 
+def _as_dict_list(val: object) -> list[dict[str, object]] | None:
+    if not _is_obj_list(val):
+        return None
+    out: list[dict[str, object]] = []
+    for item in val:
+        parsed = _as_str_dict(item)
+        if parsed is None:
+            return None
+        out.append(parsed)
+    return out
+
+
+@dataclass(frozen=True)
+class _ItemOpSpec:
+    build_xml: str
+    key: str
+    payload: dict[str, object]
+    timeout: float
+    verb: str
+
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).resolve().parent / "worker.py"
 BOOT_TIMEOUT_S = 60.0
@@ -77,7 +99,7 @@ def _configured_install_dir() -> str:
         from app.config import get_settings
 
         return (get_settings().pob2_install_dir or "").strip()
-    except Exception:  # noqa: BLE001 - settings are optional for the engine
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
         return ""
 
 
@@ -474,7 +496,7 @@ class PobEngine:
             with self._lock:
                 try:
                     self._ensure_started()
-                except Exception as exc:  # noqa: BLE001
+                except (PobEngineError, OSError, RuntimeError, ValueError) as exc:
                     self._fail("engine", exc)
                     logger.warning("PoB2 calc engine unavailable: %s", exc)
         if self.available():
@@ -509,23 +531,16 @@ class PobEngine:
         self.last_error = self.last_error_kind = ""
         return result
 
-    def _execute_item_attempt(
-        self,
-        build_xml: str,
-        key: str,
-        payload: dict[str, object],
-        timeout: float,
-        verb: str,
-    ) -> dict[str, object] | None:
+    def _execute_item_attempt(self, op: _ItemOpSpec) -> dict[str, object] | None:
         self._ensure_started()
-        if not self._ensure_build_loaded(build_xml, key):
+        if not self._ensure_build_loaded(op.build_xml, op.key):
             return None
-        changes_build = payload.get("op") == "equip"
+        changes_build = op.payload.get("op") == "equip"
         if changes_build:
             # The worker's build is about to change: it is no longer ``key`` whatever happens
             self._loaded_key = None
-        result = self._request(payload, timeout)
-        return self._accept_item_result(result, changes_build, verb)
+        result = self._request(op.payload, op.timeout)
+        return self._accept_item_result(result, changes_build, op.verb)
 
     def _handle_item_op_error(self, attempt: int, exc: PobEngineError) -> bool:
         logger.warning("PoB2 calc engine error (attempt %d): %s", attempt + 1, exc)
@@ -542,9 +557,10 @@ class PobEngine:
         if time.monotonic() < self._disabled_until:
             return None
         key = hashlib.sha1(build_xml.encode("utf-8")).hexdigest()
+        op = _ItemOpSpec(build_xml=build_xml, key=key, payload=payload, timeout=timeout, verb=verb)
         for attempt in range(2):
             try:
-                return self._execute_item_attempt(build_xml, key, payload, timeout, verb)
+                return self._execute_item_attempt(op)
             except PobEngineError as exc:
                 if self._handle_item_op_error(attempt, exc):
                     return None
@@ -576,15 +592,14 @@ class PobEngine:
             return None
         return self._run_item_op(build_xml, {"op": "audit"}, AUDIT_TIMEOUT_S, "audit")
 
-    def skill_details(self, build_xml: str) -> list[dict[str, Any]] | None:
+    def skill_details(self, build_xml: str) -> list[dict[str, object]] | None:
         """Every skill of ``build_xml``: its gems with their effect text, and PoB2's stats with it as main skill."""
         if not build_xml or not self.available():
             return None
         result = self._run_item_op(build_xml, {"op": "skills"}, SKILLS_TIMEOUT_S, "read the skills with")
-        skills = (result or {}).get("skills")
-        return skills if isinstance(skills, list) else None
+        return _as_dict_list((result or {}).get("skills"))
 
-    def all_gems(self) -> list[dict[str, Any]] | None:
+    def all_gems(self) -> list[dict[str, object]] | None:
         """Every skill and support gem PoB2 knows (see headless.lua ``poa_gems``). Needs no build."""
         if not self.available():
             return None
@@ -598,10 +613,9 @@ class PobEngine:
                 logger.warning("PoB2 gem list unavailable: %s", exc)
                 self._kill()
                 return None
-        gems = result.get("gems")
-        return gems if isinstance(gems, list) else None
+        return _as_dict_list(result.get("gems"))
 
-    def try_mods(self, build_xml: str, slot: str, variants: list[list[str]]) -> list[dict[str, Any] | None] | None:
+    def try_mods(self, build_xml: str, slot: str, variants: list[list[str]]) -> list[dict[str, object] | None] | None:
         """Stats of ``build_xml`` with the item in ``slot`` rebuilt from each list of explicit mod lines.
 
         The base, quality, runes and implicits stay. One answer per variant; None for a variant PoB2

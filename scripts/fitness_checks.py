@@ -23,22 +23,90 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = _SCRIPT_DIR.parent
 
 
+def _is_escape_collector(obj: object) -> TypeGuard[Callable[[Path], Counter[str]]]:
+    return callable(obj)
+
+
 def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
     path = Path(__file__).resolve().with_name("_escape_scan.py")
     existing = sys.modules.get("_poa_escape_scan")
     existing_file = getattr(existing, "__file__", None)
     if existing is not None and isinstance(existing_file, str) and Path(existing_file).resolve() == path:
-        return existing.collect_escapes
+        fn: object = getattr(existing, "collect_escapes", None)
+        if _is_escape_collector(fn):
+            return fn
     spec = importlib.util.spec_from_file_location("_poa_escape_scan", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load {path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     sys.modules["_poa_escape_scan"] = mod
-    return mod.collect_escapes
+    fn = getattr(mod, "collect_escapes", None)
+    if not _is_escape_collector(fn):
+        raise RuntimeError(f"Missing callable collect_escapes in {path}")
+    return fn
 
 
 collect_escapes = _load_collect_escapes()
+
+TCB_PYTHON_FILES: tuple[str, ...] = (
+    "backend/app/ai/__init__.py",
+    "backend/app/ai/mcp_chat.py",
+    "backend/app/pob_engine/__init__.py",
+    "backend/app/pob_engine/worker.py",
+    "backend/app/security/__init__.py",
+    "backend/app/security/env_scrub.py",
+    "backend/app/security/http_guard.py",
+    "backend/app/security/pob_sandbox.py",
+    "backend/app/security/updater_guard.py",
+    "installer/build_release.py",
+    "scripts/fitness_checks.py",
+)
+TCB_ALL_FILES: tuple[str, ...] = (
+    *TCB_PYTHON_FILES,
+    "backend/app/pob_engine/capability_jail.lua",
+)
+EXEC_CALL_CEILINGS: dict[str, int] = {
+    "backend/app/main.py": 1,
+    "backend/app/pob_engine/__init__.py": 1,
+    "backend/overlay_app.py": 1,
+    "installer/build_release.py": 4,
+}
+SUBPROCESS_FUNCS = frozenset({"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
+ASYNCIO_SUBPROCESS_FUNCS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+OS_EXEC_FUNCS = frozenset(
+    {
+        "system",
+        "popen",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "posix_spawn",
+        "posix_spawnp",
+        "fork",
+        "forkpty",
+        "startfile",
+    }
+)
+_OS_EXEC_NAME_RE = re.compile(r"\b(?:" + "|".join(sorted(OS_EXEC_FUNCS)) + r")\b")
+PTY_EXEC_FUNCS = frozenset({"spawn"})
+EXTRA_F03_FILES: tuple[str, ...] = (
+    "backend/mcp_server.py",
+    "backend/evals/run_eval.py",
+)
 
 BANNED_CLI_TOKENS: tuple[str, ...] = (
     "--dangerously-skip-permissions",
@@ -57,6 +125,26 @@ DELETED_LEGACY_FILES: tuple[str, ...] = (
 BIDI_CHARS_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 TEXT_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".mjs", ".lua", ".sh", ".ps1", ".yml", ".yaml", ".json", ".iss"})
 SKIP_DIRS = frozenset({".git", "node_modules", ".next", "out", ".venv", "__pycache__", ".quarantine", "dist"})
+
+_AST_CACHE: dict[tuple[str, str], ast.Module] = {}
+
+
+def _is_obj_tuple(val: object) -> TypeGuard[tuple[object, ...]]:
+    return isinstance(val, tuple)
+
+
+def _is_obj_set(val: object) -> TypeGuard[set[object] | frozenset[object]]:
+    return isinstance(val, (set, frozenset))
+
+
+def _parse_py(text: str, filename: str) -> ast.Module:
+    key = (filename, text)
+    cached = _AST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tree = ast.parse(text, filename=filename)
+    _AST_CACHE[key] = tree
+    return tree
 
 
 def _read(path: Path) -> str:
@@ -98,7 +186,7 @@ def _count_api_routes(main_tree: ast.AST) -> int:
 
 
 def _check_f01_middleware(guard_py: Path) -> str | None:
-    cors_line, local_line = _find_middleware_lines(ast.parse(_read(guard_py), filename=str(guard_py)))
+    cors_line, local_line = _find_middleware_lines(_parse_py(_read(guard_py), str(guard_py)))
     if cors_line == -1 or local_line == -1 or local_line < cors_line:
         return "LocalhostSecurityMiddleware must be registered after CORSMiddleware (outermost)"
     return None
@@ -117,7 +205,7 @@ def _check_f01_routes_auth(root: Path) -> str | None:
     mw_err = _check_f01_middleware(guard_py)
     if mw_err:
         return mw_err
-    route_count = _count_api_routes(ast.parse(main_src, filename=str(main_py)))
+    route_count = _count_api_routes(_parse_py(main_src, str(main_py)))
     if route_count < 10:
         return f"unexpectedly few /api/ routes found via AST: {route_count}"
     return None
@@ -135,6 +223,346 @@ def _check_f02_cors_strict(root: Path) -> str | None:
         if re.search(r"allow_credentials\s*=\s*True", src):
             return f"banned allow_credentials=True found in {rel}"
     return None
+
+
+_DYNAMIC_IMPORT_PREFIXES = ("subprocess", "pty", "asyncio", "os", "posix", "nt")
+_SUBPROC_PREFILTER_RE = re.compile(r"\b(?:subprocess|pty|create_subprocess_exec|create_subprocess_shell)\b")
+_OS_MOD_HINT_RE = re.compile(r"\b(?:os|posix|nt)\b")
+_OS_EXEC_PREFILTER_RE = re.compile(r"\b(?:" + "|".join(sorted(OS_EXEC_FUNCS)) + r")\b")
+_ESCAPED_CALL_RE = re.compile(r"\\(?:x|u|U)")
+_DYN_DISPATCH_RE = re.compile(r"\b(?:getattr|__getattribute__|__import__|import_module)\b")
+_EXEC_IMPORT_HINT_RE = re.compile(r"\b(?:subprocess|pty|asyncio|os|posix|nt|importlib|__import__)\b")
+_DYN_HINT_TOKENS = ("asyncio", "import_module", "__import__")
+
+
+class _ExecAliases:
+    def __init__(self) -> None:
+        self.sub_mods: set[str] = set()
+        self.sub_funcs: set[str] = set()
+        self.os_mods: set[str] = set()
+        self.os_funcs: set[str] = set()
+        self.asyncio_mods: set[str] = set()
+        self.asyncio_sub_mods: set[str] = set()
+        self.asyncio_funcs: set[str] = set()
+        self.pty_mods: set[str] = set()
+        self.pty_funcs: set[str] = set()
+        self.importlib_mods: set[str] = set()
+        self.import_module_funcs: set[str] = set()
+
+    def has_exec(self) -> bool:
+        return any(
+            (
+                self.sub_mods,
+                self.sub_funcs,
+                self.os_mods,
+                self.os_funcs,
+                self.asyncio_mods,
+                self.asyncio_sub_mods,
+                self.asyncio_funcs,
+                self.pty_mods,
+                self.pty_funcs,
+            )
+        )
+
+    def has_dyn_import(self, text: str) -> bool:
+        return bool(self.importlib_mods or self.import_module_funcs or "__import__" in text)
+
+    def prune_unused_os(self, text: str) -> None:
+        if self.os_mods and "getattr" not in text and _OS_EXEC_NAME_RE.search(text) is None:
+            self.os_mods.clear()
+
+
+def _should_scan_exec_ast(text: str) -> bool:
+    if _EXEC_IMPORT_HINT_RE.search(text) is None:
+        return False
+    if _SUBPROC_PREFILTER_RE.search(text) is not None:
+        return True
+    if _OS_MOD_HINT_RE.search(text) is not None and _OS_EXEC_PREFILTER_RE.search(text) is not None:
+        return True
+    if _DYN_DISPATCH_RE.search(text) is None:
+        return False
+    return any(tok in text for tok in _DYN_HINT_TOKENS) or _ESCAPED_CALL_RE.search(text) is not None
+
+
+def _mod_target_set(aliases: _ExecAliases, mod_name: str) -> set[str] | None:
+    if mod_name == "subprocess":
+        return aliases.sub_mods
+    if mod_name in ("os", "posix", "nt"):
+        return aliases.os_mods
+    if mod_name == "asyncio":
+        return aliases.asyncio_mods
+    if mod_name == "pty":
+        return aliases.pty_mods
+    if mod_name == "importlib":
+        return aliases.importlib_mods
+    return None
+
+
+def _record_exec_import(node: ast.Import, aliases: _ExecAliases) -> None:
+    for alias in node.names:
+        if alias.name == "asyncio.subprocess" and alias.asname:
+            aliases.asyncio_sub_mods.add(alias.asname)
+            continue
+        mod_key = alias.name if alias.asname is not None else alias.name.split(".", 1)[0]
+        target_set = _mod_target_set(aliases, mod_key)
+        if target_set is not None:
+            target_set.add(alias.asname or mod_key)
+
+
+def _record_star_import(mod: str, aliases: _ExecAliases) -> None:
+    if mod == "importlib":
+        aliases.import_module_funcs.add("import_module")
+        return
+    table = (
+        (("subprocess",), aliases.sub_funcs, SUBPROCESS_FUNCS),
+        (("os", "posix", "nt"), aliases.os_funcs, OS_EXEC_FUNCS),
+        (("asyncio", "asyncio.subprocess"), aliases.asyncio_funcs, ASYNCIO_SUBPROCESS_FUNCS),
+        (("pty",), aliases.pty_funcs, PTY_EXEC_FUNCS),
+    )
+    for mods, dest, funcs in table:
+        if mod in mods:
+            dest.update(funcs)
+            return
+
+
+def _from_import_target_set(mod: str, orig: str, aliases: _ExecAliases) -> set[str] | None:
+    if mod == "asyncio" and orig == "subprocess":
+        return aliases.asyncio_sub_mods
+    table = (
+        (("subprocess",), SUBPROCESS_FUNCS, aliases.sub_funcs),
+        (("os", "posix", "nt"), OS_EXEC_FUNCS, aliases.os_funcs),
+        (("asyncio", "asyncio.subprocess"), ASYNCIO_SUBPROCESS_FUNCS, aliases.asyncio_funcs),
+        (("pty",), PTY_EXEC_FUNCS, aliases.pty_funcs),
+        (("importlib",), frozenset({"import_module"}), aliases.import_module_funcs),
+    )
+    for mods, allowed, dest in table:
+        if mod in mods and orig in allowed:
+            return dest
+    return None
+
+
+def _record_exec_import_from(node: ast.ImportFrom, aliases: _ExecAliases) -> None:
+    mod = node.module or ""
+    for alias in node.names:
+        if alias.name == "*":
+            _record_star_import(mod, aliases)
+            continue
+        dest = _from_import_target_set(mod, alias.name, aliases)
+        if dest is not None:
+            dest.add(alias.asname or alias.name)
+
+
+def _collect_ast_exec_inputs(tree: ast.Module) -> tuple[_ExecAliases, list[ast.Call], list[ast.expr]]:
+    aliases = _ExecAliases()
+    calls: list[ast.Call] = []
+    value_roots: list[ast.expr] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            _record_exec_import(node, aliases)
+            continue
+        if isinstance(node, ast.ImportFrom):
+            _record_exec_import_from(node, aliases)
+            continue
+        if isinstance(node, ast.Call):
+            calls.append(node)
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return)) and node.value is not None:
+            value_roots.append(node.value)
+    return aliases, calls, value_roots
+
+
+def _is_asyncio_sub_expr(expr: ast.expr, aliases: _ExecAliases) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases.asyncio_sub_mods
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in aliases.asyncio_mods
+        and expr.attr == "subprocess"
+    )
+
+
+def _exec_attr_ref_kind(expr: ast.Attribute, aliases: _ExecAliases) -> str | None:
+    if isinstance(expr.value, ast.Name):
+        vid, attr = expr.value.id, expr.attr
+        table = (
+            (aliases.sub_mods, SUBPROCESS_FUNCS, "subprocess"),
+            (aliases.os_mods, OS_EXEC_FUNCS, "os"),
+            (aliases.asyncio_mods, ASYNCIO_SUBPROCESS_FUNCS, "asyncio"),
+            (aliases.asyncio_sub_mods, ASYNCIO_SUBPROCESS_FUNCS, "asyncio.subprocess"),
+            (aliases.pty_mods, PTY_EXEC_FUNCS, "pty"),
+        )
+        for mod_set, func_set, prefix in table:
+            if vid in mod_set and attr in func_set:
+                return f"{prefix}.{attr}"
+    elif _is_asyncio_sub_expr(expr.value, aliases) and expr.attr in ASYNCIO_SUBPROCESS_FUNCS:
+        return f"asyncio.subprocess.{expr.attr}"
+    return None
+
+
+def _exec_ref_kind(expr: ast.expr, aliases: _ExecAliases) -> str | None:
+    if isinstance(expr, ast.Attribute):
+        return _exec_attr_ref_kind(expr, aliases)
+    if isinstance(expr, ast.Name):
+        table = (
+            (aliases.sub_funcs, "from_subprocess"),
+            (aliases.os_funcs, "from_os"),
+            (aliases.asyncio_funcs, "from_asyncio"),
+            (aliases.pty_funcs, "from_pty"),
+        )
+        for func_set, prefix in table:
+            if expr.id in func_set:
+                return f"{prefix}:{expr.id}"
+    return None
+
+
+def _getattr_target(expr: ast.expr, aliases: _ExecAliases) -> tuple[str, frozenset[str], bool] | None:
+    if isinstance(expr, ast.Name):
+        table = (
+            (aliases.sub_mods, "subprocess", SUBPROCESS_FUNCS, True),
+            (aliases.os_mods, "os", OS_EXEC_FUNCS, False),
+            (aliases.asyncio_mods, "asyncio", ASYNCIO_SUBPROCESS_FUNCS, True),
+            (aliases.asyncio_sub_mods, "asyncio.subprocess", ASYNCIO_SUBPROCESS_FUNCS, True),
+            (aliases.pty_mods, "pty", PTY_EXEC_FUNCS, True),
+        )
+        for mod_set, label, func_set, allow_dyn in table:
+            if expr.id in mod_set:
+                return (label, func_set, allow_dyn)
+    elif _is_asyncio_sub_expr(expr, aliases):
+        return ("asyncio.subprocess", ASYNCIO_SUBPROCESS_FUNCS, True)
+    return None
+
+
+def _is_dynamic_importer(func: ast.expr, aliases: _ExecAliases) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id == "__import__" or func.id in aliases.import_module_funcs
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in aliases.importlib_mods
+        and func.attr == "import_module"
+    )
+
+
+def _call_name_arg(call: ast.Call) -> ast.expr | None:
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg == "name":
+            return kw.value
+    return None
+
+
+def _dynamic_import_target(call: ast.Call, aliases: _ExecAliases) -> str | None:
+    if not _is_dynamic_importer(call.func, aliases):
+        return None
+    target_expr = _call_name_arg(call)
+    if isinstance(target_expr, ast.Constant) and isinstance(target_expr.value, str):
+        val = target_expr.value
+        if val in _DYNAMIC_IMPORT_PREFIXES or val.startswith(tuple(f"{p}." for p in _DYNAMIC_IMPORT_PREFIXES)):
+            return val
+    return None
+
+
+def _record_exec_hit(
+    expr: ast.expr,
+    kind: str,
+    seen: set[tuple[int, int]],
+    hits: list[tuple[int, str]],
+) -> None:
+    key = (expr.lineno, expr.col_offset)
+    if key not in seen:
+        seen.add(key)
+        hits.append((expr.lineno, kind))
+
+
+def _collect_value_refs(
+    expr: ast.expr,
+    aliases: _ExecAliases,
+    seen: set[tuple[int, int]],
+    hits: list[tuple[int, str]],
+) -> None:
+    kind = _exec_ref_kind(expr, aliases)
+    if kind is not None:
+        _record_exec_hit(expr, kind, seen, hits)
+        return
+    if isinstance(expr, ast.Call):
+        return
+    for child in ast.iter_child_nodes(expr):
+        if isinstance(child, ast.expr):
+            _collect_value_refs(child, aliases, seen, hits)
+
+
+def _extract_getattr_pair(call: ast.Call) -> tuple[ast.expr, ast.expr] | None:
+    if isinstance(call.func, ast.Name) and call.func.id == "getattr" and len(call.args) >= 2:
+        return (call.args[0], call.args[1])
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "__getattribute__" and len(call.args) >= 1:
+        return (call.func.value, call.args[0])
+    return None
+
+
+def _check_getattr_call(
+    call: ast.Call,
+    aliases: _ExecAliases,
+    seen: set[tuple[int, int]],
+    hits: list[tuple[int, str]],
+) -> None:
+    ga_pair = _extract_getattr_pair(call)
+    if ga_pair is None:
+        return
+    tgt = _getattr_target(ga_pair[0], aliases)
+    if tgt is None:
+        return
+    label, func_set, allow_dynamic = tgt
+    attr_arg = ga_pair[1]
+    if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+        if attr_arg.value in func_set:
+            _record_exec_hit(call, f"getattr:{label}.{attr_arg.value}", seen, hits)
+    elif allow_dynamic:
+        _record_exec_hit(call, f"getattr:{label}.<dynamic>", seen, hits)
+
+
+def _scan_exec_call(
+    call: ast.Call,
+    aliases: _ExecAliases,
+    flags: tuple[bool, bool],
+    seen: set[tuple[int, int]],
+    hits: list[tuple[int, str]],
+) -> None:
+    has_exec, has_dyn_import = flags
+    if has_dyn_import:
+        dyn_mod = _dynamic_import_target(call, aliases)
+        if dyn_mod is not None:
+            _record_exec_hit(call, f"dynamic_import:{dyn_mod}", seen, hits)
+    if not has_exec:
+        return
+    kind = _exec_ref_kind(call.func, aliases)
+    if kind is not None:
+        _record_exec_hit(call.func, kind, seen, hits)
+    _check_getattr_call(call, aliases, seen, hits)
+    for arg in call.args:
+        _collect_value_refs(arg, aliases, seen, hits)
+    for kw in call.keywords:
+        _collect_value_refs(kw.value, aliases, seen, hits)
+
+
+def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
+    text = src if src is not None else _read(py_path)
+    if not _should_scan_exec_ast(text):
+        return []
+    aliases, calls, value_roots = _collect_ast_exec_inputs(_parse_py(text, str(py_path)))
+    aliases.prune_unused_os(text)
+    flags = (aliases.has_exec(), aliases.has_dyn_import(text))
+    if not any(flags):
+        return []
+    seen: set[tuple[int, int]] = set()
+    hits: list[tuple[int, str]] = []
+    for call in calls:
+        _scan_exec_call(call, aliases, flags, seen, hits)
+    if flags[0]:
+        for expr in value_roots:
+            _collect_value_refs(expr, aliases, seen, hits)
+    return sorted(hits)
 
 
 def _scan_banned_tokens_in_file(src: str, rel: str) -> str | None:
@@ -156,11 +584,12 @@ def _is_forbidden_subprocess_node(node: ast.AST, restricted: str) -> str | None:
     return None
 
 
-def _scan_restricted_subprocess(root: Path, restricted: str) -> str | None:
-    rp = root / restricted
-    if not rp.is_file():
+def _scan_restricted_subprocess(root: Path, restricted: str, src: str | None = None) -> str | None:
+    if src is None:
         return None
-    tree = ast.parse(_read(rp), filename=str(rp))
+    if "subprocess" not in src and "create_subprocess_exec" not in src:
+        return None
+    tree = _parse_py(src, str(root / restricted))
     for node in ast.walk(tree):
         err = _is_forbidden_subprocess_node(node, restricted)
         if err:
@@ -168,19 +597,47 @@ def _scan_restricted_subprocess(root: Path, restricted: str) -> str | None:
     return None
 
 
+def _collect_f03_targets(root: Path, app_sources: dict[str, str]) -> list[str]:
+    targets: set[str] = (
+        set(TCB_PYTHON_FILES) | set(EXEC_CALL_CEILINGS.keys()) | set(EXTRA_F03_FILES) | set(app_sources.keys())
+    )
+    scripts_dir = root / "backend" / "scripts"
+    if scripts_dir.is_dir():
+        for sp in sorted(scripts_dir.glob("*.py")):
+            targets.add(sp.relative_to(root).as_posix())
+    return sorted(targets)
+
+
+def _check_f03_exec_ceilings(root: Path, app_sources: dict[str, str]) -> str | None:
+    for rel in _collect_f03_targets(root, app_sources):
+        path = root / rel
+        if not path.is_file():
+            continue
+        hits = _count_exec_call_sites(path, app_sources.get(rel))
+        limit = EXEC_CALL_CEILINGS.get(rel, 0)
+        if len(hits) > limit:
+            summary = ", ".join(f"{line}:{kind}" for line, kind in hits)
+            return f"exec call-site ceiling exceeded in {rel}: {len(hits)} > {limit} ({summary})"
+    return None
+
+
 def _check_f03_no_banned_cli_or_env(root: Path) -> str | None:
     app_dir = root / "backend" / "app"
     if not app_dir.is_dir():
         return "missing backend/app"
+    app_sources: dict[str, str] = {}
     for p in sorted(app_dir.rglob("*.py")):
-        err = _scan_banned_tokens_in_file(_read(p), p.relative_to(root).as_posix())
+        src = _read(p)
+        rel = p.relative_to(root).as_posix()
+        app_sources[rel] = src
+        err = _scan_banned_tokens_in_file(src, rel)
         if err:
             return err
     for restricted in ("backend/app/agent.py", "backend/app/cli_models.py"):
-        err = _scan_restricted_subprocess(root, restricted)
+        err = _scan_restricted_subprocess(root, restricted, app_sources.get(restricted))
         if err:
             return err
-    return None
+    return _check_f03_exec_ceilings(root, app_sources)
 
 
 def _check_updater_guards(root: Path) -> str | None:
@@ -385,11 +842,13 @@ def _check_release_path_allowlist(
 
 
 def _validate_build_release_mod(mod: ModuleType) -> str | None:
-    allow_prefixes = getattr(mod, "ALLOWED_RELEASE_PREFIXES", None)
-    allow_exact = getattr(mod, "ALLOWED_RELEASE_EXACT", None)
-    verify_fn = getattr(mod, "verify_archive", None)
-    if not isinstance(allow_prefixes, tuple) or not isinstance(allow_exact, (set, frozenset)):
+    allow_prefixes: object = getattr(mod, "ALLOWED_RELEASE_PREFIXES", None)
+    allow_exact: object = getattr(mod, "ALLOWED_RELEASE_EXACT", None)
+    verify_fn: object = getattr(mod, "verify_archive", None)
+    if not _is_obj_tuple(allow_prefixes) or not _is_obj_set(allow_exact):
         return "installer/build_release.py must define ALLOWED_RELEASE_PREFIXES and ALLOWED_RELEASE_EXACT"
+    if not all(isinstance(p, str) for p in allow_prefixes):
+        return "installer/build_release.py ALLOWED_RELEASE_PREFIXES entries must be strings"
     if not callable(verify_fn):
         return "installer/build_release.py must define verify_archive()"
     return _check_release_path_allowlist(mod, allow_prefixes, allow_exact)
@@ -444,7 +903,7 @@ def _f09_record_target(tgt: str, pkg: str, mod_name: str, deps: set[str]) -> str
 def _collect_f09_file_deps(p: Path, pkg: str, mod_name: str) -> tuple[set[str], str | None]:
     pkg_parts = mod_name.split(".") if p.stem == "__init__" else mod_name.split(".")[:-1]
     deps: set[str] = set()
-    for node in ast.walk(ast.parse(_read(p), filename=str(p))):
+    for node in ast.walk(_parse_py(_read(p), str(p))):
         targets = (
             _f09_import_from_targets(pkg_parts, node)
             if isinstance(node, ast.ImportFrom)
@@ -502,16 +961,33 @@ def _check_f09_acyclic_security_ai(root: Path) -> str | None:
     return None
 
 
+def _check_one_escape_ceiling(
+    key: str,
+    val: int,
+    baseline: dict[str, object],
+    tcb_set: frozenset[str],
+) -> str | None:
+    parts = key.split("|", 2)
+    if len(parts) == 3 and parts[1] in tcb_set:
+        return f"TCB zero-debt escape violated: {key} {val} > 0" if val > 0 else None
+    prev = baseline.get(key, 0)
+    limit = prev if isinstance(prev, int) and not isinstance(prev, bool) else 0
+    return f"escape ceiling exceeded: {key} {val} > {limit}" if val > limit else None
+
+
 def _check_f10_escape_ceilings(root: Path) -> str | None:
     baseline_path = root / "policy" / "diagnostic-baseline.json"
     if not baseline_path.is_file():
         return "missing policy/diagnostic-baseline.json"
-    baseline = json.loads(_read(baseline_path)).get("counts", {})
+    raw_doc: object = json.loads(_read(baseline_path))
+    raw_counts: object = raw_doc.get("counts") if _is_obj_dict(raw_doc) else None
+    baseline = _as_str_dict(raw_counts) or {}
     counts = collect_escapes(root)
+    tcb_set = frozenset(TCB_ALL_FILES)
     for key, val in sorted(counts.items()):
-        limit = int(baseline.get(key, 0))
-        if val > limit:
-            return f"escape ceiling exceeded: {key} {val} > {limit}"
+        err = _check_one_escape_ceiling(key, val, baseline, tcb_set)
+        if err:
+            return err
     return None
 
 
@@ -1543,7 +2019,7 @@ def _collect_pkg_f12_candidates(
     for p in sorted(pkg_dir.rglob("*.py")):
         rel = p.relative_to(root).as_posix()
         mod = _module_from_rel(rel)
-        for node in ast.parse(_read(p), filename=str(p)).body:
+        for node in _parse_py(_read(p), str(p)).body:
             if _is_candidate_export(node, rel):
                 candidates[(mod, node.name)] = (rel, node.lineno)
                 cand_mods.add(mod)
@@ -1611,10 +2087,10 @@ def _push_child_stmts(stack: list[ast.AST], node: ast.AST) -> None:
     if isinstance(node, (ast.ExceptHandler, ast.match_case)):
         stack.extend(node.body)
         return
-    for field in ("body", "orelse", "handlers", "finalbody", "cases"):
-        sub = getattr(node, field, None)
-        if isinstance(sub, list):
-            stack.extend(sub)
+    for field_name in ("body", "orelse", "handlers", "finalbody", "cases"):
+        sub: object = getattr(node, field_name, None)
+        if _is_obj_list(sub):
+            stack.extend(item for item in sub if isinstance(item, ast.AST))
 
 
 def _record_import_stmt(node: ast.Import, alias_map: dict[str, str]) -> None:
@@ -1814,6 +2290,33 @@ def _reachable_candidates(
     return live
 
 
+def _is_test_py_file(rel: str, p: Path) -> bool:
+    return p.name.startswith("test_") and "/tests/" in f"/{rel}"
+
+
+def _build_f12_non_test_re(mods: set[str]) -> re.Pattern[bytes]:
+    parts = b"|".join(re.escape(m.encode("utf-8")) for m in sorted(mods))
+    return re.compile(
+        rb"(?m)^[ \t]*(?:from\s+\.|from\s+[\w.]+\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:" + parts + rb")\b)"
+    )
+
+
+def _build_f12_test_hint_re(
+    cand_mods: set[str],
+    resolved_sym: dict[tuple[str, str], tuple[str, str]],
+    remaining: set[tuple[str, str]],
+) -> re.Pattern[bytes]:
+    tokens = {"ai", "security"}
+    tokens.update(m.rsplit(".", 1)[-1] for m in cand_mods)
+    tokens.update(sym for _, sym in remaining)
+    for key, tgt in resolved_sym.items():
+        if tgt in remaining:
+            tokens.update((key[1], tgt[1]))
+    tokens.discard("")
+    parts = b"|".join(re.escape(tok.encode("utf-8")) for tok in sorted(tokens))
+    return re.compile(rb"\b(?:" + parts + rb")\b|from\s+\.|import\s+\*")
+
+
 def _parse_f12_trees(
     py_files: list[tuple[str, Path, bytes]],
     known_mods: set[str],
@@ -1823,7 +2326,7 @@ def _parse_f12_trees(
     parsed_trees: list[tuple[str, str, ast.Module]] = []
     for rel, p, raw in py_files:
         mod = _module_from_rel(rel)
-        tree = ast.parse(raw, filename=str(p))
+        tree = _parse_py(raw.decode("utf-8", errors="ignore"), str(p))
         parsed_trees.append((rel, mod, tree))
         file_sym_imports[rel], file_aliases[rel] = _extract_file_imports(tree, mod, rel.endswith("/__init__.py"), known_mods)
     return parsed_trees, file_sym_imports, file_aliases
@@ -1843,21 +2346,123 @@ def _format_unused_exports(
     )
 
 
+def _select_f12_non_test_batch(
+    non_test_files: list[tuple[str, Path, bytes]],
+    parsed_rels: set[str],
+    cand_mods: set[str],
+    wave_re: re.Pattern[bytes],
+) -> list[tuple[str, Path, bytes]]:
+    batch: list[tuple[str, Path, bytes]] = []
+    for item in non_test_files:
+        rel, _, raw = item
+        if rel in parsed_rels:
+            continue
+        if _module_from_rel(rel) in cand_mods or wave_re.search(raw) is not None:
+            batch.append(item)
+    return batch
+
+
+def _parse_non_test_waves(
+    candidates: dict[tuple[str, str], tuple[str, int]],
+    non_test_files: list[tuple[str, Path, bytes]],
+    cand_mods: set[str],
+    known_mods: set[str],
+) -> tuple[
+    list[tuple[str, str, ast.Module]],
+    dict[str, dict[str, tuple[str, str]]],
+    dict[str, dict[str, str]],
+    dict[tuple[str, str], tuple[str, str]],
+]:
+    active_mods = {"ai", "security"} | {m.rsplit(".", 1)[-1] for m in cand_mods if m}
+    parsed_rels: set[str] = set()
+    parsed_trees: list[tuple[str, str, ast.Module]] = []
+    file_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
+    file_aliases: dict[str, dict[str, str]] = {}
+    resolved_sym: dict[tuple[str, str], tuple[str, str]] = {}
+    while True:
+        batch = _select_f12_non_test_batch(non_test_files, parsed_rels, cand_mods, _build_f12_non_test_re(active_mods))
+        if not batch:
+            break
+        parsed_rels.update(it[0] for it in batch)
+        b_trees, b_sym, b_alias = _parse_f12_trees(batch, known_mods)
+        parsed_trees.extend(b_trees)
+        file_sym_imports.update(b_sym)
+        file_aliases.update(b_alias)
+        resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports)
+        active_mods.update(m.rsplit(".", 1)[-1] for m, _ in resolved_sym if m)
+    return parsed_trees, file_sym_imports, file_aliases, resolved_sym
+
+
+def _scan_f12_trees(
+    trees_to_scan: list[tuple[str, str, ast.Module]],
+    cand_mods: set[str],
+    state: tuple[
+        dict[tuple[str, str], tuple[str, int]],
+        dict[str, dict[str, tuple[str, str]]],
+        dict[str, dict[str, str]],
+        dict[tuple[str, str], tuple[str, str]],
+    ],
+    graph: tuple[set[tuple[str, str]], dict[tuple[str, str], set[tuple[str, str]]]],
+) -> None:
+    candidates, file_sym_imports, file_aliases, resolved_sym = state
+    target_mods = {m for m, _ in resolved_sym}
+    for rel, mod, tree in trees_to_scan:
+        maps = (file_sym_imports.get(rel, {}), file_aliases.get(rel, {}))
+        if _file_may_reference_candidates(mod, cand_mods, maps, resolved_sym, target_mods):
+            _scan_file_tree(tree, mod, (candidates, maps[0], maps[1], resolved_sym), graph)
+
+
+def _scan_f12_test_fallback(
+    py_files: list[tuple[str, Path, bytes]],
+    cand_mods: set[str],
+    known_mods: set[str],
+    remaining: set[tuple[str, str]],
+    state: tuple[
+        dict[tuple[str, str], tuple[str, int]],
+        list[tuple[str, str, ast.Module]],
+        dict[str, dict[str, tuple[str, str]]],
+        dict[str, dict[str, str]],
+        dict[tuple[str, str], tuple[str, str]],
+    ],
+) -> set[tuple[str, str]]:
+    candidates, parsed_trees, file_sym_imports, file_aliases, resolved_sym = state
+    hint_re = _build_f12_test_hint_re(cand_mods, resolved_sym, remaining)
+    test_files = [item for item in py_files if _is_test_py_file(item[0], item[1]) and hint_re.search(item[2]) is not None]
+    if test_files:
+        t_trees, t_sym, t_alias = _parse_f12_trees(test_files, known_mods)
+        parsed_trees.extend(t_trees)
+        file_sym_imports.update(t_sym)
+        file_aliases.update(t_alias)
+        resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports)
+    roots: set[tuple[str, str]] = set()
+    edges: dict[tuple[str, str], set[tuple[str, str]]] = {k: set() for k in candidates}
+    _scan_f12_trees(parsed_trees, cand_mods, (candidates, file_sym_imports, file_aliases, resolved_sym), (roots, edges))
+    return _reachable_candidates(roots, edges)
+
+
 def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
     candidates, cand_mods = _collect_f12_candidates(root)
     if not candidates:
         return None
     py_files, known_mods = _collect_py_files_and_mods(root, cand_mods)
-    parsed_trees, file_sym_imports, file_aliases = _parse_f12_trees(py_files, known_mods)
-    resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports)
+    non_test_files = [item for item in py_files if not _is_test_py_file(item[0], item[1])]
+    parsed_trees, file_sym_imports, file_aliases, resolved_sym = _parse_non_test_waves(
+        candidates, non_test_files, cand_mods, known_mods
+    )
     roots: set[tuple[str, str]] = set()
     edges: dict[tuple[str, str], set[tuple[str, str]]] = {k: set() for k in candidates}
-    target_mods = {m for m, _ in resolved_sym}
-    for rel, mod, tree in parsed_trees:
-        maps = (file_sym_imports.get(rel, {}), file_aliases.get(rel, {}))
-        if _file_may_reference_candidates(mod, cand_mods, maps, resolved_sym, target_mods):
-            _scan_file_tree(tree, mod, (candidates, maps[0], maps[1], resolved_sym), (roots, edges))
-    return _format_unused_exports(candidates, _reachable_candidates(roots, edges))
+    _scan_f12_trees(parsed_trees, cand_mods, (candidates, file_sym_imports, file_aliases, resolved_sym), (roots, edges))
+    live = _reachable_candidates(roots, edges)
+    remaining = set(candidates) - live
+    if remaining:
+        live = _scan_f12_test_fallback(
+            py_files,
+            cand_mods,
+            known_mods,
+            remaining,
+            (candidates, parsed_trees, file_sym_imports, file_aliases, resolved_sym),
+        )
+    return _format_unused_exports(candidates, live)
 
 
 RULES = (
@@ -1881,6 +2486,7 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args()
     target = args.root.resolve()
+    _AST_CACHE.clear()
     t0 = time.monotonic()
     failures: list[str] = []
     for rule_id, fn in RULES:

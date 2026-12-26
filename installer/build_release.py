@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import errno
-import importlib
+import importlib.util
 import io
 import os
 import posixpath
@@ -34,7 +34,9 @@ import time
 import zipfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -132,15 +134,57 @@ REQUIRED_UNIX_EXEC_SCRIPTS: tuple[str, ...] = (
 )
 
 
-def is_protected_path(rel_posix: str) -> bool:
-    backend_dir = str(ROOT / "backend")
-    if backend_dir not in sys.path:
-        sys.path.insert(0, backend_dir)
-    updater_mod = importlib.import_module("app.updater")
-    fn = getattr(updater_mod, "is_protected_path", None)
-    if not callable(fn):
-        raise TypeError("backend/app/updater.py must export is_protected_path")
-    return bool(fn(rel_posix))
+def _pop_app_modules() -> dict[str, ModuleType]:
+    saved: dict[str, ModuleType] = {}
+    for k in [name for name in sys.modules if name == "app" or name.startswith("app.")]:
+        saved[k] = sys.modules.pop(k)
+    return saved
+
+
+def _restore_app_modules(saved: dict[str, ModuleType]) -> None:
+    for k in [name for name in sys.modules if name == "app" or name.startswith("app.")]:
+        del sys.modules[k]
+    sys.modules.update(saved)
+
+
+@contextmanager
+def _isolated_updater_import(backend_dir: Path) -> Generator[None]:
+    saved_path = list(sys.path)
+    saved_bytecode = sys.dont_write_bytecode
+    saved_mods = _pop_app_modules()
+    try:
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(backend_dir))
+        yield
+    finally:
+        sys.dont_write_bytecode = saved_bytecode
+        sys.path[:] = saved_path
+        _restore_app_modules(saved_mods)
+
+
+@lru_cache(maxsize=4)
+def _load_is_protected_path(backend_dir: Path) -> Callable[[str], bool]:
+    updater_py = backend_dir / "app" / "updater.py"
+    if not updater_py.is_file():
+        raise RuntimeError(f"Missing updater policy module: {updater_py}")
+    spec = importlib.util.spec_from_file_location("_poa_build_updater", updater_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load updater module from {updater_py}")
+    with _isolated_updater_import(backend_dir):
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn: object = getattr(mod, "is_protected_path", None)
+        if not callable(fn):
+            raise TypeError(f"{updater_py} does not export is_protected_path")
+
+        def _check(rel_posix: str) -> bool:
+            return bool(fn(rel_posix))
+
+        return _check
+
+
+def _is_protected_path(rel_posix: str) -> bool:
+    return _load_is_protected_path(ROOT / "backend")(rel_posix)
 
 
 def read_app_version() -> str:
@@ -152,7 +196,7 @@ def read_app_version() -> str:
 
 
 def _should_include_tracked(rel_posix: str) -> bool:
-    if is_protected_path(rel_posix):
+    if _is_protected_path(rel_posix):
         return False
     rel_cf = rel_posix.casefold()
     if rel_cf in _EXCLUDED_EXACT_CF:
@@ -226,7 +270,7 @@ def _validate_stage_source(rel: str, resolved_root: Path) -> Path | None:
     if not resolved_src.is_relative_to(resolved_root):
         raise ValueError(f"Refusing release source outside repo root: {rel!r}")
     resolved_rel = resolved_src.relative_to(resolved_root).as_posix()
-    if is_protected_path(resolved_rel) or not _should_include_tracked(resolved_rel):
+    if _is_protected_path(resolved_rel) or not _should_include_tracked(resolved_rel):
         raise ValueError(f"Refusing protected or excluded release source: {rel!r}")
     return cur
 
@@ -251,7 +295,7 @@ def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> 
     resolved_root = ROOT.resolve()
     for f in sorted(frontend_out.rglob("*")):
         rel = f.relative_to(ROOT).as_posix()
-        if rel in seen or is_protected_path(rel):
+        if rel in seen or _is_protected_path(rel):
             continue
         src = _validate_stage_source(rel, resolved_root)
         if src is None:
@@ -588,6 +632,8 @@ def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generat
 
 @contextmanager
 def _posix_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
+    if sys.platform == "win32":
+        raise RuntimeError("posix file lock requires POSIX")
     import fcntl
 
     _wait_for_lock(
