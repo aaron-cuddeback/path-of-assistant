@@ -453,7 +453,7 @@ def test_questions_and_negations_do_not_offer_the_tool(monkeypatch, text):
 
 
 def test_equip_block_says_to_stay_silent_unless_the_user_states_it():
-    block = agent._format_equip_tool_block("abc", None)
+    block = agent._format_equip_tool_block("abc")
     assert "ONLY" in block and "do not mention this tool" in block
     assert "NEVER run it because you recommended the item" in block
 
@@ -719,27 +719,29 @@ def test_compared_item_with_a_pob2_result_is_not_called_unconfirmed():
     assert "needs PoB2 to confirm" in agent._format_overlay_compare_block([{"data": data}])
 
 
-# --- the equip command and working notes in the answer ------------------------
+# --- the equip/respec MCP tool blocks and working notes in the answer --------
 
 
-def test_tool_commands_have_no_backslashes_for_bash(monkeypatch):
-    monkeypatch.setattr(agent, "PYTHON_EXE", r"C:\dev\app\backend\.venv\Scripts\python.exe")
-    expected = "C:/dev/app/backend/.venv/Scripts/python.exe scripts/poe2_tool.py"
+def test_tool_blocks_use_mcp_tools_without_shell_commands():
     prompt = agent._build_system_prompt("wiki_only", "gemini")
     assert "NO shell" in prompt
-    block = agent._format_equip_tool_block("abc", None)
-    assert f"{expected} equip-compared --session abc" in block
-    assert "\\" not in block
+    equip_block = agent._format_equip_tool_block("abc")
+    respec_block = agent._format_respec_tool_block("abc")
+    assert 'poe2_equip_compared(session_id="abc")' in equip_block
+    assert "scripts/poe2_tool.py" not in equip_block and "python" not in equip_block.lower()
+    assert 'poe2_passive_respec(session_id="abc"' in respec_block
+    assert "scripts/poe2_tool.py" not in respec_block and "python" not in respec_block.lower()
 
 
 def test_equip_block_uses_a_slot_the_user_already_named():
-    block = agent._format_equip_tool_block("abc", None)
-    assert "already names the slot" in block and "--slot left" in block
+    block = agent._format_equip_tool_block("abc")
+    assert "already names the slot" in block and 'slot="left"' in block
 
 
 def test_prompt_keeps_working_notes_out_of_the_answer():
     assert "failed attempts" in agent._build_system_prompt("wiki_only", "gemini")
-    assert "failed attempts" in agent._format_equip_tool_block("abc", None)
+    assert "failed attempts" in agent._format_equip_tool_block("abc")
+    assert "failed attempts" in agent._format_respec_tool_block("abc")
 
 
 def test_every_gemini_turn_includes_loaded_build_context(store):

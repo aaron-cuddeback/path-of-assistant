@@ -9,7 +9,6 @@ import json
 import logging
 import re
 import shutil
-import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -55,24 +54,6 @@ _IMAGE_EXT_BY_MIME = {
 # can exceed that and raise "Separator is not found, and chunk exceed the
 # limit" (asyncio.LimitOverrunError), killing the whole CLI turn.
 CLI_STREAM_READ_LIMIT = 16 * 1024 * 1024
-
-
-def _resolve_python_exe() -> str:
-    win_py = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
-    if win_py.exists():
-        return str(win_py)
-    unix_py = BACKEND_DIR / ".venv" / "bin" / "python"
-    if unix_py.exists():
-        return str(unix_py)
-    return sys.executable
-
-
-PYTHON_EXE = _resolve_python_exe()
-
-
-def _python_for_shell() -> str:
-    """The interpreter path for commands the model runs: Bash (Claude on Windows) drops backslashes."""
-    return PYTHON_EXE.replace("\\", "/")
 
 
 _NO_WORKING_NOTES = (
@@ -1686,20 +1667,17 @@ def _equip_tool_wanted(session_id: str | None, latest_user_text: str) -> bool:
         return False
 
 
-def _format_respec_tool_block(session_id: str, api_base_url: str | None) -> str:
-    """Prompt block for the passive respec tool, given with every loaded PoB2 build. The model decides, in any language."""
-    command = f"{_python_for_shell()} scripts/poe2_tool.py passive-respec --session {session_id}"
-    if api_base_url:
-        command += f" --api {api_base_url}"
+def _format_respec_tool_block(session_id: str) -> str:
+    """Prompt block for the passive respec MCP tool, given with every loaded PoB2 build. The model decides, in any language."""
     return (
         "### PASSIVE RESPEC TOOL (measured by the user's Path of Building 2)\n"
         "Use it when the user asks where their next passive points should go for damage or survival, which passives are "
         "wasted or can be refunded, or how to respec. Not for questions about one named passive or a path to it, and "
-        "do not mention it otherwise. Run once per goal (it can take around 20 seconds):\n"
-        f"`{command} --goal <no_loss|dps|ehp> --mode <next|respec> --points <1-{MAX_POINTS}>`\n"
-        "- `next` spends N new points; `respec` refunds up to N passives and spends those points again. `no_loss`: "
-        "neither DPS nor EHP may fall. Take N from the user's message, else 5. Add `--weapon-set 1` (2, 3) only for "
-        "weapon set points.\n"
+        "do not mention it otherwise. Call once per goal (it can take around 20 seconds):\n"
+        f'`poe2_passive_respec(session_id="{session_id}", goal="<no_loss|dps|ehp>", mode="<next|respec>", points=<1-{MAX_POINTS}>)`\n'
+        "- `mode=\"next\"` spends N new points; `mode=\"respec\"` refunds up to N passives and spends those points again. "
+        "`goal=\"no_loss\"`: neither DPS nor EHP may fall. Take `points` from the user's message, else 5. Pass "
+        "`weapon_set=1` (2, 3) only for weapon set points.\n"
         "- Report only passives and numbers from the result: `remove`, `add` (in that order), DPS and EHP before and "
         "after, and what gets lower in `changes`. Say \"no DPS/EHP loss\", never that a passive is free or useless, and "
         "that this is the best result found, not a guaranteed optimum. Pass on `no_effect` (PoB2 sees no change, often "
@@ -1714,19 +1692,16 @@ def _format_respec_tool_block(session_id: str, api_base_url: str | None) -> str:
     )
 
 
-def _format_equip_tool_block(session_id: str, api_base_url: str | None) -> str:
-    """Prompt block for the one tool that changes the session build (see /api/overlay/equip-last-compared)."""
-    command = f"{_python_for_shell()} scripts/poe2_tool.py equip-compared --session {session_id}"
-    if api_base_url:
-        command += f" --api {api_base_url}"
+def _format_equip_tool_block(session_id: str) -> str:
+    """Prompt block for the one MCP tool that changes the session build (see /api/overlay/equip-last-compared)."""
     return (
         "### \"I EQUIPPED IT\" TOOL (updates the session build)\n"
         "The user compares items on the in-game overlay or by pasting them into this chat. When, and ONLY when, the user's latest message "
         "plainly states that they have already equipped that compared item in game (for example \"I equipped "
-        "it\", \"equipped\", \"taktım\", \"giydim\", \"kuşandım\"), run exactly:\n"
-        f"`{command}`\n"
-        "- If the message already names the slot (\"in the left ring slot\", \"sağ yüzüğe taktım\"), add "
-        "`--slot left` or `--slot right` to that command right away.\n"
+        "it\", \"equipped\", \"taktım\", \"giydim\", \"kuşandım\"), call exactly:\n"
+        f'`poe2_equip_compared(session_id="{session_id}")`\n'
+        "- If the message already names the slot (\"in the left ring slot\", \"sağ yüzüğe taktım\"), pass "
+        "`slot=\"left\"` or `slot=\"right\"` in that call right away.\n"
         "- It equips the item of the LAST comparison into this session's build, so the user does not "
         "have to re-import from PoB2. It never touches the PoB2 save file.\n"
         "- This block is attached automatically whenever there is a recent comparison, so its being "
@@ -1742,7 +1717,7 @@ def _format_equip_tool_block(session_id: str, api_base_url: str | None) -> str:
         "PoB2 or Undo equipped above the chat input discards it).\n"
         "- `ok: false`: nothing was changed. Relay `message` in the user's language and do not retry, except "
         "for `error: slot_required`: ask the user which slot (e.g. left or right ring) and, once they answer, "
-        "run it again with `--slot left` or `--slot right`.\n"
+        "call `poe2_equip_compared` again with `slot=\"left\"` or `slot=\"right\"`.\n"
         f"- {_NO_WORKING_NOTES}"
     )
 
@@ -1937,12 +1912,12 @@ async def _answer_chat_turn(
     equip_tool_offered = bool(active_session) and _equip_tool_wanted(session_id, latest_user_text)
     build_marker_before = None
     if equip_tool_offered and session_id:
-        precomputed_blocks.append(_format_equip_tool_block(session_id, api_base_url))
+        precomputed_blocks.append(_format_equip_tool_block(session_id))
         build_marker_before = _session_build_marker(session_id)
 
     respec_tool_offered = bool(active_session and session_id and (loaded_build or {}).get("pob_xml_path"))
     if respec_tool_offered:
-        precomputed_blocks.append(_format_respec_tool_block(session_id, api_base_url))
+        precomputed_blocks.append(_format_respec_tool_block(session_id))
         take_chat_result(session_id)  # left over from an answer that was stopped
 
     upload_dir: Path | None = None

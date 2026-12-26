@@ -592,8 +592,9 @@ def test_agent_offers_the_tool_only_on_an_equip_statement(monkeypatch):
     assert agent._equip_tool_wanted("s1", "done, it's on")
     assert not agent._equip_tool_wanted("s2", "done, it's on")
 
-    block = agent._format_equip_tool_block("abc-123", "http://127.0.0.1:8765")
-    assert "equip-compared --session abc-123 --api http://127.0.0.1:8765" in block
+    block = agent._format_equip_tool_block("abc-123")
+    assert 'poe2_equip_compared(session_id="abc-123")' in block
+    assert "scripts/poe2_tool.py" not in block
     assert "NEVER run it because you recommended the item" in block
     assert "slot_required" in block and block.isascii() is False  # carries the Turkish trigger words
 

@@ -273,4 +273,16 @@ def test_mcp_equip_compared_needs_no_session_id(monkeypatch):
         mcp_server, "equip_last_compared", lambda session_id, slot=None: calls.append((session_id, slot)) or {"ok": True}
     )
     assert asyncio.run(mcp_server.poe2_equip_compared(slot="left")) == {"ok": True}
-    assert calls == [(None, "left")]
+    assert asyncio.run(mcp_server.poe2_equip_compared(session_id=" sess-42 ", slot="right")) == {"ok": True}
+    assert asyncio.run(mcp_server.poe2_equip_compared(session_id="   ")) == {"ok": True}
+    assert calls == [(None, "left"), ("sess-42", "right"), (None, None)]
+
+
+def test_mcp_gemini_declarations_expose_session_id_for_session_tools():
+    from app.ai.mcp_chat import mcp_tools_to_gemini_declarations
+
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    decls = {d["name"]: d for d in mcp_tools_to_gemini_declarations(tools)}
+    for tool_name in ("poe2_passive_respec", "poe2_equip_compared"):
+        props = decls[tool_name]["parameters"]["properties"]
+        assert "session_id" in props
