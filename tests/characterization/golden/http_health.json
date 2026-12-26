@@ -8,10 +8,10 @@
     "fast": "gemini-3.5-flash-lite"
   },
   "passive_tree": {
-    "nodes": 5422,
+    "nodes": 5443,
     "version": "1_0"
   },
   "redis_configured": false,
   "status": "ok",
-  "version": "1.8.8"
+  "version": "1.10.3"
 }

@@ -429,14 +429,14 @@ def test_price_check_refuses_when_a_filter_could_not_be_matched():
     async def run():
         async with _client(calls) as client:
             return await price_check(
-                {"category": "ring", "stats": ["+60 zu maximalem Leben"]},
+                {"category": "ring", "stats": ["+60 do maksymalnego życia"]},
                 client=client, guard=RateGuard(), data=DATA,
             )
 
     out = asyncio.run(run())
     assert calls == []  # nothing was sent, so no rate-limit budget is spent on a wrong search
     assert out["error"] == "unresolved_filters"
-    assert out["unresolved"] == ["stat: +60 zu maximalem Leben"]
+    assert out["unresolved"] == ["stat: +60 do maksymalnego życia"]
     assert "English" in out["message"] and out["url"]
 
 
@@ -692,6 +692,36 @@ def test_a_cloudflare_page_is_a_structured_error_and_starts_a_back_off():
 def test_another_http_error_is_structured_too():
     out, _ = _run_with(lambda request, n: httpx.Response(500, text="oops"))
     assert out["error"] == "trade_http_error" and out["status"] == 500
+    assert "detail" not in out  # a non-JSON body adds nothing
+
+
+@pytest.mark.parametrize(
+    "body, detail",
+    [
+        ({"error": {"code": 2, "message": "Invalid query"}}, "Invalid query"),
+        ({"error": "Query is too complex."}, "Query is too complex."),
+    ],
+)
+def test_an_http_error_says_why_the_trade_site_refused(body, detail):
+    out, _ = _run_with(lambda request, n: httpx.Response(400, json=body))
+    assert out["error"] == "trade_http_error" and out["status"] == 400
+    assert out["detail"] == detail
+    assert f"(HTTP 400) ({detail})" in out["message"]
+
+
+@pytest.mark.parametrize(
+    "body, detail",
+    [
+        (b'{"error": {"message": "Bad\\n\\n# query\\u001b[31m \\u202ehere\\ud800"}}', "Bad # query[31m here"),
+        (b'{"error": {"message": ["not", "text"]}}', None),
+        (b"[" * 200_000, None),
+        (b'["not", "an", "object"]', None),
+        (b'{"error": "' + b"x" * 5000 + b'"}', "x" * 200),
+    ],
+)
+def test_an_odd_refusal_body_stays_a_structured_error(body, detail):
+    out, _ = _run_with(lambda request, n: httpx.Response(400, content=body))
+    assert out["error"] == "trade_http_error" and out.get("detail") == detail
 
 
 def test_a_failed_second_fetch_gives_a_partial_result():

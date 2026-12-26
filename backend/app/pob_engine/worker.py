@@ -19,6 +19,8 @@ from typing import TypeGuard
 HEADLESS_LUA = Path(__file__).resolve().parent / "headless.lua"
 CAPABILITY_JAIL_LUA = Path(__file__).resolve().parent / "capability_jail.lua"
 LUA_GLOBALSINDEX = -10002
+# Passive respec: these take the whole request as their JSON argument
+_TREE_FUNCTIONS = {"tree_state": "poa_tree_state", "try_tree": "poa_try_tree", "tree_apply": "poa_tree_apply"}
 
 _POSIX_LUAJIT_PATHS = (
     "/usr/lib/x86_64-linux-gnu/libluajit-5.1.so.2",
@@ -73,6 +75,16 @@ def find_luajit_library(install_dir: Path | None = None) -> str | None:
             return soname
         except OSError:
             continue
+
+    # The native macOS PoB2 app ships its own: <app>/Contents/Frameworks, next to Contents/Resources/src.
+    # Only when it loads: it is built for Apple Silicon and an Intel Python cannot use it
+    if sys.platform == "darwin" and install_dir is not None:
+        for bundled in sorted((install_dir.parent.parent / "Frameworks").glob("libluajit-5.1*.dylib")):
+            try:
+                ctypes.CDLL(str(bundled))
+                return str(bundled)
+            except OSError:
+                continue
 
     return None
 
@@ -228,6 +240,8 @@ _SIMPLE_LUA_OPS: dict[str, tuple[str, str | None]] = {
     "audit": ("poa_audit", None),
     "gems": ("poa_gems", None),
     "skills": ("poa_skills", None),
+    "without_barrage": ("poa_without_barrage", None),
+    "item_mods": ("poa_item_mods", "item"),
 }
 
 
@@ -285,13 +299,34 @@ def _str_field(req: dict[str, object], key: str) -> str:
     return str(val) if val else ""
 
 
-def _worker_op_call(req: dict[str, object]) -> tuple[str, str] | None:
-    op = req.get("op")
+def _structured_op_call(op: str, req: dict[str, object]) -> tuple[str, str] | None:
     if op == "equip":
         return "poa_equip", json.dumps({"item": _str_field(req, "item"), "slot": _str_field(req, "slot")})
     if op == "try_mods":
         return "poa_try_mods", json.dumps({"slot": _str_field(req, "slot"), "variants": req.get("variants") or []})
-    entry = _SIMPLE_LUA_OPS.get(op) if isinstance(op, str) else None
+    if op == "damage_skill":
+        return "poa_damage_skill", json.dumps({"prefer": _str_field(req, "prefer")})
+    if op == "try_supports":
+        return "poa_try_supports", json.dumps({k: req.get(k) for k in ("group", "variants", "budget_ms")})
+    if op == "support_conditions":
+        return "poa_support_conditions", json.dumps({"group": req.get("group")})
+    if op == "runes":
+        return "poa_runes", json.dumps({k: req[k] for k in ("variants", "budget_ms") if k in req})
+    if op == "trade_weights":
+        return "poa_trade_weights", json.dumps(req.get("params") or {})
+    if op in _TREE_FUNCTIONS:
+        return _TREE_FUNCTIONS[op], json.dumps({k: v for k, v in req.items() if k != "op"})
+    return None
+
+
+def _worker_op_call(req: dict[str, object]) -> tuple[str, str] | None:
+    op = req.get("op")
+    if not isinstance(op, str):
+        return None
+    structured = _structured_op_call(op, req)
+    if structured is not None:
+        return structured
+    entry = _SIMPLE_LUA_OPS.get(op)
     if entry is None:
         return None
     lua_fn, arg_key = entry

@@ -320,6 +320,7 @@ test("overlay helpers encode query, handle errors, and build attachments and pro
     session_id: "s1",
     slot_override: "Ring",
     source: "hotkey",
+    without_build: false,
   });
   await assert.rejects(() => compareOverlayItem("raw"), /cannot compare/);
   assert.deepStrictEqual(parseJsonBody(calls[4]), {
@@ -327,6 +328,7 @@ test("overlay helpers encode query, handle errors, and build attachments and pro
     session_id: null,
     slot_override: null,
     source: "manual",
+    without_build: false,
   });
   await assert.rejects(() => compareOverlayItem("raw"), /Item compare failed \(502\)/);
 
@@ -361,15 +363,15 @@ test("overlay helpers encode query, handle errors, and build attachments and pro
 
   assert.strictEqual(
     askAboutComparison(makeComparison()).prompt,
-    'Should I swap in "Starforge" for my Weapon? Summary: +12% DPS. Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
+    'Should I swap in "Starforge" for my current Weapon? Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
   );
   assert.strictEqual(
     askAboutComparison(makeComparison({ candidate: { base_type: "Wand" } })).prompt,
-    'Should I swap in "Wand" for my Weapon? Summary: +12% DPS. Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
+    'Should I swap in "Wand" for my current Weapon? Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
   );
   assert.strictEqual(
     askAboutComparison(makeComparison({ candidate: {} })).prompt,
-    'Should I swap in "this item" for my Weapon? Summary: +12% DPS. Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
+    'Should I swap in "Weapon" for my current Weapon? Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.'
   );
 });
 

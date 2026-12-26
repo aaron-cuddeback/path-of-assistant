@@ -45,7 +45,7 @@ TRADE_DATA_URL = TRADE_SITE + "/api/trade2/data/{kind}"
 TRADE_SEARCH_URL = TRADE_SITE + "/trade2/search/poe2/{league}"
 # Keep in step with the FastAPI app version in app/main.py (importing it here would be
 # circular); tests/test_trade.py fails when the two drift apart.
-APP_VERSION = "1.8.8"
+APP_VERSION = "1.10.3"
 # Shape required by GGG's developer docs: {name}/{version} (contact: {contact}).
 HEADERS = {
     "User-Agent": (
@@ -72,6 +72,9 @@ CATEGORY_ALIASES = {
     "2h mace": "weapon.twomace",
     "1h axe": "weapon.oneaxe",
     "1h mace": "weapon.onemace",
+    "staves": "weapon.staff",
+    "quarterstaves": "weapon.warstaff",
+    "foci": "armour.focus",
     "helm": "armour.helmet",
     "helmet": "armour.helmet",
     "body armour": "armour.chest",
@@ -725,6 +728,13 @@ def pick_default_league(leagues_data: list[dict[str, Any]]) -> str:
     return "Standard"
 
 
+def cached_league() -> str:
+    """The current league from trade data already on this computer, '' if there is none. Never fetches."""
+    entry = _data_cache.get("leagues") or _read_disk_cache(DATA_CACHE_PATH)[0].get("leagues")
+    league = pick_default_league(entry[1]) if entry else "Standard"
+    return "" if league == "Standard" else league
+
+
 def _num(value: Any) -> Any:
     """Keep URLs tidy: 12.0 -> 12."""
     if isinstance(value, float) and value.is_integer():
@@ -752,6 +762,13 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
     ``unresolved`` (and explained in ``warnings``). A mod that does not name one trade stat
     is left out the same way, and ``stat_candidates`` lists the stats it could mean
     ({requested, candidates: [{id, text, type}]}) for a second call with exact text.
+
+    ``spec["weighted_sum"]`` ({min, mods: [{id, text, weight}], max_filters}, best mod first; made by
+    ``app.weighted_trade``) puts a "weight" group in front of the others and sorts by it; ``weights``
+    in the result lists the mods it uses.
+
+    ``spec["min_matches"]`` asks for at least that many of the ``stats`` instead of all of them, and
+    ``spec["roll_share"]`` (made by ``app.item_upgrades``) lowers their minimums, e.g. 0.8 for 80%.
 
     ``query.stats`` is a list of groups: one "and" group with the ordinary mod filters, then
     one "count" group (at least 1) for each mod the trade site lists under several stat IDs.
@@ -949,6 +966,8 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
     stat_candidates: list[dict[str, Any]] = []
     # One 'count' group (at least 1 of N) per mod the trade site lists under several IDs.
     either_groups: list[dict[str, Any]] = []
+    min_matches = amount("min_matches")
+    roll_share = spec.get("roll_share") or 1
     raw_stats = spec.get("stats")
     if raw_stats is None:
         raw_stats = []
@@ -1024,6 +1043,8 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
                 min_value = first_number(text.partition(" ")[2])
             else:
                 min_value = first_number(english or lookup, hit["text"])
+        if roll_share != 1 and min_value is not None and min_value > 0:
+            min_value = _num(round(min_value * roll_share, 1))
         value = _range(min_value, max_value)
         ids = hit.get("ids") or [hit["id"]]
         members = [{"id": sid, "disabled": False, **({"value": value} if value else {})} for sid in ids]
@@ -1063,6 +1084,28 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
     if not query["stats"][0]["filters"]:
         query["stats"] = []
     query["stats"].extend(either_groups)
+    if min_matches and len(resolved_stats) > min_matches:
+        # One group for all mods: the stats of a mod that the site lists several times count as they are
+        members = [member for group in query["stats"] for member in group["filters"]]
+        query["stats"] = [{"type": "count", "value": {"min": max(1, int(min_matches))}, "filters": members, "disabled": False}]
+    weights: list[dict[str, Any]] = []
+    weighted_sum = spec.get("weighted_sum")
+    if weighted_sum:
+        # An ID the site does not know makes it refuse the whole search
+        known = {e.get("id") for group in stats_data for e in group.get("entries") or []}
+        room = weighted_sum["max_filters"] - sum(len(group["filters"]) for group in query["stats"])
+        weights = [
+            {"id": mod["id"], "text": mod["text"], "weight": float(f"{mod['weight']:.3g}")}
+            for mod in weighted_sum["mods"] if not known or mod["id"] in known
+        ][:max(0, room)]
+    if weights:
+        # First, because the sort names its group by position
+        query["stats"].insert(0, {
+            "type": "weight",
+            "value": {"min": _num(round(weighted_sum["min"], 1))},
+            "filters": [{"id": w["id"], "value": {"weight": _num(w["weight"])}} for w in weights],
+        })
+        put("misc_filters", "mirrored", {"option": "false"})
     if not filters:
         del query["filters"]
 
@@ -1073,7 +1116,7 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
             f"about {stale.get('age_hours', '?')} h old; a mod or league added since then may be missing."
         )
 
-    payload = {"query": query, "sort": {"price": "asc"}}
+    payload = {"query": query, "sort": {"statgroup.0": "desc"} if weights else {"price": "asc"}}
     url = TRADE_SEARCH_URL.format(league=quote(league, safe="")) + "?q=" + quote(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     )
@@ -1082,6 +1125,7 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
         "league": league,
         "query": payload,
         "resolved_stats": resolved_stats,
+        **({"weights": weights} if weights else {}),
         "translations": translations,
         "unresolved": unresolved,
         **({"stat_candidates": stat_candidates} if stat_candidates else {}),
@@ -1089,7 +1133,12 @@ def build_trade_query(spec: dict[str, Any], data: dict[str, Any]) -> dict[str, A
         **({"stale_data": stale} if stale else {}),
         "note": (
             "Open the URL in a browser; the trade site applies every filter on load. "
-            "Results are sorted by price (cheapest first)."
+            + (
+                "Results are sorted by the PoB2-weighted sum (the most helpful items for this build first). "
+                "The player must be logged in on the trade site: without a login it refuses a weighted search "
+                "as too complex."
+                if weights else "Results are sorted by price (cheapest first)."
+            )
         ),
     }
 

@@ -50,6 +50,8 @@ import {
 import { DrawerHotkey, hotkeyFromEvent } from "@/lib/hotkey";
 import { SUPPORT_URL } from "@/lib/settings";
 import ComparisonCard from "./ComparisonCard";
+import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
+import { errorText, serverText, translate } from "@/lib/translate";
 import { useKeptScroll } from "@/lib/useKeptScroll";
 import MarkdownRenderer from "./MarkdownRenderer";
 
@@ -106,6 +108,7 @@ function fmtCompact(val: number | null | undefined): string {
 }
 
 export default function OverlayHUD() {
+  const { t, ts } = useI18n();
   const [isNative, setIsNative] = useState(false);
   const [drawerKey, setDrawerKey] = useState<string>('"');
   const [isCapturingKey, setIsCapturingKey] = useState(false);
@@ -239,7 +242,9 @@ export default function OverlayHUD() {
     (res: HotkeyResult | undefined) => {
       if (!res) return;
       if (res.hotkey?.label) setDrawerKey(res.hotkey.label);
-      flashNotice(res.ok ? `Drawer key set to ${res.hotkey.label}` : res.reason || "Could not set that key.");
+      flashNotice(res.ok
+          ? translate("overlay.key_set", { key: res.hotkey.label })
+          : errorText("err.key", res.reason));
     },
     [flashNotice]
   );
@@ -472,10 +477,9 @@ export default function OverlayHUD() {
         setManualPaste("");
         setAttachCompared(true);
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Could not parse item.";
-        setCompareError(message);
+        setCompareError(errorText("err.parse", err));
         // The selected session was deleted meanwhile: pick up the session list again
-        if (/session does not exist/i.test(message)) void loadState(null);
+        if (err instanceof Error && /session does not exist/i.test(err.message)) void loadState(null);
       } finally {
         setIsComparing(false);
       }
@@ -501,7 +505,7 @@ export default function OverlayHUD() {
     if (bridge?.compare_clipboard_now) {
       const res = await bridge.compare_clipboard_now();
       if (!res?.ok) {
-        setCompareError(res?.reason || "No PoE 2 Ctrl+C item found in clipboard.");
+        setCompareError(serverText(res?.reason || "Clipboard does not contain a PoE 2 Ctrl+C item."));
         setDrawerTab("compare");
         setMode("drawer");
       }
@@ -512,7 +516,7 @@ export default function OverlayHUD() {
         const text = await navigator.clipboard.readText();
         await handleManualCompare(text);
       } catch {
-        setCompareError("Clipboard read blocked by browser — paste item text below.");
+        setCompareError(translate("overlay.clip_blocked"));
       }
     }
   }, [handleManualCompare, setMode]);
@@ -527,13 +531,11 @@ export default function OverlayHUD() {
       await loadState(res.session?.id || selectedSessionId);
       flashNotice(
         res.replaced_local_changes
-          ? `PoB2 build synced! It replaced ${res.replaced_local_changes} local change${
-              res.replaced_local_changes === 1 ? "" : "s"
-            }.`
-          : "PoB2 build synced!"
+          ? translate("overlay.synced_replaced", { n: res.replaced_local_changes })
+          : translate("overlay.synced")
       );
     } catch (err) {
-      flashNotice(err instanceof Error ? err.message : "PoB2 sync failed.");
+      flashNotice(errorText("err.refresh", err));
     } finally {
       setIsRefreshingPoB(false);
     }
@@ -560,7 +562,7 @@ export default function OverlayHUD() {
       if (res.comparison) setComparison(res.comparison);
       await loadState(selectedSessionIdRef.current || sessionId);
     } catch (err) {
-      setEquipError(err instanceof Error ? err.message : "Could not equip the item.");
+      setEquipError(errorText("err.equip", err));
     } finally {
       setIsEquipping(false);
     }
@@ -575,9 +577,9 @@ export default function OverlayHUD() {
       const res = await undoOverlayLocalChanges(sessionId);
       await loadState(sessionId);
       setShowLocalChanges(false);
-      flashNotice(res.message);
+      flashNotice(serverText(res.message));
     } catch (err) {
-      setLocalChangesError(err instanceof Error ? err.message : "Could not undo the local changes.");
+      setLocalChangesError(errorText("err.undo", err));
     } finally {
       setIsUndoingLocal(false);
     }
@@ -598,7 +600,7 @@ export default function OverlayHUD() {
   const handleNewChat = useCallback(async () => {
     if (isStreaming || isStartingChat) return;
     if (messages.length === 0 && freshSessionIdRef.current && freshSessionIdRef.current === selectedSessionId) {
-      flashNotice("This is already a new chat.");
+      flashNotice(translate("overlay.new_chat_already"));
       return;
     }
     setIsStartingChat(true);
@@ -615,9 +617,9 @@ export default function OverlayHUD() {
       setMessages([]);
       setChatInput("");
       await handleSessionChange(created.id);
-      flashNotice("New chat started with the same build.");
+      flashNotice(translate("overlay.new_chat_started"));
     } catch (err) {
-      flashNotice(err instanceof Error ? err.message : "Could not start a new chat.");
+      flashNotice(errorText("err.new_chat", err));
     } finally {
       setIsStartingChat(false);
     }
@@ -684,15 +686,13 @@ export default function OverlayHUD() {
         setClientLog(res.client_log);
         if (patch.client_txt_path !== undefined) {
           flashNotice(
-            res.client_log.found ? "Client.txt connected!" : "Client.txt not found at that path."
+            translate(res.client_log.found ? "overlay.log_connected" : "overlay.log_missing")
           );
         }
       } catch (err) {
         // e.g. a log path that is not an existing Client.txt (HTTP 400 with the reason)
         flashNotice(
-          patch.client_txt_path !== undefined && err instanceof Error
-            ? err.message
-            : "Could not save overlay preference."
+          errorText("err.save", patch.client_txt_path !== undefined ? err : undefined)
         );
       }
     },
@@ -775,7 +775,7 @@ export default function OverlayHUD() {
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantId
-                    ? { ...m, error: ev.message, isStreaming: false }
+                    ? { ...m, error: errorText("err.chat", ev.message), isStreaming: false }
                     : m
                 )
               );
@@ -801,7 +801,7 @@ export default function OverlayHUD() {
               m.id === assistantId
                 ? {
                     ...m,
-                    error: err instanceof Error ? err.message : "Chat failed.",
+                    error: errorText("err.chat", err),
                     isStreaming: false,
                   }
                 : m
@@ -835,6 +835,17 @@ export default function OverlayHUD() {
   const pobDef = state?.build?.pob_stats?.defence;
   const pobRes = state?.build?.pob_stats?.resistances;
 
+  const { locName } = useLocalizedGameTexts(
+    [
+      comparison?.candidate.name,
+      comparison?.candidate.base_type,
+      ...localChanges.flatMap((c) => [c.item, c.replaced]),
+      ...(state?.build?.keystones ?? []).map((k) => k.name),
+    ].filter((name): name is string => Boolean(name)),
+    []
+  );
+  const itemWas = (name: string) => t("local.was", { name: locName(name) });
+
   const renderResBadge = (label: string, val: number | null | undefined, color: string) => {
     if (val === null || val === undefined) return null;
     const low = label !== "Ch" && val < 75;
@@ -845,7 +856,7 @@ export default function OverlayHUD() {
             ? "border border-rose-500/50 bg-rose-500/20 text-rose-200"
             : "border border-[#2e1b1d] bg-[#140b0c] " + color
         }`}
-        title={`${label} Resistance: ${val}%`}
+        title={`${ts(`${{ F: "Fire", C: "Cold", L: "Lightning" }[label] ?? "Chaos"} res`)}: ${val}%`}
       >
         <span className="opacity-70">{label}</span>
         <span>{val}%</span>
@@ -857,7 +868,7 @@ export default function OverlayHUD() {
   const renderLocalChanges = () => {
     if (localChanges.length === 0) return null;
     const summary = localChanges
-      .map((c) => `${c.slot_label}: ${c.item}${c.replaced ? ` (was ${c.replaced})` : ""}`)
+      .map((c) => `${ts(c.slot_label)}: ${locName(c.item)}${c.replaced ? ` (${itemWas(c.replaced)})` : ""}`)
       .join("\n");
     return (
       <div className="border-b border-[#4a3720] bg-[#17100a] px-3 py-1.5 text-[11px]" data-local-changes={localChanges.length}>
@@ -868,28 +879,28 @@ export default function OverlayHUD() {
             title={summary}
             className="shrink-0 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-200 transition hover:border-amber-400"
           >
-            Local changes ({localChanges.length})
+            {t("local.title", { n: localChanges.length })}
           </button>
           <span className="min-w-0 flex-1 truncate text-[10.5px] text-[#a08a7f]">
-            Equipped here, not saved in PoB2
+            {t("local.unsaved")}
           </span>
           <button
             type="button"
             disabled={isUndoingLocal}
             onClick={handleUndoLocalChanges}
-            title="Discard all local changes and restore the build as imported from PoB2"
+            title={t("local.undo_tip")}
             className="inline-flex shrink-0 items-center gap-1 rounded border border-[#543427] bg-[#1a0e10] px-1.5 py-0.5 text-[10.5px] font-medium text-[#dfba78] transition hover:border-[#dfba78] disabled:opacity-50"
           >
             {isUndoingLocal ? <Loader2 className="h-3 w-3 animate-spin" /> : <Undo2 className="h-3 w-3" />}
-            Undo all
+            {t("local.undo_all")}
           </button>
         </div>
         {showLocalChanges && (
           <ul className="mt-1.5 space-y-0.5 text-[10.5px] text-[#d6c9bf]">
             {localChanges.map((c, i) => (
               <li key={`${c.slot}-${c.at}-${i}`} className="leading-snug">
-                <span className="text-[#c9a86a]">{c.slot_label}:</span> {c.item}
-                {c.replaced ? <span className="text-[#8f7c77]"> (was {c.replaced})</span> : null}
+                <span className="text-[#c9a86a]">{ts(c.slot_label)}:</span> {locName(c.item)}
+                {c.replaced ? <span className="text-[#8f7c77]"> ({itemWas(c.replaced)})</span> : null}
               </li>
             ))}
           </ul>
@@ -932,6 +943,11 @@ export default function OverlayHUD() {
           {pobOff?.dps ? (
             <span className="shrink-0 font-mono text-[10.5px] font-semibold text-[#f3cf88]">
               · {fmtCompact(pobOff.dps)}
+              {pobOff.dps_without_barrage ? (
+                <span className="font-normal text-[#b49f99]" title={`${t("stats.no_barrage")}. ${t("stats.no_barrage_hint")}`}>
+                  {" "}/ {fmtCompact(pobOff.dps_without_barrage)}
+                </span>
+              ) : null}
             </span>
           ) : null}
         </div>
@@ -941,7 +957,7 @@ export default function OverlayHUD() {
           {prefs.click_through ? (
             <span
               className="flex items-center gap-1 rounded border border-[#dfba78]/35 bg-[#1b110d] px-1.5 py-0.5 font-mono text-[10px] text-[#dfba78]"
-              title={`Click-through locked (press ${drawerKey} to open drawer & unlock)`}
+              title={t("overlay.locked_tip", { key: drawerKey })}
             >
               <Lock className="h-2.5 w-2.5" />
               {drawerKey}
@@ -951,7 +967,7 @@ export default function OverlayHUD() {
               <button
                 type="button"
                 onClick={handleClipboardButton}
-                title="Compare clipboard item"
+                title={t("overlay.compare_clip")}
                 className="flex items-center gap-1 rounded border border-[#3a2224] bg-[#160c0d] px-1.5 py-0.5 text-[10.5px] font-medium text-[#dfba78] transition hover:border-[#dfba78]/70 hover:bg-[#221214]"
               >
                 <Swords className="h-2.5 w-2.5" />
@@ -959,7 +975,7 @@ export default function OverlayHUD() {
               <button
                 type="button"
                 onClick={() => setMode("drawer")}
-                title={`Open Overlay Drawer (${drawerKey})`}
+                title={t("overlay.open_drawer", { key: drawerKey })}
                 className="flex items-center gap-1 rounded border border-[#a83234] bg-[#8e2527] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#fff7ef] transition hover:bg-[#a92e30]"
               >
                 <PanelRightOpen className="h-2.5 w-2.5" />
@@ -968,7 +984,7 @@ export default function OverlayHUD() {
               <button
                 type="button"
                 onClick={() => updatePref({ click_through: true })}
-                title={`Lock Click-Through (press ${drawerKey} to unlock)`}
+                title={t("overlay.lock_tip", { key: drawerKey })}
                 className="rounded p-0.5 text-[#998680] hover:text-[#dfba78]"
               >
                 <Unlock className="h-3 w-3" />
@@ -977,7 +993,7 @@ export default function OverlayHUD() {
                 <button
                   type="button"
                   onClick={() => getBridge()?.close_overlay?.()}
-                  title="Close Overlay completely"
+                  title={t("overlay.quit")}
                   className="rounded p-0.5 text-[#998680] hover:text-rose-300"
                 >
                   <X className="h-3 w-3" />
@@ -999,10 +1015,10 @@ export default function OverlayHUD() {
         <div className="rounded-lg border border-dashed border-[#3b2224] bg-[#100809]/80 p-4 text-center">
           <Swords className="mx-auto mb-2 h-6 w-6 text-[#dfba78]/70" />
           <p className="text-xs font-semibold text-[#efe6da]">
-            Hover any item in PoE 2 and press <kbd className="rounded border border-[#4c2d23] bg-[#1a0f10] px-1.5 py-0.5 font-mono text-[11px] text-[#dfba78]">Ctrl+C</kbd>
+            {t("overlay.hover_hint")}
           </p>
           <p className="mt-1 text-[11px] text-[#a69590]">
-            Instant weapon DPS, defences, and live PoB2 resistance cap delta against your equipped gear.
+            {t("overlay.hover_body")}
           </p>
           <button
             type="button"
@@ -1010,7 +1026,7 @@ export default function OverlayHUD() {
             className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[#5c392a] bg-[#1b0f11] px-3 py-1.5 text-xs font-medium text-[#dfba78] hover:border-[#dfba78]"
           >
             <Clipboard className="h-3.5 w-3.5" />
-            Read Clipboard Now
+            {t("overlay.read_clip")}
           </button>
         </div>
       );
@@ -1019,6 +1035,7 @@ export default function OverlayHUD() {
     return (
       <ComparisonCard
         comparison={comparison}
+        rawText={comparisonRaw}
         pendingTimedOut={pendingTimedOut}
         isEquipping={isEquipping}
         equipError={equipError}
@@ -1041,7 +1058,7 @@ export default function OverlayHUD() {
             <GripVertical className="h-3.5 w-3.5 shrink-0 text-[#7d6862]" />
             <Swords className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />
             <span className="truncate font-serif text-xs font-semibold tracking-wide text-[#dfba78]">
-              Live Item Compare
+              {t("overlay.live_compare")}
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -1051,15 +1068,15 @@ export default function OverlayHUD() {
                 setDrawerTab("compare");
                 setMode("drawer");
               }}
-              title='Expand to full overlay drawer (")'
+              title={t("overlay.expand_tip", { key: drawerKey })}
               className="rounded border border-[#3a2224] bg-[#180d0e] px-2 py-0.5 text-[10.5px] font-medium text-[#d6c9bf] hover:border-[#dfba78] hover:text-[#dfba78]"
             >
-              Drawer
+              {t("overlay.drawer")}
             </button>
             <button
               type="button"
               onClick={() => setMode("mini")}
-              title="Minimize to Mini HUD (Esc)"
+              title={t("overlay.minimize")}
               className="rounded p-1 text-[#9a8680] hover:bg-[#1e1012] hover:text-[#efe6da]"
             >
               <Minus className="h-3.5 w-3.5" />
@@ -1068,7 +1085,7 @@ export default function OverlayHUD() {
               <button
                 type="button"
                 onClick={() => getBridge()?.close_overlay?.()}
-                title="Close Overlay completely"
+                title={t("overlay.quit")}
                 className="rounded p-1 text-[#9a8680] hover:bg-rose-500/20 hover:text-rose-300"
               >
                 <X className="h-3.5 w-3.5" />
@@ -1081,8 +1098,8 @@ export default function OverlayHUD() {
         <div className="flex-1 overflow-y-auto p-3">{renderComparisonCard()}</div>
 
         <div className="flex items-center justify-between border-t border-[#241416] bg-[#0e0708] px-3 py-1.5 font-mono text-[10px] text-[#7f6d68]">
-          <span>Esc: Mini HUD · {drawerKey}: Drawer · Ctrl+C: Auto-Compare</span>
-          <span>100% ToS-Safe</span>
+          <span>Esc: {t("overlay.mini_hud")} · {drawerKey}: {t("overlay.drawer")} · Ctrl+C: {t("overlay.auto_compare_short")}</span>
+          <span>{t("overlay.tos_safe")}</span>
         </div>
       </div>
     );
@@ -1121,7 +1138,7 @@ export default function OverlayHUD() {
           <button
             type="button"
             onClick={() => setMode("mini")}
-            title='Minimize to Mini HUD (Esc / ")'
+            title={t("overlay.minimize")}
             className="rounded p-1 text-[#9a8680] hover:bg-[#1e1012] hover:text-[#efe6da]"
           >
             <Minus className="h-3.5 w-3.5" />
@@ -1130,7 +1147,7 @@ export default function OverlayHUD() {
             <button
               type="button"
               onClick={() => getBridge()?.close_overlay?.()}
-              title="Close Overlay completely"
+              title={t("overlay.quit")}
               className="rounded p-1 text-[#9a8680] hover:bg-rose-500/20 hover:text-rose-300"
             >
               <X className="h-3.5 w-3.5" />
@@ -1145,12 +1162,17 @@ export default function OverlayHUD() {
           {pobOff?.dps ? (
             <span className="font-semibold text-[#f3cf88]">
               DPS {fmtCompact(pobOff.dps)}
+              {pobOff.dps_without_barrage ? (
+                <span className="font-normal text-[#b49f99]" title={t("stats.no_barrage_hint")}>
+                  {" "}({t("stats.no_barrage")} {fmtCompact(pobOff.dps_without_barrage)})
+                </span>
+              ) : null}
             </span>
           ) : (
-            <span className="text-[#8a7671]">No PoB2 build loaded</span>
+            <span className="text-[#8a7671]">{t("overlay.no_build")}</span>
           )}
           {pobDef?.life ? (
-            <span className="text-[#ef8a8a]">Life {fmtCompact(pobDef.life)}</span>
+            <span className="text-[#ef8a8a]">{ts("Life")} {fmtCompact(pobDef.life)}</span>
           ) : null}
           {pobDef?.energy_shield ? (
             <span className="text-[#8fc7f8]">ES {fmtCompact(pobDef.energy_shield)}</span>
@@ -1173,9 +1195,9 @@ export default function OverlayHUD() {
       <div className="grid grid-cols-3 border-b border-[#2a1719] bg-[#110809] text-xs font-medium">
         {(
           [
-            { id: "compare", label: "Item Compare", icon: Swords },
-            { id: "chat", label: "Quick AI", icon: MessageSquare },
-            { id: "build", label: "Build & HUD", icon: Shield },
+            { id: "compare", label: t("overlay.tab_compare"), icon: Swords },
+            { id: "chat", label: t("overlay.tab_ai"), icon: MessageSquare },
+            { id: "build", label: t("overlay.tab_build"), icon: Shield },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -1219,7 +1241,7 @@ export default function OverlayHUD() {
           <div className="rounded-lg border border-[#2c191b] bg-[#100809] p-2.5">
             <div className="mb-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold text-[#c5b4ad]">
-                Manual Ctrl+C Item Paste
+                {t("overlay.manual")}
               </span>
               <div className="flex items-center gap-2">
                 {manualPaste && (
@@ -1228,7 +1250,7 @@ export default function OverlayHUD() {
                     onClick={() => setManualPaste("")}
                     className="text-[11px] text-[#9b8984] hover:text-rose-200"
                   >
-                    Clear
+                    {t("common.clear")}
                   </button>
                 )}
                 <button
@@ -1237,7 +1259,7 @@ export default function OverlayHUD() {
                   className="inline-flex items-center gap-1 text-[11px] text-[#dfba78] hover:underline"
                 >
                   <Clipboard className="h-3 w-3" />
-                  Read Clipboard
+                  {t("overlay.read_clip")}
                 </button>
               </div>
             </div>
@@ -1250,7 +1272,7 @@ export default function OverlayHUD() {
                   window.setTimeout(() => handleManualCompare(pasted), 20);
                 }
               }}
-              placeholder="Paste PoE 2 Ctrl+C item text here..."
+              placeholder={t("overlay.manual_placeholder")}
               className="h-20 w-full resize-none rounded border border-[#351f21] bg-[#080405] p-2 font-mono text-[11px] text-[#e6dfd7] placeholder:text-[#6d5c57] focus:border-[#dfba78] focus:outline-none"
             />
             <button
@@ -1264,7 +1286,7 @@ export default function OverlayHUD() {
               ) : (
                 <Swords className="h-3.5 w-3.5" />
               )}
-              Compare Against Equipped Gear
+              {t("overlay.compare_btn")}
             </button>
           </div>
         </div>
@@ -1275,13 +1297,13 @@ export default function OverlayHUD() {
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center justify-between gap-2 border-b border-[#241416] px-3 py-1.5">
             <span className="min-w-0 truncate text-[11px] text-[#9b8984]">
-              {state?.active_session?.env_title || "No build loaded"}
+              {state?.active_session?.env_title || t("overlay.no_build")}
             </span>
             <button
               type="button"
               disabled={isStreaming || isStartingChat}
               onClick={handleNewChat}
-              title="Start a new chat with the same build"
+              title={t("overlay.new_chat_tip")}
               className="inline-flex shrink-0 items-center gap-1 rounded border border-[#543427] bg-[#1a0e10] px-2 py-1 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78] disabled:opacity-50"
             >
               {isStartingChat ? (
@@ -1289,20 +1311,20 @@ export default function OverlayHUD() {
               ) : (
                 <MessageSquarePlus className="h-3 w-3" />
               )}
-              New chat
+              {t("nav.new_chat")}
             </button>
           </div>
           <div ref={chatScrollRef} className="flex-1 space-y-2.5 overflow-y-auto p-3">
             {messages.length === 0 ? (
               <div className="space-y-2.5 pt-2">
                 <p className="text-xs text-[#a69590]">
-                  Ask your local AI CLI strategist without Alt+Tabbing. Uses your active PoB2 build stats &amp; Act resistance penalty automatically.
+                  {t("overlay.chat_intro")}
                 </p>
                 <div className="grid gap-1.5">
                   {[
-                    "What is my highest-impact gear upgrade right now?",
-                    "How should I cap my missing resistances without losing DPS?",
-                    "Which support gem swap gives the biggest damage boost?",
+                    t("chat.q_upgrade"),
+                    t("chat.q_resist"),
+                    t("chat.q_support"),
                   ].map((q) => (
                     <button
                       key={q}
@@ -1335,7 +1357,7 @@ export default function OverlayHUD() {
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-[#a69590]">
                         <Loader2 className="h-3 w-3 animate-spin text-[#dfba78]" />
-                        Thinking...
+                        {t("overlay.thinking")}
                       </span>
                     )
                   ) : (
@@ -1356,9 +1378,9 @@ export default function OverlayHUD() {
                   className="accent-[#dfba78]"
                 />
                 <span className="truncate">
-                  Attach compared item:{" "}
+                  {t("overlay.attach")}{" "}
                   <strong className="text-[#dfba78]">
-                    {comparison.candidate.name || comparison.candidate.base_type}
+                    {locName(comparison.candidate.name || comparison.candidate.base_type || "")}
                   </strong>
                 </span>
               </label>
@@ -1374,7 +1396,7 @@ export default function OverlayHUD() {
                 type="text"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Ask about your build, item, or passive..."
+                placeholder={t("overlay.chat_placeholder")}
                 className="min-w-0 flex-1 rounded-md border border-[#3a2224] bg-[#080405] px-2.5 py-2 text-xs text-[#efe6da] placeholder:text-[#705e59] focus:border-[#dfba78] focus:outline-none"
               />
               {isStreaming ? (
@@ -1385,7 +1407,7 @@ export default function OverlayHUD() {
                     abortRef.current?.abort();
                   }}
                   className="rounded-md border border-rose-500/50 bg-rose-600/20 p-2 text-rose-200 hover:bg-rose-600/30"
-                  title="Stop generation"
+                  title={t("chat.stop")}
                 >
                   <Square className="h-3.5 w-3.5" />
                 </button>
@@ -1394,7 +1416,7 @@ export default function OverlayHUD() {
                   type="submit"
                   disabled={!chatInput.trim()}
                   className="rounded-md border border-[#c94648] bg-[#9e2a2b] p-2 text-[#fff8f0] hover:bg-[#b83335] disabled:opacity-45"
-                  title="Send"
+                  title={t("chat.send")}
                 >
                   <Send className="h-3.5 w-3.5" />
                 </button>
@@ -1411,7 +1433,7 @@ export default function OverlayHUD() {
           <div className="rounded-lg border border-[#382123] bg-[#110809] p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
               <span className="font-serif text-xs font-semibold text-[#dfba78]">
-                Active Build Environment
+                {t("overlay.active_build")}
               </span>
               <button
                 type="button"
@@ -1420,29 +1442,27 @@ export default function OverlayHUD() {
                 className="inline-flex items-center gap-1 rounded border border-[#543427] bg-[#1a0e10] px-2 py-1 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78] disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${isRefreshingPoB ? "animate-spin" : ""}`} />
-                Refresh PoB2
+                {t("nav.sync_pob")}
               </button>
             </div>
 
             {confirmRefreshPoB && (
               <div className="mb-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] leading-snug text-amber-200">
-                This loads the build last saved in PoB2. If it is this character, it replaces{" "}
-                {localChanges.length} local change{localChanges.length === 1 ? "" : "s"}. Another character
-                opens in its own chat.
+                {t("local.refresh_confirm", { n: localChanges.length })}
                 <div className="mt-1.5 flex gap-1.5">
                   <button
                     type="button"
                     onClick={runRefreshPoB}
                     className="rounded border border-amber-500/50 bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/30"
                   >
-                    Refresh
+                    {t("nav.sync_pob")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmRefreshPoB(false)}
                     className="rounded border border-[#3a2224] bg-[#140a0b] px-2 py-0.5 text-[#d6c9bf] hover:text-[#efe6da]"
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </button>
                 </div>
               </div>
@@ -1456,13 +1476,13 @@ export default function OverlayHUD() {
               >
                 {state.sessions.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.env_title || s.title}
+                    {s.env_key === "general" ? t("nav.general") : s.env_title || s.title}
                   </option>
                 ))}
               </select>
             ) : (
               <p className="text-[11px] text-[#9b8984]">
-                Click <strong>Refresh PoB2</strong> or import a build in the main workspace.
+                {t("overlay.no_sessions", { sync: t("nav.sync_pob") })}
               </p>
             )}
 
@@ -1473,7 +1493,7 @@ export default function OverlayHUD() {
                     key={k.name}
                     className="rounded border border-[#5c3d24] bg-[#1c130d] px-1.5 py-0.5 text-[10.5px] text-[#ecc681]"
                   >
-                    {k.name}
+                    {locName(k.name)}
                   </span>
                 ))}
               </div>
@@ -1485,7 +1505,7 @@ export default function OverlayHUD() {
             <div className="mb-1.5 flex items-center justify-between">
               <span className="flex items-center gap-1.5 font-serif text-xs font-semibold text-[#dfba78]">
                 <MapPin className="h-3.5 w-3.5" />
-                Live Client.txt Tracker
+                {t("overlay.log_title")}
               </span>
               <span
                 className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
@@ -1494,31 +1514,31 @@ export default function OverlayHUD() {
                     : "bg-zinc-700/30 text-zinc-400"
                 }`}
               >
-                {clientLog?.found ? "Connected" : "Not Found"}
+                {t(clientLog?.found ? "overlay.connected" : "overlay.not_found")}
               </span>
             </div>
 
             {clientLog?.zone ? (
               <div className="mb-2 space-y-1 text-[11.5px]">
                 <div className="flex items-center justify-between">
-                  <span className="text-[#9e8a84]">Current Zone</span>
+                  <span className="text-[#9e8a84]">{t("overlay.zone")}</span>
                   <span className="font-medium text-[#efe6da]">
                     {clientLog.zone}
-                    {clientLog.area_level ? ` (Area Lv ${clientLog.area_level})` : ""}
+                    {clientLog.area_level ? ` (${t("overlay.area_level", { n: clientLog.area_level })})` : ""}
                   </span>
                 </div>
                 {clientLog.character_level && (
                   <div className="flex items-center justify-between">
-                    <span className="text-[#9e8a84]">Character</span>
+                    <span className="text-[#9e8a84]">{t("common.character")}</span>
                     <span className="font-medium text-[#dfba78]">
-                      {clientLog.character_name} · Lv {clientLog.character_level}
+                      {clientLog.character_name} · {t("overlay.level", { n: clientLog.character_level })}
                     </span>
                   </div>
                 )}
               </div>
             ) : (
               <p className="mb-2 text-[11px] text-[#9b8984]">
-                Reads PoE 2&apos;s <code className="text-[#dfba78]">logs/Client.txt</code> in read-only mode to track your active zone &amp; level-ups.
+                {t("overlay.log_readonly")}
               </p>
             )}
 
@@ -1535,7 +1555,7 @@ export default function OverlayHUD() {
                 onClick={() => updatePref({ client_txt_path: customLogPath })}
                 className="shrink-0 rounded border border-[#4c2d23] bg-[#1a0e10] px-2 py-1 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78]"
               >
-                Set
+                {t("common.set")}
               </button>
             </div>
           </div>
@@ -1543,11 +1563,11 @@ export default function OverlayHUD() {
           {/* Overlay Behavior & Hotkeys */}
           <div className="space-y-2.5 rounded-lg border border-[#382123] bg-[#110809] p-3">
             <div className="font-serif text-xs font-semibold text-[#dfba78]">
-              Overlay Controls
+              {t("overlay.controls")}
             </div>
 
             <label className="flex cursor-pointer items-center justify-between gap-2">
-              <span className="text-[#d6c9bf]">Auto-Compare on PoE 2 Ctrl+C</span>
+              <span className="text-[#d6c9bf]">{t("overlay.auto_compare")}</span>
               <input
                 type="checkbox"
                 checked={prefs.auto_compare_clipboard}
@@ -1557,7 +1577,7 @@ export default function OverlayHUD() {
             </label>
 
             <label className="flex cursor-pointer items-center justify-between gap-2">
-              <span className="text-[#d6c9bf]">Auto-Hide outside Path of Exile 2</span>
+              <span className="text-[#d6c9bf]">{t("overlay.auto_hide")}</span>
               <input
                 type="checkbox"
                 checked={prefs.auto_hide_outside_poe2}
@@ -1568,7 +1588,7 @@ export default function OverlayHUD() {
 
             <div>
               <div className="mb-1 flex items-center justify-between text-[11px] text-[#b4a19b]">
-                <span>Overlay Opacity</span>
+                <span>{t("overlay.opacity")}</span>
                 <span className="font-mono text-[#dfba78]">
                   {Math.round(prefs.opacity * 100)}%
                 </span>
@@ -1586,28 +1606,28 @@ export default function OverlayHUD() {
 
             {isNative && (
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[#d6c9bf]">Drawer key</span>
+                <span className="text-[#d6c9bf]">{t("overlay.drawer_key")}</span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={isCapturingKey ? stopKeyCapture : startKeyCapture}
-                    title="Click, then press the key you want (Ctrl/Alt/Shift combos work). Esc cancels."
+                    title={t("overlay.key_tip")}
                     className={`min-w-[84px] rounded border px-2 py-1 font-mono text-[11px] font-semibold transition ${
                       isCapturingKey
                         ? "animate-pulse border-[#dfba78] bg-[#2a1a12] text-[#fff7ef]"
                         : "border-[#4c2d23] bg-[#1a0e10] text-[#dfba78] hover:border-[#dfba78]"
                     }`}
                   >
-                    {isCapturingKey ? "Press a key…" : drawerKey}
+                    {isCapturingKey ? t("overlay.press_key") : drawerKey}
                   </button>
                   {drawerKey !== '"' && !isCapturingKey && (
                     <button
                       type="button"
                       onClick={resetDrawerKey}
-                      title='Reset to the default " key'
+                      title={`${t("common.reset")} (")`}
                       className="rounded border border-[#382123] px-1.5 py-1 text-[10.5px] text-[#8f7a74] hover:border-[#dfba78] hover:text-[#dfba78]"
                     >
-                      Reset
+                      {t("common.reset")}
                     </button>
                   )}
                 </div>
@@ -1616,16 +1636,16 @@ export default function OverlayHUD() {
 
             <div className="grid grid-cols-2 gap-1.5 pt-1 font-mono text-[10.5px] text-[#b29e98]">
               <div className="rounded border border-[#291719] bg-[#0b0607] px-2 py-1">
-                <strong className="text-[#dfba78]">{drawerKey}</strong> Toggle Drawer
+                <strong className="text-[#dfba78]">{drawerKey}</strong> {t("overlay.toggle_drawer")}
               </div>
               <div className="rounded border border-[#291719] bg-[#0b0607] px-2 py-1">
-                <strong className="text-[#dfba78]">Ctrl+C</strong> Auto Compare
+                <strong className="text-[#dfba78]">Ctrl+C</strong> {t("overlay.auto_compare_short")}
               </div>
               <div className="rounded border border-[#291719] bg-[#0b0607] px-2 py-1">
-                <strong className="text-[#dfba78]">Esc</strong> Mini HUD
+                <strong className="text-[#dfba78]">Esc</strong> {t("overlay.mini_hud")}
               </div>
               <div className="rounded border border-[#291719] bg-[#0b0607] px-2 py-1">
-                <strong className="text-[#dfba78]">×</strong> Quit Overlay
+                <strong className="text-[#dfba78]">×</strong> {t("overlay.quit")}
               </div>
             </div>
 
@@ -1637,7 +1657,7 @@ export default function OverlayHUD() {
                   className="flex flex-1 items-center justify-center gap-1 rounded border border-[#4c2d23] bg-[#190e10] py-1.5 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78]"
                 >
                   <Lock className="h-3 w-3" />
-                  Lock Mini HUD
+                  {t("overlay.lock_mini")}
                 </button>
                 <button
                   type="button"
@@ -1649,7 +1669,7 @@ export default function OverlayHUD() {
                   ) : (
                     <Eye className="h-3 w-3" />
                   )}
-                  Quit Overlay
+                  {t("overlay.quit")}
                 </button>
               </div>
             )}
@@ -1660,7 +1680,7 @@ export default function OverlayHUD() {
       {/* Footer */}
       <div className="flex items-center justify-between gap-2 border-t border-[#2e1a1c] bg-[#100809] px-3 py-2">
         <span className="truncate font-mono text-[10px] text-[#8a7671]">
-          {drawerKey} Drawer · Ctrl+C Compare · Esc Mini
+          {drawerKey} {t("overlay.drawer")} · Ctrl+C {t("overlay.tab_compare")} · Esc {t("overlay.mini_hud")}
         </span>
         <button
           type="button"
@@ -1672,11 +1692,11 @@ export default function OverlayHUD() {
               window.open(SUPPORT_URL, "_blank", "noopener,noreferrer");
             }
           }}
-          title="Support Path of Assistant (Buy me a coffee)"
+          title={t("common.support_app")}
           className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#b58a42]/80 bg-gradient-to-b from-[#24170c] to-[#150d07] px-3 py-1 text-xs font-semibold text-[#f2d291] shadow-[0_0_12px_rgba(223,186,120,0.12)] transition hover:border-[#ebd094] hover:text-[#fff0c9]"
         >
           <Heart className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />
-          <span>Support</span>
+          <span>{t("common.support")}</span>
         </button>
       </div>
     </div>

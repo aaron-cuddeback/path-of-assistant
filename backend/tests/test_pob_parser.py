@@ -1,11 +1,16 @@
+import asyncio
 import base64
 import zlib
+from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
+import app.pob_engine as pob_engine_mod
 import app.pob_parser as pob_parser
 from app.agent import _format_compact_build
 from app.pob_parser import decode_pob_xml, parse_pob_xml
@@ -287,3 +292,139 @@ def test_active_spec_internal_class_id_without_build_class():
     build = parse_pob_xml(xml)
     assert build["class_name"] == "Shadow"
     assert build["variants"][0]["passives"]["notables"][0]["name"] == "Weak Points"
+
+
+def _minion_build_xml(own_dps: str = "0") -> str:
+    return (
+        f'<PathOfBuilding2><Build level="99" className="Witch"><PlayerStat stat="CombinedDPS" value="{own_dps}"/>'
+        '<PlayerStat stat="Life" value="1500"/><MinionStat stat="Life" value="10866"/>'
+        '<MinionStat stat="CombinedDPS" value="122656.55"/></Build></PathOfBuilding2>'
+    )
+
+
+def test_minion_dps_is_the_builds_dps_when_the_character_deals_none():
+    offence = parse_pob_xml(_minion_build_xml())["pob_stats"]["offence"]
+    assert (offence["dps"], offence["dps_source"]) == (122656.55, "MinionDPS")
+    # A character that deals damage itself keeps its own number
+    offence = parse_pob_xml(_minion_build_xml("5000"))["pob_stats"]["offence"]
+    assert (offence["dps"], offence["dps_source"]) == (5000, "CombinedDPS")
+
+
+def test_minion_build_imported_before_minion_dps_was_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(pob_parser, "BUILD_XML_CACHE_DIR", tmp_path)
+    xml = _minion_build_xml()
+    build = parse_pob_xml(xml)
+    old_offence = {**build["pob_stats"]["offence"], "dps": 0, "dps_source": ""}
+    old = {**build, "pob_stats": {**build["pob_stats"], "offence": old_offence}}
+
+    # The chat reads the damage from the stored XML, without changing the stored build
+    assert "DPS: 122,656.6 (MinionDPS)" in _format_compact_build({**old, "pob_xml_path": pob_parser.cache_build_xml(xml)})
+    assert old["pob_stats"]["offence"]["dps"] == 0
+
+    # Without a snapshot the local save is still recognised as this build, until it changes
+    local = tmp_path / "local.xml"
+    local.write_text(xml, encoding="utf-8")
+    assert pob_parser.read_build_xml({**old, "local_file": str(local)}) == xml
+    assert pob_parser.read_build_xml({**build, "local_file": str(local)}) == xml
+    local.write_text(xml.replace('"1500"', '"1600"'), encoding="utf-8")
+    assert pob_parser.read_build_xml({**old, "local_file": str(local)}) is None
+
+
+def _fake_wiki(monkeypatch, failures: int, status: int = 500) -> list[str]:
+    """A wiki that fails for the first ``failures`` requests; returns the list of actions it was asked for."""
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        asked.append(params["action"])
+        if len(asked) <= failures:
+            return httpx.Response(status)
+        if params["action"] == "query":
+            # Like the real wiki: an escaped title is a title that does not exist
+            pages = {str(n): {"title": t, "imageinfo": [{"url": f"https://wiki/{t[5:]}"}]}
+                     for n, t in enumerate(params["titles"].split("|")) if "&" not in t}
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        if params["tables"] == "skill":
+            return httpx.Response(200, json={"cargoquery": [{"title": {"active skill name": "Spark", "skill icon": "File:Spark.png"}}]})
+        return httpx.Response(200, json={"cargoquery": [
+            {"title": {"name": "Beira&#039;s Anguish", "inventory icon": "File:Beira&#039;s Anguish.png"}},
+            {"title": {"name": "Dousing Charm", "inventory icon": "File:Dousing Charm.png"}},
+        ]})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(pob_parser.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(answer)))
+    monkeypatch.setattr(pob_parser, "WIKI_RETRY_DELAY_S", 0)
+    return asked
+
+
+def _build_without_pictures() -> dict:
+    charm = {"name": "Beira's Anguish", "item_class": "Dousing Charm", "is_unique": True, "icon_url": ""}
+    spark = {"name": "Spark", "icon_url": "", "gem_icon_url": "", "supports": [{"name": "Beira's Anguish", "icon_url": ""}]}
+    return {"url": "pob2-local://Test", "title": "Test", "variants": [{"items": [charm], "swap_items": [], "skills": [spark]}]}
+
+
+def test_item_pictures_survive_one_wiki_error(monkeypatch):
+    # Both first requests fail, their second try works
+    asked = _fake_wiki(monkeypatch, failures=2)
+    build = _build_without_pictures()
+    asyncio.run(pob_parser._enrich_pob_icons(build))
+    variant = build["variants"][0]
+    # The unique's own picture, not the one of its base: the wiki escapes the apostrophe
+    assert variant["items"][0]["icon_url"] == "https://wiki/Beira's Anguish.png"
+    assert variant["skills"][0]["icon_url"] == "https://wiki/Spark.png"
+    assert variant["skills"][0]["supports"][0]["icon_url"] == "https://wiki/Beira's Anguish.png"
+    assert asked == ["cargoquery"] * 4 + ["query"]
+
+
+@pytest.mark.parametrize("status, requests", [(500, 4), (403, 2)])
+def test_a_wiki_that_stays_down_is_asked_twice_at_most(monkeypatch, status, requests):
+    asked = _fake_wiki(monkeypatch, failures=99, status=status)
+    build = _build_without_pictures()
+    asyncio.run(pob_parser._enrich_pob_icons(build))
+    assert build["variants"][0]["items"][0]["icon_url"] == ""
+    assert len(asked) == requests
+
+
+def test_sync_finds_native_macos_pob2_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(pob_parser, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: None)
+    for name in ("POB2_BUILDS_DIR", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(main_mod, "session_store", SessionStore(db_path=tmp_path / "sessions.db"))
+
+    builds = tmp_path / "Library" / "Application Support" / "Path of Building (PoE2)" / "Builds"
+    builds.mkdir(parents=True)
+    build = builds / "Example.xml"
+    build.write_text('<PathOfBuilding2><Build level="12" className="Ranger"/></PathOfBuilding2>', encoding="utf-8")
+
+    response = TestClient(main_mod.app).post("/api/pob/sync-local", json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["local_file"] == str(build.resolve())
+    assert response.json()["class_name"] == "Ranger"
+    assert response.json()["level"] == "12"
+
+
+def test_a_sync_during_a_wiki_outage_keeps_the_pictures(tmp_path, monkeypatch):
+    async def sync_without_wiki(file_path=None, prefer_skill=""):
+        build = _build_without_pictures()
+        build["variants"][0]["items"].append({"name": "New Ring", "icon_url": ""})
+        return build
+
+    store = SessionStore(db_path=tmp_path / "sessions.db")
+    monkeypatch.setattr(main_mod, "session_store", store)
+    monkeypatch.setattr(main_mod, "import_local_pob2_xml", sync_without_wiki)
+    before = _build_without_pictures()
+    before["variants"][0]["items"][0]["icon_url"] = "charm.png"
+    before["variants"][0]["skills"][0].update(icon_url="spark.png", supports=[{"name": "Beira's Anguish", "icon_url": "gem.png"}])
+    session = store.create_session(title="Test", env_key=before["url"], env_title="Test", loaded_build=before)
+
+    client = TestClient(main_mod.app)
+    # From the open chat, and from another one that has no build yet
+    for open_id in (session["id"], store.create_session(title="General")["id"]):
+        r = client.post("/api/pob/sync-local", json={"session_id": open_id})
+        assert r.status_code == 200
+        variant = r.json()["variants"][0]
+        assert [it["icon_url"] for it in variant["items"]] == ["charm.png", ""]
+        assert variant["skills"][0]["icon_url"] == "spark.png"
+        assert variant["skills"][0]["supports"][0]["icon_url"] == "gem.png"

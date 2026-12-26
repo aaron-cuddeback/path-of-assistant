@@ -1,4 +1,6 @@
 import { authFetch } from "./auth";
+import { serverText, translate } from "./translate";
+
 export type ModelMode = "auto" | "fast" | "deep";
 export type SourcesMode = "wiki_only" | "full";
 
@@ -92,6 +94,7 @@ export interface StoredMessage {
   content: string;
   sources: SourceCitation[];
   comparisons?: ChatComparison[];
+  passive_plan?: PassivePlan | null;
   statuses?: string[];
   created_at: number;
 }
@@ -136,6 +139,10 @@ export interface MobalyticsPassives {
   notables: { id?: string; name: string; stats: string[] }[];
   /** PoB2 imports: ids of "+5 to any Attribute" nodes by the attribute picked for them. */
   attribute_overrides?: Record<string, string[]>;
+  /** PoB2 imports: passives taken with weapon set points, by set number ("1"-"3"). */
+  weapon_set_nodes?: Record<string, string[]>;
+  /** PoB2 imports: the set whose passives count in `selected_ids`. */
+  active_weapon_set?: number;
   /** PoB2 imports: jewels socketed in the tree. */
   jewels?: (MobalyticsItem & { node_id?: string })[];
 }
@@ -184,6 +191,8 @@ export interface PoBCalculatedStats {
   offence?: {
     dps?: number | null;
     dps_source?: string;
+    /** DPS with Barrage off, only when PoB2 counts its repeats in `dps`. */
+    dps_without_barrage?: number;
     full_dps?: number | null;
     combined_dps?: number | null;
     total_dps?: number | null;
@@ -239,6 +248,12 @@ export interface PoBConfigSummary {
 }
 
 export interface MobalyticsBuild {
+  /** PoB2 imports: the stored PoB2 file of this build */
+  /** The skill all DPS numbers of the build are for. */
+  main_skill?: string;
+  /** Set when the main skill selected in PoB2 deals no damage and the app calculates with another one. */
+  auto_main_skill?: { skill: string; selected: string };
+  pob_xml_path?: string;
   url: string;
   title: string;
   author: string;
@@ -272,6 +287,8 @@ export type StreamEvent =
   | { type: "token"; text: string }
   | { type: "citations"; sources: SourceCitation[] }
   | { type: "comparisons"; comparisons: ChatComparison[] }
+  /** The assistant used the respec helper for this answer */
+  | { type: "passive_plan"; plan: PassivePlan }
   | { type: "session_updated"; session: SessionSummary }
   /** The assistant equipped the compared item during this turn: the session build changed. */
   | {
@@ -551,6 +568,9 @@ export interface OverlayCharacterImpact {
   dps_before: number | null;
   dps_after: number | null;
   dps_pct: number | null;
+  /** The same swap with Barrage off, only when PoB2 counts its repeats in the DPS. */
+  dps_before_without_barrage?: number;
+  dps_after_without_barrage?: number;
   life_before?: number;
   life_after?: number;
   energy_shield_before?: number;
@@ -602,7 +622,31 @@ export interface OverlayLocalChange {
   at: number;
 }
 
+/** Whether the item suits some other build than the loaded one. Tiers are PoB2's; the rest is a rule of thumb. */
+export interface OverlayItemValue {
+  verdict: "keep" | "check" | "sell";
+  reason:
+    | "together" | "some" | "top_level" | "no_damage" | "no_speed" | "scattered" | "few_good" | "unique";
+  fits: ("spell" | "physical_attack" | "elemental_attack" | "minion" | "trap" | "mana" | "any")[];
+  /** Tier 1 is the best; null when PoB2's data cannot tell. */
+  mods: { lines: string[]; type: string | null; tier: number | null; tiers: number | null; good: boolean; fits: boolean }[];
+  /** The user has the live price check on. */
+  price_check: boolean;
+}
+
+/** Live asking prices of similar items, or `error` with a `message`. */
+export interface ItemPriceResult {
+  error?: string;
+  message?: string;
+  url?: string;
+  total?: number;
+  price?: { currency: string; median: number; listings: number } | null;
+  cheapest_price?: { amount: number; currency: string } | null;
+  reliability?: { low_confidence: boolean };
+}
+
 export interface OverlayComparisonResult {
+  item_value?: OverlayItemValue;
   verdict: "upgrade" | "sidegrade" | "downgrade" | "inspect";
   /** Set once this item was equipped into the session build. */
   applied?: OverlayLocalChange;
@@ -705,6 +749,8 @@ export async function compareOverlayItem(
     sessionId?: string | null;
     slotOverride?: string | null;
     source?: "manual" | "clipboard" | "hotkey";
+    /** Judge the item alone; without it the server falls back to the newest build. */
+    withoutBuild?: boolean;
   }
 ): Promise<{ session_id: string | null; comparison: OverlayComparisonResult }> {
   const res = await authFetch(`${API_BASE}/api/overlay/compare-item`, {
@@ -715,6 +761,7 @@ export async function compareOverlayItem(
       session_id: options?.sessionId || null,
       slot_override: options?.slotOverride || null,
       source: options?.source || "manual",
+      without_build: options?.withoutBuild || false,
     }),
   });
   if (!res.ok) {
@@ -725,6 +772,16 @@ export async function compareOverlayItem(
     } catch {}
     throw new Error(detail);
   }
+  return res.json();
+}
+
+export async function checkItemPrice(rawText: string): Promise<ItemPriceResult> {
+  const res = await authFetch(`${API_BASE}/api/overlay/item-price`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw_text: rawText }),
+  });
+  if (!res.ok) throw new Error(`Price check failed (${res.status})`);
   return res.json();
 }
 
@@ -847,9 +904,10 @@ export function askAboutComparison(comparison: OverlayComparisonResult): {
   prompt: string;
   element: AttachedBuildElement;
 } {
-  const name = comparison.candidate.name || comparison.candidate.base_type || "this item";
+  const name = comparison.candidate.name || comparison.candidate.base_type || comparison.matched_slot_label;
   return {
-    prompt: `Should I swap in "${name}" for my ${comparison.matched_slot_label}? Summary: ${comparison.summary}. Give a concise 3-bullet verdict considering my PoB2 build and resistance caps.`,
+    // In the UI language, as the answer follows the question's. The numbers are in the attachment.
+    prompt: translate("chat.q_swap", { name, slot: serverText(comparison.matched_slot_label) }),
     element: comparisonElement(comparison),
   };
 }
@@ -906,7 +964,10 @@ export interface ItemUpgrade {
   mods: { type: "Prefix" | "Suffix"; lines: string[]; gain: number }[];
   compare: { label: string; now: number; target: number }[];
   advice: { action: "now" | "wait"; level: number; text: string };
+  /** Items with most of the mods above */
   trade_url: string | null;
+  /** Ranked by PoB2's weights for this build; the trade site wants a login for it */
+  weighted_trade_url?: string | null;
 }
 
 async function postItemCheck(path: string, body: object) {
@@ -930,6 +991,12 @@ export async function rateEquippedItems(sessionId: string): Promise<ItemRating[]
   return (await postItemCheck("/api/item-ratings", { session_id: sessionId })).items;
 }
 
+/** The ratings already made for the session's current build, or null when it has not been rated. */
+export async function getSavedItemRatings(sessionId: string): Promise<ItemRating[] | null> {
+  const res = await authFetch(`${API_BASE}/api/item-ratings?session_id=${encodeURIComponent(sessionId)}`);
+  return res.ok ? (await res.json()).items ?? null : null;
+}
+
 /** Click handler that opens trade site links in the default browser, also when the app runs in another one. */
 export async function openTradeLink(e: { preventDefault: () => void }, url: string | undefined) {
   if (!url?.startsWith("https://www.pathofexile.com/trade2/")) return;
@@ -950,6 +1017,70 @@ export async function openTradeLink(e: { preventDefault: () => void }, url: stri
 /** The most helpful mods for one slot, or null when nothing is clearly better. */
 export async function findItemUpgrade(sessionId: string, slot: string): Promise<ItemUpgrade | null> {
   return (await postItemCheck("/api/item-upgrade", { session_id: sessionId, slot })).upgrade;
+}
+
+export type RespecGoal = "no_loss" | "dps" | "ehp";
+export type RespecMode = "next" | "respec";
+
+export interface PassivePlanNode {
+  id: string;
+  name: string;
+  type: string;
+  /** 0: shared by all weapon sets */
+  weapon_set: number;
+  /** 1, 2, 3...: the order to do it in the game */
+  step: number;
+  stats: string[];
+  attribute?: string;
+  /** PoB2 shows no change without it */
+  no_effect?: boolean;
+  /** Its stat lines that PoB2 cannot calculate */
+  not_calculated?: string[];
+}
+
+/** Passives to refund and to take, calculated by PoB2. */
+export interface PassivePlan {
+  ok: true;
+  goal: RespecGoal;
+  mode: RespecMode;
+  points: number;
+  active_weapon_set: number;
+  build_id: string;
+  dps_stat: string;
+  main_skill: string | null;
+  remove: PassivePlanNode[];
+  add: PassivePlanNode[];
+  points_left: number;
+  before: { dps: number; ehp: number };
+  after: { dps: number; ehp: number };
+  dps_pct: number;
+  ehp_pct: number;
+  /** Every other stat that changes, what gets worse first */
+  changes: { label: string; before: number; after: number; percent: boolean; better: boolean }[];
+  other_sets: { weapon_set: number; before: { dps: number; ehp: number }; after: { dps: number; ehp: number } }[];
+  kept_not_calculated: string[];
+  /** Worth more in play than PoB2 shows: their condition is off in its Config. Missing in plans saved before. */
+  kept_condition_off?: {
+    name: string;
+    stats: string[];
+    /** The reason when it is not a condition: the Config holds less Rage than the build's maximum */
+    rage_below_maximum?: { now: number; maximum: number };
+  }[];
+  search_complete: boolean;
+}
+
+export type PassiveRespecResult = PassivePlan | { ok: false; error: string; message: string };
+
+export interface PassiveRespecOptions {
+  goal: RespecGoal;
+  mode: RespecMode;
+  points: number;
+  /** 0: shared passives only, 1-3: that set only, null: what the mode allows */
+  weapon_set: number | null;
+}
+
+export async function findPassivePlan(sessionId: string, options: PassiveRespecOptions): Promise<PassiveRespecResult> {
+  return postItemCheck("/api/passive-respec", { session_id: sessionId, ...options });
 }
 
 /** What a build guide file asks for in one slot, checked against the equipped item. */
@@ -1023,4 +1154,82 @@ export function setBuildGuideStage(sessionId: string, stage: number) {
 
 export function deleteBuildGuide(sessionId: string) {
   return guideRequest(`?session_id=${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+}
+
+export interface SquireSkill {
+  name: string;
+  kind: "skill" | "support";
+  level: number;
+  quality: number;
+}
+
+export interface SquireState {
+  items: MobalyticsItem[];
+  skills: SquireSkill[];
+  has_overrides: boolean;
+  available: boolean;
+}
+
+export async function getSquireGear(sessionId: string): Promise<SquireState> {
+  const res = await authFetch(`${API_BASE}/api/squire?session_id=${encodeURIComponent(sessionId)}`);
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not load Squire gear (${res.status})`);
+  }
+  return body;
+}
+
+export async function setSquireItem(
+  sessionId: string,
+  rawText: string,
+  slot?: string
+): Promise<SquireState & { slot: string; item: MobalyticsItem }> {
+  const res = await authFetch(`${API_BASE}/api/squire/item`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, raw_text: rawText, slot: slot || undefined }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not equip Squire item (${res.status})`);
+  }
+  return body;
+}
+
+export async function setSquireSkills(sessionId: string, skills: SquireSkill[]): Promise<SquireState> {
+  const res = await authFetch(`${API_BASE}/api/squire/skills`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, skills }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not update Squire skills (${res.status})`);
+  }
+  return body;
+}
+
+export async function resetSquireGear(sessionId: string): Promise<SquireState> {
+  const res = await authFetch(`${API_BASE}/api/squire/reset`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not reset Squire gear (${res.status})`);
+  }
+  return body;
+}
+
+export async function deleteSquireItem(sessionId: string, slot?: string): Promise<SquireState> {
+  const qs = slot
+    ? `?session_id=${encodeURIComponent(sessionId)}&slot=${encodeURIComponent(slot)}`
+    : `?session_id=${encodeURIComponent(sessionId)}`;
+  const res = await authFetch(`${API_BASE}/api/squire/item${qs}`, { method: "DELETE" });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not remove Squire item (${res.status})`);
+  }
+  return body;
 }

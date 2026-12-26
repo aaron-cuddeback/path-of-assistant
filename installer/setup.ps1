@@ -182,7 +182,8 @@ function Install-Python312 {
     if ($winget) {
         Write-Info "Installing Python 3.12 via Windows Package Manager (winget)..."
         Write-Log "Running winget install Python.Python.3.12"
-        & $winget.Source install --id Python.Python.3.12 -e --source winget --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity
+        # Out-Host keeps winget text on screen and out of the return value
+        & $winget.Source install --id Python.Python.3.12 -e --source winget --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
         Update-SessionPath
         $found = Find-PythonExe
         if ($found) { return $found }
@@ -246,7 +247,8 @@ function Install-AgyCli {
     }
     Write-Info "Installing Antigravity CLI (free Google AI engine)..."
     Write-Log "Running winget install Google.AntigravityCLI"
-    & $winget.Source install --id Google.AntigravityCLI -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+    # Out-Host keeps winget text on screen and out of the return value
+    & $winget.Source install --id Google.AntigravityCLI -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
     Update-SessionPath
     return Find-AgyExe
 }

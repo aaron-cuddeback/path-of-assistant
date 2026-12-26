@@ -4,7 +4,7 @@
 
 # Path of Assistant
 
-**Local-first Path of Exile 2 build workspace, Path of Building 2 companion & AI mechanics advisor.**
+**The AI chatbot for Path of Exile 2 that knows your build. Import it from Path of Building 2 and ask anything.**
 100% ToS-safe · Zero paid LLM API keys · Powered by 9 local AI CLIs + deterministic PoE 2 engines.
 
 <p>
@@ -24,7 +24,11 @@
 <p>
   <a href="https://pathofassistant.ariftahab.dev/">Website</a>
   &nbsp;·&nbsp;
-  <a href="https://www.youtube.com/watch?v=Gkoc9WLpJpE">1-Min Demo</a>
+  <a href="https://pathofassistant.ariftahab.dev/#workspace">Videos</a>
+  &nbsp;·&nbsp;
+  <a href="https://pathofassistant.ariftahab.dev/dps-calculator/">Weapon DPS Calculator</a>
+  &nbsp;·&nbsp;
+  <a href="https://pathofassistant.ariftahab.dev/pob2-ai/">How It Uses PoB2</a>
   &nbsp;·&nbsp;
   <a href="mcp-setup.md">MCP Server</a>
   &nbsp;·&nbsp;
@@ -68,7 +72,7 @@
 curl -fsSL https://github.com/ariftahab/path-of-assistant/releases/latest/download/install-macos.sh | bash
 ```
 
-<sub>Optional: run <code>brew install luajit</code> for headless PoB2 Item Ratings, Upgrades &amp; exact character DPS swaps.</sub>
+<sub>The native <a href="https://github.com/stevep51/PathOfBuilding-PoE2-MacOS">Path of Building (PoE2).app</a> is found in your Applications folder. If item ratings say LuaJIT is missing, run <code>brew install luajit</code> for headless PoB2 Item Ratings, Upgrades &amp; exact character DPS swaps.</sub>
 
 ### Linux
 
@@ -109,20 +113,20 @@ Or follow [`SETUP.md`](SETUP.md) manually (Windows, macOS, Linux) or [`mcp-setup
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="https://www.youtube.com/watch?v=Gkoc9WLpJpE">
-        <img src="assets/demo-thumbnail.jpg" alt="1-Minute Path of Assistant Live Demo" width="100%" />
+      <a href="https://pathofassistant.ariftahab.dev/#workspace">
+        <img src="docs/assets/videos/gems-runes.jpg" alt="Video: test support gems and runes in your own Path of Building 2" width="100%" />
       </a>
       <br />
-      <strong><a href="https://www.youtube.com/watch?v=Gkoc9WLpJpE">▶ 1-Minute Workspace Demo</a></strong><br />
-      <sub>1-click PoB2 sync, Act resistances, support gems, passive tree routing &amp; <code>Ctrl+C</code> DPS.</sub>
+      <strong><a href="https://pathofassistant.ariftahab.dev/#workspace">▶ Test Gems &amp; Runes First</a></strong><br />
+      <sub>Your own PoB2 tries support gems and runes before you spend them. Watch on the website.</sub>
     </td>
     <td width="50%" align="center">
-      <a href="https://www.youtube.com/watch?v=wi0swacoKSk">
-        <img src="assets/overlay-demo-thumbnail.jpg" alt="36-Second In-Game Overlay Demo" width="100%" />
+      <a href="https://pathofassistant.ariftahab.dev/#workspace">
+        <img src="docs/assets/videos/passive-points.jpg" alt="Video: where to spend your next 5 passive points" width="100%" />
       </a>
       <br />
-      <strong><a href="https://www.youtube.com/watch?v=wi0swacoKSk">▶ 36-Second In-Game Overlay Demo</a></strong><br />
-      <sub><code>Ctrl+C</code> any item in PoE 2 for instant PoB2 character DPS verdict &amp; one-click AI advice.</sub>
+      <strong><a href="https://pathofassistant.ariftahab.dev/#workspace">▶ Spend Your Next Passive Points</a></strong><br />
+      <sub>PoB2 tries the passives on your build. Here, 5 points add 24% DPS. Watch on the website.</sub>
     </td>
   </tr>
   <tr>
@@ -133,9 +137,9 @@ Or follow [`SETUP.md`](SETUP.md) manually (Windows, macOS, Linux) or [`mcp-setup
       <sub>Drag any skill, support gem, item, or passive straight into chat.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/screen-tree.png" alt="Interactive 5,422-Node Passive Skill Tree" width="100%" />
+      <img src="docs/assets/screen-tree.png" alt="Interactive Passive Skill Tree" width="100%" />
       <br />
-      <strong>Interactive 5,422-Node Passive Tree</strong><br />
+      <strong>Interactive Passive Tree</strong><br />
       <sub>Pan/zoom canvas with exact BFS shortest-path point cost &amp; summed route stats.</sub>
     </td>
   </tr>
@@ -162,8 +166,8 @@ Or follow [`SETUP.md`](SETUP.md) manually (Windows, macOS, Linux) or [`mcp-setup
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Visual Workspace &amp; Mobalytics Inspector</strong><br />
-      Equipment Paperdoll with visual rune sockets &amp; real <code>poe2wiki.net</code> artwork, 3-column Skills Grid, 5,422-node Passive Tree canvas, Mobalytics build inspector, and isolated SQLite Build Environments with persistent memory.
+      <strong>Visual Workspace</strong><br />
+      Equipment Paperdoll with visual rune sockets &amp; real <code>poe2wiki.net</code> artwork, 3-column Skills Grid, Passive Tree canvas, and isolated SQLite Build Environments with persistent memory.
     </td>
     <td width="50%" valign="top">
       <strong>Deterministic Local PoE 2 Engines</strong><br />
@@ -176,7 +180,7 @@ Or follow [`SETUP.md`](SETUP.md) manually (Windows, macOS, Linux) or [`mcp-setup
       Works with <code>agy</code> (free Google account), <code>codex</code>, <code>opencode</code> (free or <a href="LOCAL-AI-GUIDE.md">100% local Ollama</a>), <code>cursor</code>, <code>copilot</code>, <code>qwen</code>, <code>amp</code>, <code>goose</code>, and <code>claude</code>. Switch main/fallback CLIs &amp; models anytime in <strong>Settings</strong>.
     </td>
     <td width="50%" valign="top">
-      <strong>Standalone MCP Server (17 Tools)</strong><br />
+      <strong>Standalone MCP Server (18 Tools)</strong><br />
       Run <code>backend/mcp_server.py</code> over <code>stdio</code> inside Antigravity, Claude Desktop/Code, Cursor, or Codex (<a href="mcp-setup.md"><code>mcp-setup.md</code></a>). Visual workspace panels remain exclusive to the full Hybrid Workspace.
     </td>
   </tr>
@@ -217,7 +221,7 @@ A frameless, always-on-top HUD over Path of Exile 2 powered by the same local se
 <summary>Overlay details: headless PoB2 calcs, non-English items, "Equipped" local changes, ToS safety &amp; Linux/macOS</summary>
 
 - **Exact PoB2 character DPS:** Runs your installed PoB2 calc engine silently in the background (no window, no auto-updates, nothing written to your PoB2 folder). When PoB2 cannot calculate a result, the card clearly explains why and labels weapon-only DPS as a fallback. Set a custom path via `POB2_INSTALL_DIR` in `backend/.env`.
-- **Any game language:** Turkish client copies translate instantly offline via the game's own text (`data/item_text_turkish.json`); unknown lines or other languages show weapon DPS right away and update with verified AI-translated PoB2 character DPS a few seconds later (accepted only when every number and weapon base damage matches).
+- **Any game language:** Turkish, German, Spanish, French, Portuguese, Russian, Traditional Chinese, Japanese and Korean client copies translate instantly offline via the game's own text (`data/item_text_<language>.json`); unknown lines or other languages show weapon DPS right away and update with verified AI-translated PoB2 character DPS a few seconds later (accepted only when every number and weapon base damage matches).
 - **"Equipped" keeps your build current:** Click **Equipped** on a comparison card (or tell chat *"I equipped it"* / *"taktım"*) to update the session build via PoB2 without touching your PoB2 save file. Revert anytime with **Undo all** or **Refresh PoB2**.
 - **Rebindable key &amp; sticky preferences:** Rebind the drawer toggle in **Build &amp; HUD → Overlay Controls** (captured only while PoE 2 or the overlay is focused). Saves position across monitors, opacity, Auto-Compare, Auto-Hide, and click-through lock. Zone &amp; level come from read-only tailing of `logs/Client.txt`.
 - **100% ToS-safe by design:** Never reads game memory, injects DLLs, modifies game files, or sends inputs to the game. Requires Windows 10/11, Edge WebView2 (preinstalled on Windows 11), and PoE 2 in **Windowed Fullscreen** or **Windowed** mode.
@@ -241,23 +245,26 @@ path-of-assistant/
 │   │   ├── main.py               # FastAPI API + static frontend host
 │   │   ├── app_settings.py       # Persistent Settings dialog (CLIs, models, price check, window mode)
 │   │   ├── updater.py            # In-app updater (git pull --ff-only or release archive with rollback)
-│   │   ├── passive_tree.py       # PoE 2 v1.0 Passive Tree BFS & stat engine (5,422 nodes)
+│   │   ├── passive_tree.py       # PoE 2 v1.0 Passive Tree BFS & stat engine (5,443 nodes)
 │   │   ├── item_parser.py        # Deterministic Ctrl+C PoE 2 item DPS, rune & resistance parser
 │   │   ├── item_compare.py       # Overlay & workspace item comparison against equipped PoB2 gear
+│   │   ├── rune_advice.py        # PoB2-measured runes, no socketing needed
+│   │   ├── support_advice.py     # PoB2-measured support gem swaps
+│   │   ├── passive_respec.py     # PoB2-measured next passive points & respec
 │   │   ├── item_ratings.py       # Equipped gear mod-tier & PoB2 removal audit ratings
 │   │   ├── item_upgrades.py      # PoB2-tested best upgrade mods per slot + trade links
 │   │   ├── build_guide.py        # .build & Mobalytics .zip build guide checklist parser
 │   │   ├── pob_engine/           # Headless PoB2 calc worker (Windows lua51.dll & Linux/macOS libluajit-5.1)
 │   │   ├── item_translate.py     # Verified translation of non-English Ctrl+C items for PoB2
-│   │   ├── item_text_table.py    # Offline Turkish, Spanish & Traditional Chinese -> English game-text tables
+│   │   ├── item_text_table.py    # Offline game-text tables (Turkish, Spanish, Japanese, Korean, ...) -> English
 │   │   ├── client_log.py         # Read-only PoE 2 Client.txt tailer (zone, level)
 │   │   ├── overlay_state.py      # Live SSE event hub & HUD preferences
 │   │   ├── pob_parser.py         # PoB2 share code / pobb.in / local XML + PlayerStat & Config
 │   │   ├── mobalytics_parser.py  # Visual Mobalytics build extractor
 │   │   ├── sessions.py           # SQLite Build Environments & persistent chat memory
 │   │   └── tools/                # poe2wiki.net MediaWiki/Cargo, trade2 links & opt-in price check
-│   ├── data/tree.json            # PoE 2 v1.0 Passive Skill Tree (5,422 nodes)
-│   ├── mcp_server.py             # Standalone MCP stdio server (17 PoE 2 tools)
+│   ├── data/tree.json            # PoE 2 v1.0 Passive Skill Tree (5,443 nodes)
+│   ├── mcp_server.py             # Standalone MCP stdio server (18 PoE 2 tools)
 │   ├── scripts/                  # poe2_tool.py CLI & data refresh scripts
 │   └── tests/                    # Pytest test suite (640+ tests)
 ├── frontend/                     # Next.js + Tailwind visual workspace & overlay UI
@@ -279,7 +286,8 @@ path-of-assistant/
 
 - **[Path of Building Community (PoE 2)](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2)** — Passive Skill Tree data (`tree.json`), PoB2 XML/share-code format, and headless calculation engine.
 - **[PoE 2 Wiki (`poe2wiki.net`)](https://www.poe2wiki.net)** — Community-maintained MediaWiki & Cargo API and item/gem artwork.
-- **[pobb.in](https://pobb.in)** & **[Mobalytics](https://mobalytics.gg/poe-2)** — Supported build link sources.
+- **[pobb.in](https://pobb.in)** — Supported build link source.
+- **[Mobalytics](https://mobalytics.gg/poe-2)** — Build guides, added as the `.zip` the site exports. Its links can be read only while Mobalytics allows automated requests, which it currently blocks.
 
 <p align="center">
   <br />

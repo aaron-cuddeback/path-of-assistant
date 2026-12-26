@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -166,6 +167,61 @@ class LuaTableParser:
         return {str(k): v for k, v in entries}
 
 
+_STRAY_NEWLINE_RE = re.compile(r"^n(?=[A-Z])")
+_NEGATIVE_INCREASE_RE = re.compile(r"^-(\d+(?:\.\d+)?%) increased\b")
+_GEM_QUALITY_TEXT_RE = re.compile(r"(Spirit Reservation Efficiency)$")
+
+
+def _clean_stat(line: str) -> str:
+    """Undo three slips of PoB2's exporter: a blank line left as a leading "n", "-20% increased", and
+    the gem quality wording of spirit reservation (on the tree the game writes "... of Skills")."""
+    line = _NEGATIVE_INCREASE_RE.sub(r"\1 reduced", _STRAY_NEWLINE_RE.sub("", line))
+    return _GEM_QUALITY_TEXT_RE.sub(r"\1 of Skills", line)
+
+
+def _regroup(new: list[str], old: list[str]) -> list[str]:
+    """Put the lines of one stat together again where the previous file had them as one text.
+
+    PoB2 exports every line on its own, but the game's translations are keyed by the whole stat.
+    """
+    if sum(len(_text_lines(stat)) for stat in old) != len(new):
+        return new
+    out: list[str] = []
+    rest = iter(new)
+    for stat in old:
+        lines = [next(rest) for _ in _text_lines(stat)]
+        # Same words: the old text, which also keeps blank lines
+        out.append(stat if lines == _text_lines(stat) else "\n".join(lines))
+    return out
+
+
+def _text_lines(stat: str) -> list[str]:
+    return [line for line in stat.split("\n") if line.strip()]
+
+
+def merge_previous(tree: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+    """Keep what the previous file knows and PoB2's export leaves out.
+
+    That is which lines belong to one stat, and the effect ids of the class a node belongs to by
+    default: other tools still write those ids, and ``canonical_id`` maps them to the node.
+    """
+    old_nodes = previous.get("nodes") or {}
+    for nid, node in tree["nodes"].items():
+        old = old_nodes.get(nid)
+        if not old:
+            continue
+        node["stats"] = _regroup(node["stats"], old.get("stats") or [])
+        for key, old_option in (old.get("options") or {}).items():
+            options = node.setdefault("options", {})
+            if key in options:
+                if "stats" in options[key]:
+                    options[key]["stats"] = _regroup(options[key]["stats"], old_option.get("stats") or [])
+            elif "id" in old_option:
+                # The default class now has the node's own text
+                options[key] = {**old_option, "name": node["name"], "stats": node["stats"]}
+    return tree
+
+
 def normalize_tree(raw: dict[str, Any], version: str) -> dict[str, Any]:
     raw_classes = raw.get("classes", {})
     classes: list[dict[str, Any]] = []
@@ -254,7 +310,7 @@ def normalize_tree(raw: dict[str, Any], version: str) -> dict[str, Any]:
         stats = n.get("stats") or []
         if isinstance(stats, dict):
             stats = list(stats.values())
-        stats = [str(s) for s in stats if s]
+        stats = [_clean_stat(str(s)) for s in stats if s]
 
         # Extract outgoing/incoming connections (PoE 2 uses `connections` list of {id, orbit} or `out`/`in`)
         neighbors: set[str] = set()
@@ -299,7 +355,15 @@ def normalize_tree(raw: dict[str, Any], version: str) -> dict[str, Any]:
         }
 
         if n.get("isSwitchable") and isinstance(n.get("options"), dict):
-            nodes[node_id]["options"] = n["options"]
+            nodes[node_id]["options"] = {
+                key: {
+                    **{k: v for k, v in option.items() if k != "nodeOverlay"},
+                    **({"stats": [_clean_stat(str(s)) for s in option["stats"]]} if "stats" in option else {}),
+                }
+                for key, option in n["options"].items()
+            }
+        if n.get("isQuestReward"):
+            nodes[node_id]["isQuestReward"] = True
 
     # Attach clean bidirectional neighbor IDs (only to existing nodes)
     for nid, node in nodes.items():
@@ -322,6 +386,10 @@ def main() -> None:
 
     raw = LuaTableParser(resp.text).parse()
     normalized = normalize_tree(raw, version)
+    if OUT_PATH.exists():
+        previous = json.loads(OUT_PATH.read_text(encoding="utf-8"))
+        if previous.get("version") == version:
+            normalized = merge_previous(normalized, previous)
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(normalized, ensure_ascii=False), encoding="utf-8")

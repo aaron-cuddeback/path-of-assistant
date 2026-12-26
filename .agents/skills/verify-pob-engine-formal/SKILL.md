@@ -16,6 +16,7 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 ### Modeled Python files and symbols
 
 `backend/app/pob_engine/__init__.py`:
+- `installed_pob2_stamp`
 - `_spawn_worker`
 - `_decode_worker_json`
 - `PobEngine._prepare_for_start`
@@ -34,7 +35,18 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 - `PobEngine._handle_item_op_error`
 - `PobEngine._run_item_op_locked`
 - `PobEngine.compare_item`
+- `PobEngine.try_supports`
+- `PobEngine.support_conditions`
+- `PobEngine.rune_slots`
+- `PobEngine.try_runes`
+- `PobEngine.item_mods`
+- `PobEngine.trade_weights`
+- `PobEngine.tree_state`
+- `PobEngine.try_tree`
+- `PobEngine.apply_tree`
 - `PobEngine.equip_item`
+- `PobEngine.pick_damage_skill`
+- `PobEngine.dps_without_barrage`
 - `PobEngine.shutdown`
 
 `backend/app/security/pob_sandbox.py`:
@@ -61,7 +73,7 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 | `NeverRunsUnsandboxed` | A live worker never runs without sandbox wrapping, preventing untrusted PoB2 XML or Lua from escaping file or network isolation. |
 | `NoLeakedTempDirOrJobHandle` | Stopped or boot-failed workers hold zero live processes, zero `poa_pob2_*` temp dirs, and zero open Windows Job Object handles, preventing orphaned resources on disk or in the OS. |
 | `NoSpawnWhileBackedOff` | A paused engine never spawns a worker and never exceeds 2 spawns per operation, preventing crash loops on every Ctrl+C. |
-| `LoadedBuildAlwaysConsistent` | An idle running worker never serves comparisons against a half-swapped build hash after `equip_item`, preventing silent wrong DPS numbers. |
+| `LoadedBuildAlwaysConsistent` | An idle running worker never serves comparisons against a half-swapped build hash after `equip_item`, `pick_damage_skill`, or `apply_tree`, preventing silent wrong DPS numbers. |
 | `NoDead` | A dead process is never tracked as booting, running, or sandbox-wrapped, preventing stale liveness state. |
 | `NoDeadlock` | Every reachable lifecycle state has a valid recovery, pause-expiry, or shutdown transition, preventing permanent engine hangs. |
 

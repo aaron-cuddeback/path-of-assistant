@@ -22,6 +22,7 @@ EXPECTED_TOOLS = {
     "poe2_trade_price",
     "poe2_search_gems",
     "poe2_pob_build_section",
+    "poe2_passive_respec",
     "poe2_equip_compared",
 }
 # The only tool that changes anything (the app's own session build, never PoB2's files)

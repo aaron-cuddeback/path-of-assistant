@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
   LIB_FILES,
+  SUPPORT_LIB_FILES,
   compileEntryToDir,
   discoverTestSources,
   writeCommonJsManifest,
@@ -38,7 +39,7 @@ function main() {
   try {
     writeCommonJsManifest(tmpDir);
     const testSet = new Set(testFiles);
-    const compiled = [...LIB_FILES, ...allTestSources].map((rel) =>
+    const compiled = [...LIB_FILES, ...SUPPORT_LIB_FILES, ...allTestSources].map((rel) =>
       compileEntryToDir(frontendDir, tmpDir, rel)
     );
     const testBins = compiled.filter((item) => testSet.has(item.rel)).map((item) => item.outAbs);

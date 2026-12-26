@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `277`.
+Total tracked files `323`.
 
 | Area | Files |
 | --- | ---: |
@@ -14,10 +14,10 @@ Total tracked files `277`.
 | `.github` | 11 |
 | `.quarantine` | 4 |
 | `assets` | 6 |
-| `backend` | 105 |
+| `backend` | 130 |
 | `docs` | 26 |
 | `formal` | 4 |
-| `frontend` | 52 |
+| `frontend` | 73 |
 | `installer` | 6 |
 | `policy` | 2 |
 | `scripts` | 7 |
@@ -27,22 +27,27 @@ Total tracked files `277`.
 
 | File | Bytes | Shape | SHA-256 (16 hex) |
 | --- | ---: | --- | --- |
-| `backend/data/gem_text.json` | 9889046 | 8 keys | `76def58eeb51c2c5` |
+| `backend/data/class_text.json` | 9815 | 9 keys | `0e9f302da4b1155d` |
+| `backend/data/gem_text.json` | 11101162 | 9 keys | `0d6947f576f26ccd` |
 | `backend/data/item_text_french.json` | 2371968 | 8 keys | `ccc0fd7d9936fd78` |
+| `backend/data/item_text_german.json` | 2307728 | 8 keys | `0929225ba6ba2070` |
 | `backend/data/item_text_japanese.json` | 2489223 | 8 keys | `192b09d5176a34af` |
+| `backend/data/item_text_korean.json` | 2139902 | 8 keys | `4d299bf31736d457` |
 | `backend/data/item_text_portuguese.json` | 2239820 | 8 keys | `9afe88cb567c8d0e` |
+| `backend/data/item_text_russian.json` | 3099936 | 8 keys | `3e09299524c38bf0` |
 | `backend/data/item_text_spanish.json` | 2345829 | 8 keys | `04e30875a2efbcd2` |
 | `backend/data/item_text_traditional_chinese.json` | 1910603 | 8 keys | `a48fc5f2892b793f` |
 | `backend/data/item_text_turkish.json` | 1612861 | 8 keys | `a257d38d534a6766` |
-| `backend/data/passive_text.json` | 1691823 | 8 keys | `66deaf531175f767` |
-| `backend/data/tree.json` | 2470407 | 3 keys (5422 nodes) | `546d7951b1b9009a` |
+| `backend/data/name_text.json` | 2188548 | 9 keys | `ada92547044ede12` |
+| `backend/data/passive_text.json` | 2964892 | 9 keys | `fcd5ac9b1d672b40` |
+| `backend/data/tree.json` | 2479383 | 3 keys (5443 nodes) | `8b8bd0ee7308ed28` |
 | `backend/data/weapon_bases.json` | 60286 | 412 keys | `00538a7cd4560ef0` |
 
 ## Frontend static export inventory
 
 - Config files `frontend/next.config.ts`
 - App routes `frontend/src/app/overlay/page.tsx, frontend/src/app/page.tsx`
-- Vendored fonts `frontend/src/app/fonts/cinzel.woff2, frontend/src/app/fonts/jetbrains-mono.woff2, frontend/src/app/fonts/plus-jakarta-sans.woff2`
+- Vendored fonts `frontend/src/app/fonts/cinzel-latin-ext.woff2, frontend/src/app/fonts/cinzel-latin.woff2, frontend/src/app/fonts/jetbrains-mono-cyrillic-ext.woff2, frontend/src/app/fonts/jetbrains-mono-cyrillic.woff2, frontend/src/app/fonts/jetbrains-mono-greek.woff2, frontend/src/app/fonts/jetbrains-mono-latin-ext.woff2, frontend/src/app/fonts/jetbrains-mono-latin.woff2, frontend/src/app/fonts/jetbrains-mono-vietnamese.woff2, frontend/src/app/fonts/plus-jakarta-sans-cyrillic-ext.woff2, frontend/src/app/fonts/plus-jakarta-sans-latin-ext.woff2, frontend/src/app/fonts/plus-jakarta-sans-latin.woff2, frontend/src/app/fonts/plus-jakarta-sans-vietnamese.woff2`
 
 ## Native library and OS isolation hooks
 
@@ -60,15 +65,15 @@ Total tracked files `277`.
 
 | Domain | Category | Sample references |
 | --- | --- | --- |
-| `buymeacoffee.com` | link-or-metadata | `frontend/src/lib/settings.ts:56` |
+| `buymeacoffee.com` | link-or-metadata | `frontend/src/lib/settings.ts:109` |
 | `generativelanguage.googleapis.com` | active-api | `backend/app/ai/mcp_chat.py:28` |
-| `github.com` | link-or-metadata | `backend/app/tools/trade.py:52`, `frontend/src/lib/settings.ts:55` |
-| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:55`, `frontend/src/components/MobalyticsPanel.tsx:117` |
-| `pastebin.com` | link-or-metadata | `backend/app/pob_parser.py:118` |
-| `pobb.in` | link-or-metadata | `backend/app/pob_parser.py:113` |
-| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:17` |
-| `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:935` |
-| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1767`, `backend/app/pob_parser.py:26`, `backend/app/tools/wiki.py:14`, `backend/app/tools/wiki.py:15` |
+| `github.com` | link-or-metadata | `backend/app/tools/trade.py:52`, `frontend/src/lib/settings.ts:108` |
+| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:55`, `frontend/src/components/MobalyticsPanel.tsx:117`, `frontend/src/lib/messages.ts:742` |
+| `pastebin.com` | link-or-metadata | `backend/app/pob_parser.py:120` |
+| `pobb.in` | link-or-metadata | `backend/app/pob_parser.py:115` |
+| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:30`, `backend/app/tools/wiki.py:17` |
+| `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:1002` |
+| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1913`, `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:14`, `backend/app/tools/wiki.py:15` |
 
 ## Release archive exclusions and protected paths
 

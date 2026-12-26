@@ -632,3 +632,34 @@ def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, 
     assert "Storm Song" in worn and "First Bow" not in worn
     state = env.client.get(f"/api/overlay/state?session_id={sid}").json()
     assert [it["name"] for it in state["build"]["swap_items"]] == ["Storm Song"]
+
+
+@pytest.mark.parametrize(("mine", "before", "after", "expected"), [
+    ("My goals", "", "", "My goals"),
+    ("My goals", "PoB notes", "New PoB notes", "My goals"),
+    ("", "", "PoB notes", "PoB notes"),
+    # Notes that only repeat PoB2's follow PoB2
+    ("PoB notes", "PoB notes", "New PoB notes", "New PoB notes"),
+    ("PoB notes", "PoB notes", "", ""),
+])
+@pytest.mark.parametrize("session_is_open", [True, False])
+def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, mine, before, after, expected, session_is_open):
+    def save(notes: str) -> None:
+        _save_in_pob2(env, monkeypatch, "Noted", "Saved Bow")
+        path = env.tmp / "Noted.xml"
+        xml = path.read_text(encoding="utf-8")
+        path.write_text(xml.replace("<Skills/>", f"<Notes>{notes}</Notes><Skills/>"), encoding="utf-8")
+
+    save(before)
+    sid = _sync(env, None)["session"]["id"]
+    memory = env.store.get_session(sid)["character_memory"]
+    assert memory["notes"] == before
+    env.store.update_session(sid, character_memory={**memory, "notes": mine})
+    save(after)
+    # From another chat the session is found by its build key instead
+    opened = sid if session_is_open else env.store.create_session(env_key="general")["id"]
+    if not session_is_open:
+        env.store.append_message(opened, "user", "hi")
+    session = _sync(env, opened)["session"]
+    assert session["id"] == sid
+    assert session["character_memory"]["notes"] == expected

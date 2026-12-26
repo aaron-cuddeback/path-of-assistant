@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
+import app.pob_engine as pob_engine_mod
 from app.item_compare import character_impact_from_pob, compare_item_against_build
 from app.pob_engine import PobEngine, find_pob2_install
 from app.pob_parser import cache_build_xml, read_build_xml
@@ -153,6 +155,34 @@ def test_real_pob2_install_equips_an_item():
         assert result["item"].startswith("Storm Song")
         assert any(s["slot"] == "Weapon 1" for s in result["slots"])
         assert "Life" in result["base"]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.skipif(find_pob2_install() is None, reason="Path of Building 2 is not installed")
+def test_real_pob2_install_reports_resistances_the_build_ignores():
+    """Doryani's Prototype makes lightning resistance irrelevant, but only while it is worn."""
+    prototype = (
+        "Rarity: UNIQUE\nDoryani's Prototype\nScale Mail\n--------\n"
+        "Lightning Resistance does not affect Lightning damage taken"
+    )
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<PathOfBuilding2>'
+        '<Build level="70" className="Warrior" ascendClassName="None" targetVersion="0_1" mainSocketGroup="1"/>'
+        "<Items/><Skills/><Tree/><Config/></PathOfBuilding2>"
+    )
+    engine = PobEngine()
+    try:
+        worn = engine.equip_item(xml, prototype, "Body Armour")
+        assert worn is not None, engine.last_error
+        assert engine.audit_items(worn["xml"])["base"]["IgnoredResists"] == ["LightningResist"]
+        # The rare that would replace it does not have the effect
+        assert engine.try_mods(worn["xml"], "Body Armour", [["+50 to maximum Life"]])[0]["IgnoredResists"] == []
+
+        immune = engine.equip_item(xml, "Rarity: RARE\nDusk Coil\nIron Ring\n--------\nChaos Inoculation", "Ring 1")
+        assert immune is not None, engine.last_error
+        audit = engine.audit_items(immune["xml"])
+        assert audit["base"]["IgnoredResists"] == ["ChaosResist"]
     finally:
         engine.shutdown()
 
@@ -1400,3 +1430,73 @@ def test_worker_main_dispatches_all_ops_and_rejects_malformed_json_shapes(
     assert out_lines[0] == {"ok": True, "ready": True}
     assert out_lines[7] == {"ok": False, "error": "unknown op: nope"}
     assert "JSON object" in str(out_lines[8]["error"]) and "JSON object" in str(out_lines[9]["error"])
+
+
+@pytest.mark.skipif(find_pob2_install() is None, reason="Path of Building 2 is not installed")
+def test_real_pob2_install_compares_items_by_minion_dps():
+    """A build whose skill only summons: PoB2 keeps the damage in a separate minion output."""
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<PathOfBuilding2>'
+        '<Build level="70" className="Witch" ascendClassName="None" targetVersion="0_1" mainSocketGroup="1"/>'
+        '<Items/><Skills activeSkillSet="1"><SkillSet id="1"><Skill enabled="true" mainActiveSkill="1">'
+        '<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalArsonist" skillId="SummonSkeletalArsonistsPlayer" '
+        'nameSpec="Skeletal Arsonist" level="15" quality="0" enabled="true" count="1"/>'
+        "</Skill></SkillSet></Skills><Tree/><Config/></PathOfBuilding2>"
+    )
+    sceptre = "Rarity: RARE\nDoom Song\nRattling Sceptre\n--------\nMinions deal 50% increased Damage"
+    engine = PobEngine()
+    try:
+        result = engine.compare_item(xml, sceptre)
+        assert result is not None, engine.last_error
+        assert result["dps_stat"] == "MinionDPS" and not result["base"].get("CombinedDPS")
+        impact = character_impact_from_pob(result, "mainHand")
+        assert impact["dps_label"] == "Minion DPS" and impact["dps_after"] > impact["dps_before"] > 0
+
+        worn = engine.equip_item(xml, sceptre, "Weapon 1")
+        assert worn is not None and worn["dps_stat"] == "MinionDPS"
+        audit = engine.audit_items(worn["xml"])
+        assert audit["dps_stat"] == "MinionDPS"
+        assert audit["base"]["MinionDPS"] == pytest.approx(impact["dps_after"], abs=0.1)
+        assert audit["slots"][0]["without"]["MinionDPS"] == pytest.approx(impact["dps_before"], abs=0.1)
+    finally:
+        engine.shutdown()
+
+
+def test_the_end_of_a_worker_is_not_read_as_the_end_of_the_next_one(monkeypatch, tmp_path):
+    """It paused every calculation for ten minutes when PoB2 was started again right after it had stopped."""
+    worker = tmp_path / "worker.py"
+    worker.write_text('import sys\nprint(\'{"ready": true}\', flush=True)\nfor _ in sys.stdin: print(\'{"ok": true}\', flush=True)\n')
+
+    class _FakeSpec:
+        def __init__(self, args: list[str]) -> None:
+            self.cmd = [sys.executable, *args]
+            self.env = {}
+            self.creationflags = 0
+            self.preexec_fn = None
+
+    monkeypatch.setattr(pob_engine_mod, "WORKER", worker)
+    monkeypatch.setattr(pob_engine_mod, "find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr(pob_engine_mod, "find_luajit_library", lambda _d=None: None)
+    monkeypatch.setattr(pob_engine_mod, "has_luajit_runtime", lambda _d=None: True)
+    monkeypatch.setattr(pob_engine_mod, "build_linux_fs_args", lambda *_a, **_kw: [])
+    monkeypatch.setattr(pob_engine_mod, "sandbox_spawn_spec", lambda _exe, args: _FakeSpec(args))
+    monkeypatch.setattr(pob_engine_mod, "attach_windows_job_object", lambda _pid: None)
+    monkeypatch.setattr(pob_engine_mod, "close_windows_job_object", lambda _h: None)
+    engine = pob_engine_mod.PobEngine()
+    for _ in range(8):
+        engine._ensure_started()
+        assert engine._request({"op": "x"}, 10) == {"ok": True}
+        engine.shutdown()
+    assert engine.paused_for_s() == 0
+
+
+def test_late_stderr_of_an_old_worker_stays_out_of_the_next_ones_error():
+    class OldWorker:
+        stderr = ["old trouble\n"]
+
+    engine = pob_engine_mod.PobEngine()
+    old_tail = engine._stderr_tail
+    engine._stderr_tail = type(old_tail)(maxlen=20)  # a new worker has started
+    engine._stderr_reader(OldWorker(), old_tail)
+    assert list(old_tail) == ["old trouble"]
+    assert list(engine._stderr_tail) == []

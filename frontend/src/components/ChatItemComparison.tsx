@@ -7,6 +7,7 @@ import {
   OverlayLocalChangeResponse,
   compareOverlayItem,
 } from "@/lib/api";
+import { errorText } from "@/lib/translate";
 import ItemEquipPanel from "./ItemEquipPanel";
 
 interface ChatItemComparisonProps {
@@ -38,7 +39,7 @@ export default function ChatItemComparison({
       });
       setComparison(res.comparison);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not compare the item.");
+      setError(errorText("err.compare", err));
     } finally {
       setBusy(false);
     }

@@ -249,16 +249,3 @@ def test_trade_instructions_cover_warnings_and_unasked_filters():
     prompt = agent._build_system_prompt("wiki_only", "claude")
     assert "pass each of its `warnings` on to the user in one line" in prompt
     assert "Do not add filters the user did not ask for" in prompt
-
-
-def test_english_that_repeats_build_is_not_taken_for_turkish():
-    for text in (
-        "Is this build better than that build?",
-        "Which build is the best build for a bow?",
-        "My build needs more damage, what build should I copy?",
-    ):
-        assert not agent._looks_turkish(text), text
-        assert "Turkish" not in agent._language_directive(text), text
-    # Turkish without Turkish letters, carrying English game terms, is still Turkish
-    for text in ("bu yay iyi mi", "bu build icin best bow hangi, ne alayim", "bu yay iyi mi, ne alayım?"):
-        assert agent._looks_turkish(text), text

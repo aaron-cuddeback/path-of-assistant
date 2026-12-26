@@ -363,6 +363,8 @@ def test_only_item_copies_look_like_items():
     assert looks_like_item_copy("Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\nItem Level: 80\n--------\nUnidentified\n")
     assert looks_like_item_copy("Eşya Sınıfı: Yüzük\nNadirlik: Nadir\nYakut Yüzük\n--------\nEşya Seviyesi: 80\n--------\nBozulmuş\n")
     # A client language without known header labels keeps the item shape
+    unknown = "Klasa: Pierścienie\nRzadkość: Rzadki\nWężowa Pętla\nPierścień\n--------\nPoziom: 79\n--------\n+25%\n"
+    assert looks_like_item_copy(unknown) and looks_like_item_copy(unknown.replace(": ", "："))
     korean = "아이템 종류: 반지\n아이템 희귀도: 희귀\n독사 고리\n루비 반지\n--------\n아이템 레벨: 79\n--------\n화염 저항 +25%\n"
     assert looks_like_item_copy(korean)
     assert looks_like_item_copy(korean.replace(": ", "："))  # full-width colon of the CJK clients
@@ -420,3 +422,74 @@ def test_an_item_pasted_with_blank_lines_between_its_lines_keeps_every_mod():
     spaced = (RING + "\n+18% to Fire Resistance").replace("\n", "\n\n")
     [(_, item)] = parse_poe2_items_with_text(spaced)
     assert item["mods"] == ["+46 to maximum Life", "+18% to Fire Resistance"]
+
+
+# Assembled from the game's own Korean labels, not a real client copy
+KOREAN_RING = (
+    "아이템 종류: 반지\n아이템 희귀도: 희귀\n독사 고리\n루비 반지\n--------\n"
+    "아이템 레벨: 79\n--------\n화염 저항 +25%\n"
+)
+
+
+def test_korean_item_is_recognised_in_a_chat_message():
+    assert is_poe_item_text(KOREAN_RING) and looks_like_item_copy(KOREAN_RING)
+    # Either header line is enough
+    assert is_poe_item_text(KOREAN_RING.split("\n", 1)[1])
+    assert is_poe_item_text(KOREAN_RING.replace("아이템 희귀도", "?"))
+    two = parse_poe2_items(f"이거 어때?\n{KOREAN_RING}\n아니면 이거?\n\n{KOREAN_RING}")
+    assert [item["item_class"] for item in two] == ["반지", "반지"]
+
+
+@pytest.mark.parametrize(
+    "korean, english",
+    [("일반", "Normal"), ("마법", "Magic"), ("희귀", "Rare"), ("고유", "Unique"), ("화폐", "Currency"), ("젬", "Gem")],
+)
+def test_korean_rarity_is_normalised(korean, english):
+    (item,) = parse_poe2_items(KOREAN_RING.replace("희귀도: 희귀", f"희귀도: {korean}"))
+    assert item["rarity"] == english
+
+
+def test_block_chance_is_read_with_the_games_own_label():
+    from app.item_parser import parse_single_item
+
+    item = parse_single_item(
+        "Item Class: Shields\nRarity: Normal\nSplintered Tower Shield\n--------\n"
+        "Block chance: 26%\nArmour: 20\n--------\nItem Level: 5"
+    )
+    assert "26" in str(item["defences"]["block_chance"])
+
+
+@pytest.mark.parametrize(
+    ("mod", "expected"),
+    [
+        ("+17% to Cold and Chaos Resistances", {"cold": 17, "chaos": 17}),
+        ("+17(13-17)% to Lightning and Chaos Resistances (desecrated)", {"lightning": 17, "chaos": 17}),
+        ("+12% to Fire and Lightning Resistances", {"fire": 12, "lightning": 12}),
+        ("Soğuk ve Kaos Dirençlerine %+15", {"cold": 15, "chaos": 15}),
+        ("+30% to Cold Resistance", {"cold": 30}),
+        ("+2% to Maximum Fire Resistance", {}),
+        ("Damage Penetrates 10% Cold Resistance", {}),
+        ("Minions have +20% to all Elemental Resistances", {}),
+        ("Minyonlar Ateş Direncine %+20 kazanır", {}),
+        ("Allies in your Presence have +15% to all Elemental Resistances", {}),
+        ("Companions have +15% to all Elemental Resistances", {}),
+        ("Totems gain +15% to all Elemental Resistances", {}),
+        ("You and Allies in your Presence have +13% to Chaos Resistance", {"chaos": 13}),
+        ("-10% to Fire Resistance", {"fire": -10}),
+        ("-15(-20--10)% to Cold Resistance (desecrated)", {"cold": -15}),
+        ("-10% to Cold and Chaos Resistances", {"cold": -10, "chaos": -10}),
+        ("-20% to all Elemental Resistances", {"fire": -20, "cold": -20, "lightning": -20}),
+        ("Ateş Direncine %-10", {"fire": -10}),
+        ("Tüm Elemental Dirençlere %-20", {"fire": -20, "cold": -20, "lightning": -20}),
+        ("+30% to Fire Resistance\n-10% to Fire Resistance", {"fire": 20}),
+        ("-15% to all maximum Elemental Resistances", {}),
+        ("Enemies Frozen by you have -8% to Cold Resistance", {}),
+        ("Nearby Enemies have -8% to Cold Resistance", {}),
+    ],
+)
+def test_resistance_mods_count_for_the_character_they_help(mod, expected):
+    ring = parse_poe2_items(
+        f"Item Class: Rings\nRarity: Rare\nCorpse Turn\nTopaz Ring\n--------\nItem Level: 80\n--------\n{mod}\n"
+    )[0]
+    found = {k: v for k, v in (ring.get("resistances") or {}).items() if k != "total_elemental_res"}
+    assert found == expected

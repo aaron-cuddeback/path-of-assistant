@@ -18,6 +18,8 @@ interface ChatToolbarProps {
   onUndo: () => void;
   /** Start a question in the input box for the player to finish. */
   onPrefill: (text: string) => void;
+  /** Shown at the end of the row */
+  children?: ReactNode;
 }
 
 /** Item and build questions, one click away from the chat input. */
@@ -70,6 +72,7 @@ export default function ChatToolbar(props: ChatToolbarProps) {
           props.onUndo,
           props.undoing
         )}
+      {props.children}
     </div>
   );
 }

@@ -148,7 +148,7 @@ def test_headless_lua_normalizes_backslashes_and_falls_back_on_missing_lua_utf8(
         "from app.pob_engine import worker as pob_worker\n"
         f"lua = pob_worker.LuaJit(Path({str(target_dir)!r}))\n"
         f"headless = Path({str(headless_path)!r}).read_text(encoding='utf-8')\n"
-        "bootstrap = headless.split('dofile(\"Launch.lua\")', 1)[0]\n"
+        "bootstrap = headless.split('local function _dofile_strip_directive', 1)[0]\n"
         "lua_tail = r'''\n"
         "local seen_loadfile = nil\n"
         "loadfile = function(path)\n"
@@ -251,6 +251,46 @@ def test_find_luajit_library_respects_env_override_on_linux(monkeypatch, tmp_pat
     assert pob_worker.find_luajit_library() == str(fake_so)
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_find_pob2_install_on_macos_finds_the_native_app(monkeypatch, tmp_path: Path, configured: bool):
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(engine_mod, "_configured_install_dir", lambda: "")
+    monkeypatch.delenv("POB2_INSTALL_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    folder = tmp_path / ("Elsewhere" if configured else "Applications")
+    app = folder / "Path of Building (PoE2).app"
+    _make_pob2_lua_tree(app / "Contents" / "Resources" / "src")
+    if configured:
+        monkeypatch.setenv("POB2_INSTALL_DIR", str(app))
+
+    assert find_pob2_install() == app / "Contents" / "Resources" / "src"
+
+
+@pytest.mark.parametrize("loads", [True, False])
+def test_find_luajit_library_uses_the_one_inside_the_macos_app(monkeypatch, tmp_path: Path, loads: bool):
+    src = tmp_path / "Path of Building (PoE2).app" / "Contents" / "Resources" / "src"
+    bundled = src.parents[1] / "Frameworks" / "libluajit-5.1.2.dylib"
+    src.mkdir(parents=True)
+    bundled.parent.mkdir()
+    bundled.write_bytes(b"")
+
+    def load(name, *_args, **_kwargs):
+        if loads and name == str(bundled):
+            return object()
+        raise OSError("cannot load")  # e.g. an arm64 library in an Intel Python
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv("POB2_LUAJIT_LIB", raising=False)
+    monkeypatch.setattr(pob_worker, "_POSIX_LUAJIT_PATHS", ())
+    monkeypatch.setattr(pob_worker.ctypes.util, "find_library", lambda _name: None)
+    monkeypatch.setattr(pob_worker.ctypes, "CDLL", load)
+
+    assert pob_worker.find_luajit_library(src) == (str(bundled) if loads else None)
+
+
 def test_find_local_pob2_builds_reads_xdg_documents_and_flatpak(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
@@ -283,6 +323,35 @@ def test_find_local_pob2_builds_reads_xdg_documents_and_flatpak(monkeypatch, tmp
 
     names = {b["name"] for b in pob_parser.find_local_pob2_builds()}
     assert {"deadeye", "monk"} <= names
+
+
+@pytest.mark.parametrize(
+    "program_dir",
+    [
+        ".local/share/RustyPathOfBuilding2",
+        ".var/app/community.pathofbuilding.PathOfBuilding/data/RustyPathOfBuilding2",
+        "tools/pob2",  # POB2_INSTALL_DIR
+    ],
+)
+def test_find_local_pob2_builds_reads_rusty_pob_userdata(monkeypatch, tmp_path: Path, program_dir: str):
+    import app.pob_engine as engine_mod
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(engine_mod, "_configured_install_dir", lambda: "")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("POB2_INSTALL_DIR", str(tmp_path / "tools" / "pob2"))
+    for name in ("POB2_BUILDS_DIR", "USERPROFILE", "APPDATA", "XDG_DATA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pob_parser, "_get_windows_documents_dirs", lambda: [])
+
+    _make_pob2_lua_tree(tmp_path / program_dir)
+    build = tmp_path / program_dir / "userdata" / "Path of Building (PoE2)" / "Builds" / "Maps" / "witchhunter.xml"
+    build.parent.mkdir(parents=True)
+    build.write_text("<PathOfBuilding2/>", encoding="utf-8")
+
+    # Only the saves: PoB2 keeps other XML files beside them
+    (tmp_path / program_dir / "manifest.xml").write_text("<PoBVersion/>", encoding="utf-8")
+    assert [b["path"] for b in pob_parser.find_local_pob2_builds()] == [str(build.resolve())]
 
 
 def test_detect_client_txt_finds_flatpak_steam(monkeypatch, tmp_path: Path):
@@ -356,3 +425,77 @@ end
 """
     lua.run(snippet)
     assert lua.call("test_utf8", "1234567") == "1,234,567"
+
+
+def _luajit_dir() -> Path | None:
+    """Where LuaJit() finds its library: PoB2's folder on Windows, anywhere when the system has LuaJIT."""
+    if sys.platform == "win32":
+        return find_pob2_install()
+    return Path.cwd() if pob_worker.find_luajit_library() else None
+
+
+@pytest.mark.skipif(_luajit_dir() is None, reason="No LuaJIT library available")
+def test_headless_lua_strips_simplegraphic_directive_header(tmp_path: Path):
+    """Rusty PoB2's Launch.lua starts with `#@ SimpleGraphic`; LuaJIT must skip it cleanly."""
+    fake_launch = tmp_path / "Launch.lua"
+    fake_launch.write_text("#@ SimpleGraphic\nfunction test_loaded(x)\n    return 'ok:' .. x\nend\n", encoding="utf-8")
+
+    headless = (Path(__file__).resolve().parents[1] / "app" / "pob_engine" / "headless.lua").read_text(encoding="utf-8")
+    start = headless.index("local function _dofile_strip_directive(path)")
+    end = headless.index("-- Skip the update check:")
+    snippet = headless[start:end].replace('"Launch.lua"', f'[[{fake_launch}]]')
+
+    lua = pob_worker.LuaJit(_luajit_dir())
+    lua.run(snippet)
+    assert lua.call("test_loaded", "poe2") == "ok:poe2"
+
+
+@pytest.mark.skipif(_luajit_dir() is None, reason="No LuaJIT library available")
+def test_headless_lua_hands_no_directive_to_the_lua_parser(tmp_path: Path):
+    """LuaJIT before October 2026 skips any first line starting with `#`, so check the source it is given."""
+    headless = (Path(__file__).resolve().parents[1] / "app" / "pob_engine" / "headless.lua").read_text(encoding="utf-8")
+    start = headless.index("local function _dofile_strip_directive(path)")
+    helper = headless[start:headless.index('_dofile_strip_directive("Launch.lua")')]
+    launch = tmp_path / "Launch.lua"
+    launch.write_bytes(b"\xef\xbb\xbf#@ SimpleGraphic\r\nreturn '#@ kept'\r\n")
+
+    lua = pob_worker.LuaJit(_luajit_dir())
+    lua.run(
+        "local real_loadstring, seen = loadstring, nil\n"
+        "loadstring = function(src, name) seen = name .. '|' .. src; return real_loadstring(src, name) end\n"
+        + helper
+        + f"_dofile_strip_directive([[{launch}]])\n"
+        "loadstring = real_loadstring\n"
+        "function seen_source(_) return seen end\n"
+    )
+    assert lua.call("seen_source", "") == f"@{launch}|\r\nreturn '#@ kept'\r\n"
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or pob_worker.find_luajit_library() is None,
+    reason="Requires Linux with libluajit-5.1 installed (Lua errors print a fault dump on Windows)",
+)
+def test_headless_lua_strips_directive_after_utf8_bom_and_reports_clean_errors(tmp_path: Path):
+    """A BOM before `#@ SimpleGraphic` must not break loading; syntax errors must name Launch.lua."""
+    headless = (Path(__file__).resolve().parents[1] / "app" / "pob_engine" / "headless.lua").read_text(encoding="utf-8")
+    start = headless.index("local function _dofile_strip_directive(path)")
+    end = headless.index("_dofile_strip_directive(\"Launch.lua\")")
+    helper = headless[start:end]
+
+    bom_launch = tmp_path / "Launch.lua"
+    bom_launch.write_bytes(b"\xef\xbb\xbf#@ SimpleGraphic\r\nfunction bom_loaded(_) return 'bom-ok' end\r\n")
+    broken = tmp_path / "Broken.lua"
+    broken.write_text("#@ SimpleGraphic\nlocal x = = 1\n", encoding="utf-8")
+
+    lua = pob_worker.LuaJit(_luajit_dir())
+    lua.run(
+        helper
+        + f"_dofile_strip_directive([[{bom_launch}]])\n"
+        + "function load_broken(_)\n"
+        + f"  local ok, err = pcall(_dofile_strip_directive, [[{broken}]])\n"
+        + "  return tostring(err)\n"
+        + "end\n"
+    )
+    assert lua.call("bom_loaded", "") == "bom-ok"
+    err = lua.call("load_broken", "")
+    assert "Broken.lua:2:" in err and not err.startswith("[string"), err

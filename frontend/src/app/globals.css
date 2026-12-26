@@ -60,6 +60,22 @@
   margin-bottom: 0.45rem;
 }
 
+/* The bundled fonts have no Hangul, and the generic serif / monospace can be Batang / GulimChe in Korean Windows */
+html:lang(ko) .font-display,
+html:lang(ko) .font-serif,
+html:lang(ko) .poe-markdown h1,
+html:lang(ko) .poe-markdown h2,
+html:lang(ko) .poe-markdown h3 {
+  font-family: var(--font-cinzel), "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+}
+/* Korean has spaces between words: break lines there, not inside a word */
+html:lang(ko) body {
+  word-break: keep-all;
+}
+html:lang(ko) .font-mono {
+  font-family: var(--font-mono), "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", monospace;
+}
+
 .poe-markdown h1 {
   font-size: 1.22rem;
 }

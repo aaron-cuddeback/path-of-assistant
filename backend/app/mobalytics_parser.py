@@ -328,9 +328,9 @@ def parse_mobalytics_html(html: str, url: str) -> dict[str, Any]:
 
 
 MOBALYTICS_BLOCKED_MESSAGE = (
-    "Mobalytics is blocking automated requests right now (its Cloudflare check answered instead of the "
-    "build page), so this guide cannot be read. Import the build from Path of Building 2 instead: a "
-    "pobb.in link, a PoB2 share code or your local PoB2 save."
+    "Mobalytics is blocking automated requests right now, so this link cannot be read. Load your character from "
+    "Path of Building 2 (your local PoB2 save, a pobb.in link or a PoB2 share code), then download the guide's .zip "
+    "on Mobalytics and add it with \"Add guide\" in the app's Equipment tab."
 )
 _CHALLENGE_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "cf-browser-verification", "attention required")
 

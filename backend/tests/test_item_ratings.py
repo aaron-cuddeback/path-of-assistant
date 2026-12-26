@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 import app.main as main_mod
 from app.item_ratings import expected_mods, match_mods, rate_equipped_items
+from app.sessions import MAX_SAVED_RATINGS, SessionStore
 
 
 def _mod(mod_id, kind, level, group, *lines):
@@ -133,8 +134,9 @@ def test_uniques_empty_items_and_charms():
     assert "Incursion Arm" not in items
 
 
-def test_endpoint_rates_the_session_build_and_explains_failures(monkeypatch):
+def test_endpoint_rates_the_session_build_and_explains_failures(monkeypatch, tmp_path):
     client = TestClient(main_mod.app)
+    monkeypatch.setattr(main_mod, "session_store", SessionStore(tmp_path / "s.db"))
     build = {"url": "pob2-local://x", "pob_stats": {}}
     monkeypatch.setattr(main_mod.session_store, "get_session", lambda sid, **_: {"loaded_build": build} if sid == "s1" else None)
     assert client.post("/api/item-ratings", json={"session_id": "nope"}).status_code == 404
@@ -149,3 +151,45 @@ def test_endpoint_rates_the_session_build_and_explains_failures(monkeypatch):
     monkeypatch.setattr(main_mod.pob_engine, "audit_items", lambda xml: audit if xml == "<xml/>" else None)
     body = client.post("/api/item-ratings", json={"session_id": "s1"}).json()
     assert [i["slot"] for i in body["items"]] == ["boots"]
+
+
+def test_ratings_are_kept_until_the_build_or_pob2_changes(monkeypatch, tmp_path):
+    client = TestClient(main_mod.app)
+    store = SessionStore(tmp_path / "s.db")
+    monkeypatch.setattr(main_mod, "session_store", store)
+    sid = store.create_session(loaded_build={"url": "pob2-local://x"})["id"]
+    empty = store.create_session()["id"]
+    xml = {"now": "<a/>"}
+    monkeypatch.setattr(main_mod, "read_build_xml", lambda _b: xml["now"])
+    monkeypatch.setattr(main_mod, "installed_pob2_stamp", lambda: "1")
+    audits = []
+    monkeypatch.setattr(main_mod.pob_engine, "audit_items",
+                        lambda x: audits.append(x) or {"level": 30, "base": BASE, "slots": [_slot("Boots")]})
+
+    def saved(session_id=sid):
+        return client.get("/api/item-ratings", params={"session_id": session_id}).json()["items"]
+
+    assert client.get("/api/item-ratings", params={"session_id": "nope"}).status_code == 404
+    assert saved() is None and saved(empty) is None
+    rated = client.post("/api/item-ratings", json={"session_id": sid}).json()["items"]
+    # A restart opens the same file again
+    monkeypatch.setattr(main_mod, "session_store", SessionStore(tmp_path / "s.db"))
+    assert saved() == rated and audits == ["<a/>"]
+    xml["now"] = "<b/>"
+    assert saved() is None
+    xml["now"] = "<a/>"
+    assert saved() == rated
+    monkeypatch.setattr(main_mod, "installed_pob2_stamp", lambda: "2")
+    assert saved() is None
+    # Rating again always asks PoB2
+    client.post("/api/item-ratings", json={"session_id": sid})
+    client.post("/api/item-ratings", json={"session_id": sid})
+    assert len(audits) == 3
+
+
+def test_only_the_newest_ratings_are_kept(tmp_path):
+    store = SessionStore(tmp_path / "s.db")
+    for i in range(MAX_SAVED_RATINGS + 1):
+        store.save_item_ratings(str(i), {"items": [], "level": i})
+    assert store.get_item_ratings("0") is None
+    assert store.get_item_ratings(str(MAX_SAVED_RATINGS))["level"] == MAX_SAVED_RATINGS

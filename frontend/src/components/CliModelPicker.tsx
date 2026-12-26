@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Loader2 } from "lucide-react";
 import { ModelOption, fetchAvailableModels } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 
 interface CliModelPickerProps {
   cli: string;
@@ -20,6 +21,7 @@ export default function CliModelPicker({
   disabled,
   onSelect,
 }: CliModelPickerProps) {
+  const { t } = useI18n();
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -60,7 +62,7 @@ export default function CliModelPicker({
     if (id !== selected) onSelect(id);
   };
 
-  const selectedLabel = models?.find((m) => m.id === selected)?.label || selected || "Auto (default)";
+  const selectedLabel = models?.find((m) => m.id === selected)?.label || selected || t("model.auto");
   const rowClass = (active: boolean) =>
     `flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition ${
       active ? "bg-[#1c1508] text-[#dfba78]" : "text-[#e6dfd7] hover:bg-[#1d1012] hover:text-[#f3e9dc]"
@@ -69,7 +71,7 @@ export default function CliModelPicker({
   return (
     <div className="flex items-center justify-between gap-4">
       <div>
-        <div className="text-sm font-semibold text-[#f3e9dc]">{cliLabel} model</div>
+        <div className="text-sm font-semibold text-[#f3e9dc]">{t("model.title", { cli: cliLabel })}</div>
         <p className="mt-0.5 text-xs text-[#9c8985]">
           Allowlisted {cliLabel} models for chat and overlay answers.
         </p>
@@ -77,7 +79,7 @@ export default function CliModelPicker({
       <div ref={rootRef} className="relative shrink-0">
         <button
           type="button"
-          aria-label={`${cliLabel} model`}
+          aria-label={t("model.title", { cli: cliLabel })}
           aria-haspopup="listbox"
           aria-expanded={open}
           disabled={disabled}
@@ -99,7 +101,7 @@ export default function CliModelPicker({
         </button>
         {open && (
           <div className="absolute right-0 z-20 mt-1.5 w-[260px] rounded border border-[#4f2428] bg-[#0d0809] shadow-[0_16px_40px_rgba(0,0,0,0.92)]">
-            <div role="listbox" aria-label={`${cliLabel} models`} className="max-h-72 overflow-y-auto py-1">
+            <div role="listbox" aria-label={t("model.title", { cli: cliLabel })} className="max-h-72 overflow-y-auto py-1">
               <button
                 type="button"
                 role="option"
@@ -107,13 +109,13 @@ export default function CliModelPicker({
                 onClick={() => choose("")}
                 className={rowClass(selected === "")}
               >
-                <span>Auto (default)</span>
+                <span>{t("model.auto")}</span>
                 {selected === "" && <Check className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />}
               </button>
               {models === null && (
                 <div className="flex items-center gap-2 px-3 py-1.5 text-xs text-[#9c8985]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Loading models...
+                  {t("model.loading")}
                 </div>
               )}
               {(models ?? []).map((m) => (

@@ -21,7 +21,8 @@ _MOVE_SPEED_WEIGHT = 1.0
 _TARGET_MODS = 4
 _MAX_PER_TYPE = 3
 _CANDIDATES_KEPT = 15
-_TRADE_MODS = 3
+# An item with every mod of the target is rare: the search takes any that has most of them, at a slightly lower roll
+_LOOSE_MATCH = {"min_matches": 3, "roll_share": 0.8}
 _MIN_GAIN = 3.0
 _LOOKAHEAD_LEVELS = 5
 # Waiting is only worth it when it clearly beats buying now
@@ -35,17 +36,26 @@ _COMPARE_STATS = (
 )
 
 
+def _ignored(stats: dict[str, Any], key: str) -> bool:
+    """Whether PoB2 says this resistance does not matter to the character (Chaos Inoculation, Doryani's Prototype)."""
+    return key in (stats.get("IgnoredResists") or ())
+
+
 def score(base: dict[str, Any], stats: dict[str, Any], dps_stat: str) -> float:
     """How much better ``stats`` is than ``base``: % DPS + % effective HP + missing resistance + speed."""
     def num(source: dict[str, Any], key: str) -> float:
         return float(source.get(key) or 0)
+
+    def res(source: dict[str, Any], key: str) -> float:
+        # As good as capped, so giving up the item that has the effect still costs something
+        return RESIST_CAP if _ignored(source, key) else min(num(source, key), RESIST_CAP)
 
     total = 0.0
     for key in (dps_stat, "TotalEHP"):
         if num(base, key) > 0:
             total += (num(stats, key) / num(base, key) - 1) * 100
     for key, weight in _RESISTS:
-        total += (min(num(stats, key), RESIST_CAP) - min(num(base, key), RESIST_CAP)) * weight
+        total += (res(stats, key) - res(base, key)) * weight
     return total + (num(stats, "MovementSpeedMod") - num(base, "MovementSpeedMod")) * 100 * _MOVE_SPEED_WEIGHT
 
 
@@ -106,7 +116,7 @@ def _compare(base: dict[str, Any], stats: dict[str, Any], dps_stat: str) -> list
     rows = []
     for key, label in ((dps_stat, "DPS"), *_COMPARE_STATS):
         now, then = round(float(base.get(key) or 0)), round(float(stats.get(key) or 0))
-        if now != then:
+        if now != then and not (_ignored(base, key) and _ignored(stats, key)):
             rows.append({"label": label, "now": now, "target": then})
     now, then = (round(float(s.get("MovementSpeedMod") or 0) * 100) for s in (base, stats))
     if now != then:
@@ -135,9 +145,9 @@ def _advice(level: int, best_now: float | None, later: tuple[list[dict[str, Any]
 
 
 def trade_spec(item_type: str, mods: list[dict[str, Any]], level: int) -> dict[str, Any]:
-    """Trade search for the most helpful mods at the lowest roll of the target tier."""
+    """Trade search for items with most of the target's mods, around the lowest roll of their tier."""
     stats = []
-    for mod in mods[:_TRADE_MODS]:
+    for mod in mods:
         for line in mod["lines"]:
             lowest = RANGE.sub(lambda m: m[1] + str(min((m[2], m[3]), key=lambda v: abs(float(v)))), line)
             numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", lowest)]
@@ -146,7 +156,7 @@ def trade_spec(item_type: str, mods: list[dict[str, Any]], level: int) -> dict[s
                 # The trade site compares "Adds # to #" by the average of the two
                 stat["min"] = (numbers[0] + numbers[1]) / 2
             stats.append(stat)
-    return {"category": item_type, "rarity": "nonunique", "max_level": level, "stats": stats}
+    return {"category": item_type, "rarity": "nonunique", "max_level": level, "stats": stats, **_LOOSE_MATCH}
 
 
 def find_upgrades(audit: dict[str, Any], try_mods: TryMods, only: str | None = None) -> list[dict[str, Any]]:

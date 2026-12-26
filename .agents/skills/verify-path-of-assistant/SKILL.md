@@ -36,7 +36,7 @@ python3 .agents/skills/verify-path-of-assistant/scripts/drive.py doctor \
   --state-file /tmp/poa-verify/state.json
 ```
 
-Verifies the recorded PID is alive, the per-launch token file exists, `/api/health` reports `status == "ok"` with `5422` passive tree nodes, unauthenticated `GET /api/passive-tree/layout` returns HTTP `401`, and static `/` returns HTML when `frontend/out/index.html` exists.
+Verifies the recorded PID is alive, the per-launch token file exists, `/api/health` reports `status == "ok"` with `5443` passive tree nodes, unauthenticated `GET /api/passive-tree/layout` returns HTTP `401`, and static `/` returns HTML when `frontend/out/index.html` exists.
 
 ## Drive
 

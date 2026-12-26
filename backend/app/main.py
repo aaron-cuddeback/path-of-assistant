@@ -5,6 +5,7 @@ import base64
 import ctypes
 import hashlib
 import functools
+import itertools
 import json
 import logging
 import re
@@ -22,11 +23,19 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
 
-from app.agent import stream_poe2_chat
+from app.agent import active_quota_cooldowns, stream_poe2_chat
 from app.app_settings import apply_saved_cli_choices, router as app_settings_router
-from app.build_guide import MAX_UPLOAD_BYTES, build_level, guide_view, parse_guide, suggest_stage
+from app.build_guide import (
+    MAX_UPLOAD_BYTES,
+    build_level,
+    format_guide_context,
+    guide_view,
+    parse_guide,
+    suggest_stage,
+)
 from app.cache import cache
 from app.cli_models import list_cli_models
+from app.cli_quota import cli_quota
 from app.config import CliProvider, get_settings
 from app.item_compare import (
     SLOT_LABELS,
@@ -45,18 +54,23 @@ from app.item_translate import (
     translate_item_to_english,
 )
 from app.item_upgrades import find_upgrades
-from app.mobalytics_parser import fetch_and_parse_mobalytics_build
+from app.item_value import assess_item, price_spec
+from app.passive_respec import MAX_POINTS, passive_respec, remember_for_chat
+from app.mobalytics_parser import MobalyticsBlockedError, fetch_and_parse_mobalytics_build
 from app.overlay_state import overlay_hub
 from app.passive_tree import get_passive_tree
-from app.pob_engine import pob_engine
+from app.pob_engine import installed_pob2_stamp, pob_engine
 from app.pob_parser import (
     POB_SLOT_MAP,
     cache_build_xml,
     find_local_pob2_builds,
     import_local_pob2_xml,
     import_pob2_build,
+    main_skill_of,
+    passives_in_use,
     read_build_xml,
     rebuild_build_from_xml,
+    reuse_icons,
 )
 from app.security.http_guard import (
     cleanup_server_token,
@@ -65,7 +79,19 @@ from app.security.http_guard import (
     write_server_token,
 )
 from app.sessions import session_store
+from app.squire import (
+    has_squire_build,
+    is_two_handed_weapon,
+    merge_squire_gear,
+    merge_squire_skills,
+    ordered_squire_items,
+    parse_squire_item,
+    squire_gear_from_build,
+    squire_skills_from_build,
+    validate_squire_skills,
+)
 from app.tools.trade import build_trade_search_link
+from app.tools.trade_price import price_check, price_check_enabled
 from app.updater import (
     apply_update,
     cancel_update_on_close,
@@ -73,6 +99,7 @@ from app.updater import (
     clear_restart_flag,
     trigger_restart,
 )
+from app.weighted_trade import slot_trade_link
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -112,7 +139,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="PoE 2 Live Build & Wiki Assistant API",
-    version="1.8.8",
+    version="1.10.3",
     lifespan=lifespan,
 )
 
@@ -200,6 +227,28 @@ class ItemRatingsRequest(BaseModel):
     session_id: str = Field(..., min_length=1)
 
 
+class SquireItemRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=100)
+    raw_text: str = Field(..., min_length=1, max_length=20000)
+    slot: str | None = Field(None, max_length=32)
+
+
+class SquireSkillEntry(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    kind: Literal["skill", "support"] = "skill"
+    level: int = Field(20, ge=1, le=40)
+    quality: int = Field(0, ge=0, le=30)
+
+
+class SquireSkillsRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=100)
+    skills: list[SquireSkillEntry] = Field(default_factory=list, max_length=5)
+
+
+class SquireResetRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=100)
+
+
 class TradeLinkRequest(BaseModel):
     url: str = Field(..., max_length=8000)
 
@@ -207,6 +256,17 @@ class TradeLinkRequest(BaseModel):
 class ItemUpgradeRequest(ItemRatingsRequest):
     # A paperdoll slot such as "leftRing"
     slot: str = Field(..., min_length=1, max_length=40)
+
+
+class PassiveRespecRequest(ItemRatingsRequest):
+    goal: Literal["no_loss", "dps", "ehp"] = "no_loss"
+    points: int = Field(default=5, ge=1, le=MAX_POINTS)
+    # "next" spends new points, "respec" refunds passives and spends their points again
+    mode: Literal["next", "respec"] = "respec"
+    # 0: shared passives only, 1-3: that weapon set only, None: whatever the mode allows
+    weapon_set: int | None = Field(default=None, ge=0, le=3)
+    # Set by the chat tool: the result is then shown with the answer being written
+    from_chat: bool = False
 
 
 class GuideUploadRequest(BaseModel):
@@ -225,6 +285,12 @@ class OverlayCompareRequest(BaseModel):
     session_id: str | None = None
     slot_override: str | None = None
     source: Literal["manual", "clipboard", "hotkey"] = "manual"
+    # A chat without a build: judge the item alone, never against some other session's build
+    without_build: bool = False
+
+
+class ItemPriceRequest(BaseModel):
+    raw_text: str = Field(..., min_length=1, max_length=20000)
 
 
 class OverlayEquipRequest(BaseModel):
@@ -287,6 +353,28 @@ async def list_models_endpoint(cli: CliProvider):
     return {"models": await asyncio.to_thread(list_cli_models, cli)}
 
 
+@app.get("/api/usage")
+async def cli_usage_endpoint():
+    """AI requests made through this app, and the models waiting for their quota to reset."""
+    return {"requests": session_store.cli_request_counts(), "cooldowns": active_quota_cooldowns()}
+
+
+@app.delete("/api/usage")
+async def clear_cli_usage_endpoint():
+    session_store.clear_cli_requests()
+    return {"cleared": True}
+
+
+@app.get("/api/usage/quota")
+async def cli_quota_endpoint(cli: CliProvider):
+    """What the CLI says is left of the account's quota (takes seconds).
+
+    No groups when it cannot say; ``unavailable`` when it normally can but the reading failed.
+    """
+    groups = await asyncio.to_thread(cli_quota, cli)
+    return {"groups": groups or [], "unavailable": groups is None}
+
+
 class LocalizeGameTextRequest(BaseModel):
     lang: str = "en"
     names: list[str] = Field(default_factory=list)
@@ -295,22 +383,40 @@ class LocalizeGameTextRequest(BaseModel):
 
 @app.post("/api/i18n/localize")
 async def localize_game_text_endpoint(req: LocalizeGameTextRequest):
-    """Translate English PoE 2 item/skill names and stat lines using the game's own translation tables."""
-    from app.item_text_table import load_reverse_table
+    """Translate English PoE 2 names (items, skills, classes, passives) and stat lines with the game's own text."""
+    from app.item_text_table import (
+        load_gem_table,
+        load_passive_table,
+        load_reverse_table,
+        localize_class_name,
+        localize_item_name,
+    )
 
     rev = load_reverse_table(req.lang)
-    if not rev:
+    passives = load_passive_table(req.lang)
+    gems = load_gem_table(req.lang)
+    if not rev or not passives:
         return {"names": {}, "stats": {}}
 
     names_out: dict[str, str] = {}
     for name in dict.fromkeys(req.names[:400]):
-        localized = rev.localize_name(name)
+        # Exact official tables first so uniques, bases, gems and passives are never split as rare names.
+        localized = (
+            localize_class_name(req.lang, name)
+            or rev.localize_exact_name(name)
+            or (gems.localize_exact_name(name) if gems else None)
+            or passives.localize_name(name)
+            or localize_item_name(req.lang, name)
+            or rev.localize_name(name)
+        )
         if localized and localized != name:
             names_out[name] = localized
 
     stats_out: dict[str, str] = {}
     for stat in dict.fromkeys(req.stats[:600]):
         localized = rev.localize_stat(stat)
+        if not localized or localized == stat:
+            localized = passives.localize_stat(stat)
         if localized and localized != stat:
             stats_out[stat] = localized
 
@@ -472,12 +578,33 @@ async def _audit_items(build_xml: str) -> dict[str, Any]:
     return audit
 
 
+def _ratings_key(build_xml: str) -> str:
+    """Ratings depend on the build, on how this app version rates and on what the installed PoB2 calculates."""
+    parts = (app.version, installed_pob2_stamp(), build_xml)
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
 @app.post("/api/item-ratings")
 async def item_ratings_endpoint(req: ItemRatingsRequest):
     """Rate every equipped item of a session's PoB2 build with the user's installed PoB2."""
     build_xml = _session_build_xml(req.session_id)
+    key = _ratings_key(build_xml)
     audit = await _audit_items(build_xml)
-    return await asyncio.to_thread(rate_equipped_items, audit, functools.partial(pob_engine.try_mods, build_xml))
+    rated = await asyncio.to_thread(rate_equipped_items, audit, functools.partial(pob_engine.try_mods, build_xml))
+    session_store.save_item_ratings(key, rated)
+    return rated
+
+
+@app.get("/api/item-ratings")
+async def saved_item_ratings_endpoint(session_id: str = Query(..., max_length=100)):
+    """The ratings already made for this exact build, without starting PoB2; ``items`` is null when there are none."""
+    try:
+        build_xml = _session_build_xml(session_id)
+    except HTTPException as exc:
+        if exc.status_code == 400:  # a chat without a PoB2 build simply has no ratings
+            return {"items": None}
+        raise
+    return session_store.get_item_ratings(_ratings_key(build_xml)) or {"items": None}
 
 
 @app.post("/api/item-upgrade")
@@ -491,10 +618,45 @@ async def item_upgrade_endpoint(req: ItemUpgradeRequest):
     if not found:
         return {"upgrade": None}
     upgrade = found[0]
-    link = await build_trade_search_link(upgrade.pop("trade_spec"))
+    spec = upgrade.pop("trade_spec")
+    # The main link looks for the mods the card shows. PoB2's weighted search ranks every helpful mod, so its
+    # results can look nothing like the card, and it needs a login: it is the second link
+    by_mods = await build_trade_search_link(spec)
+    weighted = await slot_trade_link(
+        build_xml, upgrade["pob_slot"], {"max_level": spec["max_level"]}, None, build_trade_search_link
+    )
     # A search that lost a filter would show items that do not fit: better no link
-    upgrade["trade_url"] = None if link.get("unresolved") else link.get("url")
+    upgrade["trade_url"], upgrade["weighted_trade_url"] = (
+        None if link.get("unresolved") else link.get("url") for link in (by_mods, weighted)
+    )
+    upgrade["weighted_unavailable"] = weighted.get("weighted_unavailable")
     return {"upgrade": upgrade}
+
+
+@app.post("/api/passive-respec")
+async def passive_respec_endpoint(req: PassiveRespecRequest):
+    """The best passives found to take next or to swap, measured with the user's installed PoB2.
+
+    Always answers 200 for a known session; without a result it is ``{"ok": false, "error": <code>, "message"}``.
+    """
+    session = session_store.get_session(req.session_id, include_messages=False, include_build=True)
+    if not session:
+        raise HTTPException(status_code=404, detail="That session does not exist.")
+    loaded_build = session.get("loaded_build")
+    build_xml = read_build_xml(loaded_build)
+    if not build_xml:
+        code = "no_build" if not loaded_build else "no_pob2_snapshot" if _is_pob2_build(loaded_build) else "not_pob2_build"
+        return {"ok": False, "error": code, "message": character_unavailable(code)["message"]}
+    result = await asyncio.to_thread(
+        passive_respec, build_xml, pob_engine,
+        goal=req.goal, points=req.points, mode=req.mode, weapon_set=req.weapon_set,
+    )
+    if result["ok"]:
+        # The app compares it with the loaded build, so an outdated result is not taken for a current one
+        result["build_id"] = Path(str(loaded_build.get("pob_xml_path") or "")).stem
+    if req.from_chat and result["ok"]:
+        remember_for_chat(req.session_id, result)
+    return result
 
 
 def _guide_session(session_id: str) -> dict[str, Any]:
@@ -541,6 +703,100 @@ async def set_build_guide_stage_endpoint(req: GuideStageRequest):
 async def delete_build_guide_endpoint(session_id: str = Query(..., max_length=100)):
     session_store.set_guide(_guide_session(session_id), None)
     return {"guide": None}
+
+
+def _squire_payload(session: dict[str, Any], stored: dict[str, Any] | None = None) -> dict[str, Any]:
+    raw_stored = stored if stored is not None else session_store.get_squire_gear(session)
+    loaded_build = session.get("loaded_build")
+    merged = merge_squire_gear(loaded_build, raw_stored)
+    skills = merge_squire_skills(loaded_build, raw_stored)
+    items = ordered_squire_items(merged)
+    has_overrides = bool(raw_stored)
+    available = bool(has_squire_build(loaded_build) or items or skills or has_overrides)
+    return {
+        "items": items,
+        "skills": skills,
+        "has_overrides": has_overrides,
+        "available": available,
+    }
+
+
+@app.get("/api/squire")
+async def get_squire_endpoint(session_id: str = Query(..., max_length=100)):
+    return _squire_payload(_guide_session(session_id))
+
+
+@app.post("/api/squire/item")
+async def set_squire_item_endpoint(req: SquireItemRequest):
+    session = _guide_session(req.session_id)
+    try:
+        resolved_slot, item = parse_squire_item(req.raw_text, req.slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    build_gear = squire_gear_from_build(session.get("loaded_build"))
+    gear = session_store.get_squire_gear(session)
+    gear[resolved_slot] = item
+    # Keep 2H weapon and off-hand mutually exclusive on Squire.
+    if resolved_slot == "mainHand" and is_two_handed_weapon(item):
+        if "offHand" in build_gear:
+            gear["offHand"] = None
+        else:
+            gear.pop("offHand", None)
+    elif resolved_slot == "offHand":
+        current_main = merge_squire_gear(session.get("loaded_build"), gear).get("mainHand")
+        if is_two_handed_weapon(current_main):
+            if "mainHand" in build_gear:
+                gear["mainHand"] = None
+            else:
+                gear.pop("mainHand", None)
+    session_store.set_squire_gear(session, gear)
+    return {**_squire_payload(session, gear), "slot": resolved_slot, "item": item}
+
+
+@app.post("/api/squire/skills")
+async def set_squire_skills_endpoint(req: SquireSkillsRequest):
+    session = _guide_session(req.session_id)
+    gear = session_store.get_squire_gear(session)
+    loaded_build = session.get("loaded_build")
+    accepted = [*squire_skills_from_build(loaded_build), *merge_squire_skills(loaded_build, gear)]
+    try:
+        validated = validate_squire_skills([s.model_dump() for s in req.skills], accepted)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    gear["_skills"] = validated
+    session_store.set_squire_gear(session, gear)
+    return _squire_payload(session, gear)
+
+
+@app.post("/api/squire/reset")
+async def reset_squire_endpoint(req: SquireResetRequest):
+    session = _guide_session(req.session_id)
+    session_store.set_squire_gear(session, None)
+    return _squire_payload(session, {})
+
+
+@app.delete("/api/squire/item")
+async def delete_squire_item_endpoint(
+    session_id: str = Query(..., max_length=100),
+    slot: str | None = Query(None, max_length=32),
+):
+    session = _guide_session(session_id)
+    build_gear = squire_gear_from_build(session.get("loaded_build"))
+    gear = session_store.get_squire_gear(session)
+    if slot:
+        target = slot.strip()
+        if target in build_gear:
+            gear[target] = None
+        else:
+            gear.pop(target, None)
+    else:
+        saved_skills = gear.get("_skills") if "_skills" in gear else None
+        has_saved_skills = "_skills" in gear
+        gear = {s: None for s in build_gear}
+        if has_saved_skills:
+            gear["_skills"] = saved_skills
+    session_store.set_squire_gear(session, gear)
+    return _squire_payload(session, gear)
 
 
 @app.get("/api/sessions")
@@ -615,11 +871,29 @@ def _character_memory_from_build(build: dict) -> dict:
             for it in items_in_use(v0)
         ],
         "passive_nodes": (
-            [k["name"] for k in (passives.get("keystones") or [])]
-            + [n["name"] for n in (passives.get("notables") or [])[:20]]
+            [k["name"] for k in passives_in_use(passives, "keystones")]
+            + [n["name"] for n in passives_in_use(passives, "notables")[:20]]
         ),
         "notes": build.get("guide_notes") or "",
     }
+
+
+def _notes_after_sync(notes: str, old_build: dict | None, new_build: dict) -> str:
+    """Build Memory notes after Refresh PoB2: notes the player wrote stay, a copy of PoB2's own notes follows PoB2."""
+    notes = notes or ""
+    copied = str((old_build or {}).get("guide_notes") or "")
+    if notes.strip() and notes.strip() != copied.strip():
+        return notes
+    return new_build.get("guide_notes") or ""
+
+
+def _keep_known_icons(build: dict, session_id: str | None) -> None:
+    """Pictures the wiki did not deliver come from the open chat, else from the newest chat on this build."""
+    newest = next((s["id"] for s in session_store.list_sessions() if s["env_key"] == build["url"]), None)
+    for known_id in (session_id, newest):
+        known = session_store.get_session(known_id, include_messages=False, include_build=True) if known_id else None
+        if known and known.get("loaded_build"):
+            reuse_icons(build, known["loaded_build"])
 
 
 def _session_for_synced_build(session_id: str | None, build: dict) -> dict | None:
@@ -662,12 +936,20 @@ def _synced_title(title: str, old_env_title: str, env_title: str) -> str:
 @app.post("/api/pob/sync-local")
 async def sync_local_pob_endpoint(req: SyncLocalPoBRequest):
     try:
-        build = await import_local_pob2_xml(file_path=req.file_path)
+        open_session = (
+            session_store.get_session(req.session_id, include_messages=False, include_build=True)
+            if req.session_id
+            else None
+        )
+        build = await import_local_pob2_xml(
+            file_path=req.file_path, prefer_skill=main_skill_of((open_session or {}).get("loaded_build"))
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read PoB2 file: {exc}")
 
+    _keep_known_icons(build, req.session_id)
     mem = _character_memory_from_build(build)
 
     env_key = build["url"]
@@ -679,7 +961,13 @@ async def sync_local_pob_endpoint(req: SyncLocalPoBRequest):
     replaced_local_changes = 0
     existing = _session_for_synced_build(req.session_id, build)
     if existing:
-        merged_mem = {**existing["character_memory"], **mem}
+        # A session found by its build key was read from the list, which leaves the build out
+        old = session_store.get_session(existing["id"], include_messages=False, include_build=True) or {}
+        merged_mem = {
+            **existing["character_memory"],
+            **mem,
+            "notes": _notes_after_sync(existing["character_memory"].get("notes"), old.get("loaded_build"), build),
+        }
         # The build saved in PoB2 replaces items equipped from the overlay: the fresh import
         # carries no ``local_changes``, so storing it clears them.
         replaced_local_changes = len(_session_local_changes(existing["id"]))
@@ -722,6 +1010,7 @@ async def import_pob_endpoint(req: ImportPoBRequest):
         logger.exception("PoB2 import failed")
         raise HTTPException(status_code=502, detail="Could not read the PoB2 code or link.")
 
+    _keep_known_icons(build, req.session_id)
     mem = _character_memory_from_build(build)
 
     env_key = build["url"]
@@ -742,6 +1031,8 @@ async def parse_mobalytics_endpoint(req: ParseMobalyticsRequest):
         build = await fetch_and_parse_mobalytics_build(req.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except MobalyticsBlockedError as exc:  # word for word: the UI translates this message
+        raise HTTPException(status_code=502, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not read the Mobalytics page: {exc}")
 
@@ -810,6 +1101,11 @@ def _chat_build_with_snapshot(loaded_build: dict | None, session: dict | None) -
         build = _overlay_build_from_session(build, stored)
     if stored.get("pob_xml_path") and stored.get("url") == loaded_build.get("url"):
         build["pob_xml_path"] = stored["pob_xml_path"]
+        # Which skill the DPS is for comes with the snapshot, not from what the tab had open
+        for key in ("main_skill", "auto_main_skill"):
+            build.pop(key, None)
+            if stored.get(key):
+                build[key] = stored[key]
         if stored.get("local_item_names"):
             build.setdefault("local_item_names", stored["local_item_names"])
     return build
@@ -857,8 +1153,17 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     compare_items = (
         functools.partial(_compare_items_for_chat, req.session_id)
         if session and session.get("loaded_build")
-        else None
+        else _judge_items_for_chat
     )
+
+    raw_squire = session_store.get_squire_gear(session) if session else None
+    # The page sends its build without the Squire's items: use the one the Squire panel shows
+    squire_build = (session or {}).get("loaded_build") or chat_build
+    squire_gear = merge_squire_gear(squire_build, raw_squire)
+    squire_skills = merge_squire_skills(squire_build, raw_squire)
+    # The page sends the open variant but not its level
+    guide_build = {"level": (squire_build or {}).get("level"), **(chat_build or squire_build or {})}
+    guide_block = format_guide_context(session_store.get_guide(session), guide_build) if session else ""
 
     async def events():
         async for event in stream_poe2_chat(
@@ -872,6 +1177,9 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             api_base_url=api_base_url,
             compare_items=compare_items,
             game_state=overlay_hub.poll_client_log(),
+            squire_gear=squire_gear,
+            squire_skills=squire_skills,
+            guide_block=guide_block,
         ):
             yield event
 
@@ -981,8 +1289,8 @@ async def overlay_state_endpoint(session_id: str | None = Query(default=None)):
             "items": v0.get("items") or [],
             "swap_items": v0.get("swap_items") or [],
             "skills": v0.get("skills") or [],
-            "keystones": passives.get("keystones") or [],
-            "notables": (passives.get("notables") or [])[:16],
+            "keystones": passives_in_use(passives, "keystones"),
+            "notables": passives_in_use(passives, "notables")[:16],
             # Items equipped from the overlay since the last PoB2 import (see /api/overlay/equip-item)
             "local_changes": list(lb.get("local_changes") or []),
         }
@@ -1115,6 +1423,27 @@ def _annotate_comparison(
         comparison["character_unavailable"] = reason
 
 
+async def _add_item_value(comparison: dict[str, Any], english_text: str | None) -> None:
+    """Add ``item_value``: the item's mod tiers and whether it suits some other build."""
+    if not english_text:
+        return
+    try:
+        value = assess_item(await asyncio.to_thread(pob_engine.item_mods, english_text))
+    except Exception:  # noqa: BLE001 - an extra on the card; the comparison itself is done
+        logger.warning("Could not judge the item for other builds", exc_info=True)
+        return
+    if value:
+        comparison["item_value"] = {**value, "price_check": price_check_enabled()}
+
+
+def _english_item_text(raw_text: str) -> str | None:
+    """The English text of an item when that needs no AI CLI."""
+    if is_english_item(raw_text):
+        return raw_text
+    offline = translate_item_offline(raw_text)
+    return str(offline["text"]) if offline.get("ok") else None
+
+
 async def _overlay_translated_character_dps(
     req: OverlayCompareRequest,
     loaded_build: dict | None,
@@ -1153,6 +1482,9 @@ async def _overlay_translated_character_dps(
     except ValueError:
         return
     _annotate_comparison(comparison, reason, translation)
+    await _add_item_value(comparison, translated["text"] if translation else None)
+    if overlay_hub.latest_comparison_raw != raw_text:
+        return
     comparison["session_id"] = overlay_hub.latest_comparison_meta.get("session_id")
     overlay_hub.record_comparison(
         raw_text,
@@ -1170,7 +1502,27 @@ async def overlay_compare_item_endpoint(req: OverlayCompareRequest):
     Without a PoB2 character result the comparison carries ``character_unavailable``
     (``{"code", "message", ...}``, see ``item_compare.CHARACTER_UNAVAILABLE_MESSAGES``).
     """
-    return await _compare_item(req)
+    return await _compare_item(req, publish=not req.without_build)
+
+
+@app.post("/api/overlay/item-price")
+async def overlay_item_price_endpoint(req: ItemPriceRequest):
+    """Live asking prices of items like the copied one. Runs on a click only, never on Ctrl+C.
+
+    ``price_check`` keeps the rate limits; its result or ``{"error", "message"}`` is passed on.
+    """
+    if not price_check_enabled():
+        return {"error": "price_check_disabled", "message": "The live price check is off. Turn it on in Settings."}
+    if not looks_like_item_copy(req.raw_text):
+        raise HTTPException(status_code=400, detail=NOT_AN_ITEM_MESSAGE)
+    text = _english_item_text(req.raw_text)
+    if not text and overlay_hub.latest_comparison_raw == req.raw_text:
+        text = overlay_hub.latest_comparison_meta.get("pob_text")
+    item = await asyncio.to_thread(pob_engine.item_mods, text) if text else None
+    spec = price_spec(item, parse_single_item(text)) if item else None
+    if not spec:
+        return {"error": "nothing_to_search", "message": "No mods of this item are worth a price search."}
+    return await price_check(spec)
 
 
 # How long a chat answer waits for the AI translation of an item the game text table does not cover
@@ -1194,8 +1546,28 @@ async def _translate_for_chat(item_text: str) -> dict[str, Any] | None:
         return None
 
 
-# PoB2 runs once per pasted item, so a chat message with many of them does not hold up the answer
-MAX_CHAT_COMPARISONS = 4
+async def _judge_items_for_chat(item_texts: list[str]) -> list[dict]:
+    """Cards for items pasted into a chat without a build: only what the item is worth to other builds."""
+    texts = item_texts[:MAX_CHAT_COMPARISONS]
+    translations = await asyncio.gather(*(_translate_for_chat(text) for text in texts[:MAX_CHAT_TRANSLATIONS]))
+    cards = []
+    for text, translated in itertools.zip_longest(texts, translations):
+        try:
+            request = OverlayCompareRequest(raw_text=text, without_build=True)
+            comparison = (await _compare_item(request, publish=False, translated=translated))["comparison"]
+        except (HTTPException, ValidationError) as exc:
+            logger.info("Pasted item was not judged: %s", exc)
+            continue
+        if comparison.get("item_value"):
+            cards.append({"raw_text": text, "comparison": comparison, "other_slots": []})
+    return cards
+
+
+# Every pasted item goes through PoB2 (about 10 ms each). The cap only stops a pasted stash tab;
+# the prompt names the items beyond it as not calculated.
+MAX_CHAT_COMPARISONS = 20
+# An item the game text table cannot translate costs an AI CLI run
+MAX_CHAT_TRANSLATIONS = 4
 
 
 async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> list[dict]:
@@ -1206,8 +1578,8 @@ async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> lis
     """
     cards = []
     texts = item_texts[:MAX_CHAT_COMPARISONS]
-    translations = await asyncio.gather(*(_translate_for_chat(text) for text in texts))
-    for text, translated in zip(texts, translations):
+    translations = await asyncio.gather(*(_translate_for_chat(text) for text in texts[:MAX_CHAT_TRANSLATIONS]))
+    for text, translated in itertools.zip_longest(texts, translations):
         try:
             first = await _compare_item(
                 OverlayCompareRequest(raw_text=text, session_id=session_id),
@@ -1251,7 +1623,7 @@ async def _compare_item(
     if req.session_id and not session_store.get_session(req.session_id, include_messages=False, include_build=False):
         # Never compare against some other session's build without saying so
         raise HTTPException(status_code=404, detail="That session does not exist.")
-    active_session = _resolve_active_overlay_session(req.session_id)
+    active_session = None if req.without_build else _resolve_active_overlay_session(req.session_id)
     loaded_build = active_session.get("loaded_build") if active_session else None
     # Exact character stats from the user's own PoB2 install; ``reason`` says why there are none
     pob_calc = None
@@ -1307,6 +1679,8 @@ async def _compare_item(
         raise HTTPException(status_code=400, detail=str(exc))
 
     _annotate_comparison(comparison, reason, translation)
+    known_english = translated["text"] if (translated or {}).get("ok") else None
+    await _add_item_value(comparison, pob_text or known_english or _english_item_text(req.raw_text))
     # Which session's build this was compared against: "Equipped" goes into that same build
     comparison["session_id"] = active_session["id"] if active_session else None
     if pending and not publish:
@@ -1410,6 +1784,8 @@ async def _refresh_comparison_card(
         return None
     _annotate_comparison(comparison, reason, previous.get("translation"))
     comparison["session_id"] = session_id
+    if previous.get("item_value"):
+        comparison["item_value"] = previous["item_value"]  # the same item: only the build changed
     if applied:
         comparison["applied"] = applied
     overlay_hub.record_comparison(raw, comparison, update=True, meta={"applied": applied})
