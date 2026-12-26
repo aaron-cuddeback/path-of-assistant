@@ -45,4 +45,3 @@ backend/data/server.pid
 backend/data/server_token
 backend/data/trade_data_cache.json*
 backend/data/pob_gems.json
-backend/data/.poa_sync_*.tmp

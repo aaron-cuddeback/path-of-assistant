@@ -6,9 +6,7 @@ import os
 import stat
 import sys
 import tarfile
-from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -205,13 +203,24 @@ def test_detect_client_txt_discovers_custom_library_via_flatpak_steam_vdf(monkey
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(
-    release_stage_factory: Callable[..., tuple[Path, ModuleType]]
-) -> None:
+def test_windows_zip_bundle_sets_unix_exec_bits_and_lf_on_sh(tmp_path: Path):
     import zipfile
 
-    stage, build_release = release_stage_factory()
-    zip_path = build_release.create_zip(stage)
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "installer"))
+    import build_release
+
+    stage = tmp_path / "stage" / "PathOfAssistant"
+    (stage / "frontend" / "out").mkdir(parents=True)
+    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    (stage / "launch_app.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
+
+    old_dist = build_release.DIST_DIR
+    try:
+        build_release.DIST_DIR = tmp_path / "dist"
+        zip_path = build_release.create_zip(stage)
+    finally:
+        build_release.DIST_DIR = old_dist
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         info = zf.getinfo("PathOfAssistant/launch_app.sh")
@@ -310,13 +319,27 @@ def test_detect_client_txt_finds_flatpak_steam(monkeypatch, tmp_path: Path):
     assert client_log.detect_client_txt_path() == client_txt
 
 
-def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(
-    release_stage_factory: Callable[..., tuple[Path, ModuleType]]
-) -> None:
-    stage, build_release = release_stage_factory(
-        extra_files={"backend/app/main.py": b"print('ok')\n"}
-    )
-    tar_path = build_release.create_tar_gz(stage)
+def test_linux_tar_gz_bundle_sets_executable_bits_and_lf(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "installer"))
+    import build_release
+
+    stage = tmp_path / "stage" / "PathOfAssistant"
+    (stage / "frontend" / "out").mkdir(parents=True)
+    (stage / "frontend" / "out" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    (stage / "installer").mkdir(parents=True)
+    (stage / "installer" / "setup.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+    (stage / "stop_app.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+    (stage / "launch_app.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
+    (stage / "backend" / "app").mkdir(parents=True)
+    (stage / "backend" / "app" / "main.py").write_bytes(b"print('ok')\n")
+
+    old_dist = build_release.DIST_DIR
+    try:
+        build_release.DIST_DIR = tmp_path / "dist"
+        tar_path = build_release.create_tar_gz(stage)
+    finally:
+        build_release.DIST_DIR = old_dist
 
     assert tar_path.name == "PathOfAssistant-linux.tar.gz"
     with tarfile.open(tar_path, "r:gz") as tf:
