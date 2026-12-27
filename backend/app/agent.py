@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sized
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ from app._agent_text import (
     trade_url_is_tool_shaped,
 )
 from app._agent_turn import TurnPorts, TurnRequest, run_chat_turn
+from app._agent_types import as_obj_dict, is_obj_mapping
 from app.ai.mcp_chat import oneshot_gemini_text, resolve_gemini_api_key, stream_gemini_mcp_turn
 from app.app_settings import ui_language
 from app.config import get_settings
@@ -749,12 +750,14 @@ def _format_equip_tool_block(session_id: str) -> str:
     )
 
 
-def _session_build_marker(session_id: str | None) -> tuple[Any, int] | None:
+def _session_build_marker(session_id: str | None) -> tuple[object, int] | None:
     if not session_id:
         return None
     session = session_store.get_session(session_id, include_messages=False, include_build=True)
-    build = (session or {}).get("loaded_build") or {}
-    return (build.get("pob_xml_path"), len(build.get("local_changes") or []))
+    raw_build = session.get("loaded_build") if isinstance(session, Mapping) else None
+    build = as_obj_dict(raw_build) if is_obj_mapping(raw_build) else {}
+    changes = build.get("local_changes")
+    return (build.get("pob_xml_path"), len(changes) if isinstance(changes, Sized) else 0)
 
 
 async def stream_poe2_chat(
