@@ -21,6 +21,11 @@
     "src/lib/passiveTreeLookup.ts",
     "src/lib/hotkey.ts",
     "src/lib/useKeptScroll.ts",
+    "src/lib/chatScroll.ts",
+    "src/lib/chatAttachments.ts",
+    "src/lib/chatDropPaste.ts",
+    "src/lib/chatDismissal.ts",
+    "src/lib/chatWorkbenchReducer.ts",
     "tests/**/*.ts"
   ]
 }
