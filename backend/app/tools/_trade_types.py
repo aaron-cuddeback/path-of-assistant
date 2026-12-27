@@ -28,12 +28,6 @@ class StatBrief(TypedDict):
     type: str
 
 
-class StatFilter(TypedDict, total=False):
-    id: str
-    disabled: bool
-    value: dict[str, Number]
-
-
 @dataclass(frozen=True)
 class StatSearchCtx:
     query: str
