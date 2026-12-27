@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `334`.
+Total tracked files `336`.
 
 | Area | Files |
 | --- | ---: |
@@ -14,7 +14,7 @@ Total tracked files `334`.
 | `.github` | 11 |
 | `.quarantine` | 4 |
 | `assets` | 6 |
-| `backend` | 136 |
+| `backend` | 138 |
 | `docs` | 26 |
 | `formal` | 4 |
 | `frontend` | 78 |
@@ -53,8 +53,8 @@ Total tracked files `334`.
 
 | File | Hooks |
 | --- | --- |
+| `backend/app/_main_overlay.py` | win32_api |
 | `backend/app/item_compare.py` | luajit |
-| `backend/app/main.py` | ctypes, win32_api |
 | `backend/app/pob_engine/__init__.py` | luajit |
 | `backend/app/pob_engine/worker.py` | ctypes, win32_api, luajit |
 | `backend/app/pob_parser.py` | ctypes |
