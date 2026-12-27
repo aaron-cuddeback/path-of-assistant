@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Coins, ExternalLink, Loader2 } from "lucide-react";
-import { ItemPriceResult, OverlayItemValue, checkItemPrice } from "@/lib/api";
+import { type ItemPriceResult, type OverlayItemValue, checkItemPrice } from "@/lib/api";
 import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
 import { type MessageKey, errorText } from "@/lib/translate";
 
@@ -18,16 +18,12 @@ interface ItemValueSectionProps {
   rawText: string;
 }
 
-/** Whether the copied item suits some other build: mod tiers, keep or sell, and a price on click. */
-export default function ItemValueSection({ value, rawText }: ItemValueSectionProps) {
-  const { lang, t } = useI18n();
-  const { locStat } = useLocalizedGameTexts([], value.mods.flatMap((m) => m.lines));
+function useItemPriceLookup(rawText: string) {
   const [price, setPrice] = useState<ItemPriceResult | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const currentItem = useRef(rawText);
 
-  // Another item was copied: its price is not this one's
   useEffect(() => {
     currentItem.current = rawText;
     setPrice(null);
@@ -50,45 +46,87 @@ export default function ItemValueSection({ value, rawText }: ItemValueSectionPro
     }
   };
 
-  const verdict = VERDICTS[value.verdict];
-  const fits = value.fits.map((build) => t(`value.fit_${build}`)).join(", ");
-  const amount = (n: number, currency: string) => `${n.toLocaleString(lang)} ${currency}`;
+  return { price, checking, error, handlePrice };
+}
 
+function ValueModList({
+  mods,
+  locStat,
+}: {
+  mods: OverlayItemValue["mods"];
+  locStat: (s: string) => string;
+}) {
+  const { t } = useI18n();
+  if (mods.length === 0) return null;
   return (
-    <div className="rounded-lg border border-[#352022] bg-[#110809] p-2.5" data-item-value={value.verdict}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#b7a39c]">{t("value.title")}</span>
-        <span className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${verdict.cls}`}>{t(verdict.label)}</span>
-      </div>
-      <p className="mt-1.5 text-[11.5px] leading-snug text-[#d6c9bf]">
-        {t(`value.reason_${value.reason}`)}
-        {fits && <span className="block text-[#c9a86a]">{t("value.suits", { builds: fits })}</span>}
-      </p>
+    <ul className="mt-2 space-y-0.5 text-[11px]">
+      {mods.map((mod, idx) => {
+        const tierTitle = mod.tier
+          ? t("value.tier_of", { tier: mod.tier, max: mod.tiers ?? 0 })
+          : t("value.tier_unknown");
+        const tierTone = mod.good
+          ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+          : "border-[#2d1a1c] bg-[#0c0607] text-[#8f7c77]";
+        return (
+          <li key={idx} className="flex items-start gap-1.5 leading-snug">
+            <span
+              title={tierTitle}
+              className={`w-8 shrink-0 rounded border text-center font-mono text-[10px] ${tierTone}`}
+            >
+              {mod.tier ? `T${mod.tier}` : "T?"}
+            </span>
+            <span className={mod.fits ? "text-[#9eb4e8]" : "text-[#8f7c77]"}>
+              {mod.lines.map(locStat).join(" · ")}
+              {!mod.fits && <span className="italic"> ({t("value.no_fit")})</span>}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
-      {value.mods.length > 0 && (
-        <ul className="mt-2 space-y-0.5 text-[11px]">
-          {value.mods.map((mod, idx) => (
-            <li key={idx} className="flex items-start gap-1.5 leading-snug">
-              <span
-                title={mod.tier ? t("value.tier_of", { tier: mod.tier, max: mod.tiers ?? 0 }) : t("value.tier_unknown")}
-                className={`w-8 shrink-0 rounded border text-center font-mono text-[10px] ${
-                  mod.good
-                    ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
-                    : "border-[#2d1a1c] bg-[#0c0607] text-[#8f7c77]"
-                }`}
-              >
-                {mod.tier ? `T${mod.tier}` : "T?"}
-              </span>
-              <span className={mod.fits ? "text-[#9eb4e8]" : "text-[#8f7c77]"}>
-                {mod.lines.map(locStat).join(" · ")}
-                {!mod.fits && <span className="italic"> ({t("value.no_fit")})</span>}
-              </span>
-            </li>
-          ))}
-        </ul>
+function PriceQuoteBlock({ price }: { price: ItemPriceResult }) {
+  const { lang, t } = useI18n();
+  const amount = (n: number, currency: string) => `${n.toLocaleString(lang)} ${currency}`;
+  const hasPrices = Boolean(price.price && price.cheapest_price);
+  return (
+    <div className="mt-2 text-[11.5px] leading-snug text-[#d6c9bf]" data-price>
+      {hasPrices && price.price && price.cheapest_price ? (
+        <>
+          <strong className="font-mono text-[#f3cf88]">
+            {t("value.price_cheapest", {
+              price: amount(price.cheapest_price.amount, price.cheapest_price.currency),
+            })}
+          </strong>{" "}
+          {t("value.price_median", {
+            price: amount(price.price.median, price.price.currency),
+            n: price.price.listings,
+          })}
+          {price.reliability?.low_confidence && (
+            <span className="block text-amber-200">{t("value.price_unsure")}</span>
+          )}
+        </>
+      ) : (
+        t("value.price_none")
       )}
+      <span className="block text-[10px] text-[#8a7671]">{t("value.price_note")}</span>
+    </div>
+  );
+}
 
-      {value.price_check && (
+function ValuePriceControls({
+  priceCheck,
+  rawText,
+}: {
+  priceCheck: boolean;
+  rawText: string;
+}) {
+  const { t } = useI18n();
+  const { price, checking, error, handlePrice } = useItemPriceLookup(rawText);
+  return (
+    <>
+      {priceCheck && (
         <button
           type="button"
           onClick={handlePrice}
@@ -99,27 +137,7 @@ export default function ItemValueSection({ value, rawText }: ItemValueSectionPro
           {t("value.price_button")}
         </button>
       )}
-      {price && !price.error && (
-        <div className="mt-2 text-[11.5px] leading-snug text-[#d6c9bf]" data-price>
-          {price.price && price.cheapest_price ? (
-            <>
-              <strong className="font-mono text-[#f3cf88]">
-                {t("value.price_cheapest", { price: amount(price.cheapest_price.amount, price.cheapest_price.currency) })}
-              </strong>{" "}
-              {t("value.price_median", {
-                price: amount(price.price.median, price.price.currency),
-                n: price.price.listings,
-              })}
-              {price.reliability?.low_confidence && (
-                <span className="block text-amber-200">{t("value.price_unsure")}</span>
-              )}
-            </>
-          ) : (
-            t("value.price_none")
-          )}
-          <span className="block text-[10px] text-[#8a7671]">{t("value.price_note")}</span>
-        </div>
-      )}
+      {price && !price.error && <PriceQuoteBlock price={price} />}
       {error && <div className="mt-2 text-[11px] leading-snug text-rose-200">{error}</div>}
       {price?.url && (
         <a
@@ -132,7 +150,33 @@ export default function ItemValueSection({ value, rawText }: ItemValueSectionPro
           {t("value.price_link")}
         </a>
       )}
+    </>
+  );
+}
 
+/** Whether the copied item suits some other build: mod tiers, keep or sell, and a price on click. */
+export default function ItemValueSection({ value, rawText }: ItemValueSectionProps) {
+  const { t } = useI18n();
+  const { locStat } = useLocalizedGameTexts([], value.mods.flatMap((m) => m.lines));
+  const verdict = VERDICTS[value.verdict];
+  const fits = value.fits.map((build) => t(`value.fit_${build}`)).join(", ");
+
+  return (
+    <div className="rounded-lg border border-[#352022] bg-[#110809] p-2.5" data-item-value={value.verdict}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#b7a39c]">
+          {t("value.title")}
+        </span>
+        <span className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${verdict.cls}`}>
+          {t(verdict.label)}
+        </span>
+      </div>
+      <p className="mt-1.5 text-[11.5px] leading-snug text-[#d6c9bf]">
+        {t(`value.reason_${value.reason}`)}
+        {fits && <span className="block text-[#c9a86a]">{t("value.suits", { builds: fits })}</span>}
+      </p>
+      <ValueModList mods={value.mods} locStat={locStat} />
+      <ValuePriceControls priceCheck={value.price_check} rawText={rawText} />
       {value.mods.length > 0 && (
         <p className="mt-2 text-[10px] leading-snug text-[#8a7671]">{t("value.note")}</p>
       )}
