@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -196,8 +196,8 @@ class ChatRequest(BaseModel):
     mode: Literal["auto", "fast", "deep"] = "auto"
     sources_mode: Literal["full", "wiki_only"] = "wiki_only"
     session_id: str | None = None
-    attached_elements: list[dict] | None = None
-    loaded_build: dict | None = None
+    attached_elements: list[dict[str, object]] | None = None
+    loaded_build: dict[str, object] | None = None
     images: list[str] | None = Field(default=None, max_length=MAX_ATTACHED_IMAGES)
     # Chosen by the client, so its Stop button can end exactly this turn
     turn_id: str | None = Field(default=None, max_length=100)
@@ -240,18 +240,18 @@ class SyncLocalPoBRequest(BaseModel):
 
 class CreateSessionRequest(BaseModel):
     title: str = "New Build Session"
-    character_memory: dict | None = None
+    character_memory: dict[str, object] | None = None
     env_key: str = "general"
     env_title: str = "General"
-    loaded_build: dict | None = None
+    loaded_build: dict[str, object] | None = None
 
 
 class UpdateSessionRequest(BaseModel):
     title: str | None = None
-    character_memory: dict | None = None
+    character_memory: dict[str, object] | None = None
     env_key: str | None = None
     env_title: str | None = None
-    loaded_build: dict | None = None
+    loaded_build: dict[str, object] | None = None
 
 
 class ParseItemRequest(BaseModel):
@@ -277,7 +277,7 @@ class SquireSkillEntry(BaseModel):
 
 class SquireSkillsRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=100)
-    skills: list[SquireSkillEntry] = Field(default_factory=list, max_length=5)
+    skills: list[SquireSkillEntry] = Field(default_factory=lambda: [], max_length=5)
 
 
 class SquireResetRequest(BaseModel):
@@ -359,7 +359,7 @@ class OverlayCommandRequest(BaseModel):
         # Sent by the main app's settings to the overlay window
         "set_drawer_key", "reset_drawer_key", "quit",
     ]
-    payload: dict | None = None
+    payload: dict[str, object] | None = None
 
 
 @app.get("/api/health")
@@ -863,7 +863,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     history = [m.model_dump() for m in req.messages]
     chat_build, api_base_url, compare_items, squire_gear, squire_skills, guide_block = await _chat_setup(req, request)
 
-    async def events():
+    async def events() -> AsyncGenerator[dict[str, object], None]:
         async for event in stream_poe2_chat(
             history=history,
             mode=req.mode,
@@ -907,7 +907,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
 # ponytail: one lock per session ever chatted in, kept until restart (a few bytes each).
 _session_turn_locks: dict[str, asyncio.Lock] = {}
 # Running and waiting turns by the id the client gave them
-_turn_tasks: dict[str, asyncio.Task] = {}
+_turn_tasks: dict[str, asyncio.Task[None]] = {}
 
 
 @app.post("/api/chat/stop/{turn_id}")
@@ -917,9 +917,13 @@ async def stop_chat_turn_endpoint(turn_id: str):
     return {"stopped": task is not None and task.cancel()}
 
 
-async def _run_in_background(events, session_id: str, turn_id: str | None = None):
+async def _run_in_background(
+    events: AsyncIterator[dict[str, object]],
+    session_id: str,
+    turn_id: str | None = None,
+) -> AsyncGenerator[dict[str, object], None]:
     """Relay ``events`` from a task that finishes even when the reader stops early."""
-    queue: asyncio.Queue = asyncio.Queue()
+    queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
     lock = _session_turn_locks.setdefault(session_id, asyncio.Lock())
 
     async def run() -> None:
@@ -968,11 +972,11 @@ async def overlay_state_endpoint(session_id: str | None = Query(default=None)):
     }
 
 
-_background_tasks: set[asyncio.Task] = set()
+_background_tasks: set[asyncio.Task[None]] = set()
 
 # One AI CLI translation per item text at a time: copying the same item again or toggling the
 # ring slot joins the running translation instead of starting another CLI process.
-_translations_in_flight: dict[str, asyncio.Future] = {}
+_translations_in_flight: dict[str, asyncio.Future[JsonDict]] = {}
 # A failed translation is remembered briefly so the same item does not start the CLI over and over.
 TRANSLATION_FAILURE_TTL_S = 120.0
 _translation_failures: dict[str, tuple[float, str]] = {}
@@ -996,11 +1000,19 @@ def _recent_translation_failure(raw_text: str) -> str | None:
     return hit[1]
 
 
+async def _translate_item_dict(raw_text: str) -> JsonDict:
+    return dict(await translate_item_to_english(raw_text))
+
+
+def _create_bg_task(coro: Coroutine[object, object, None]) -> asyncio.Task[None]:
+    return asyncio.create_task(coro)
+
+
 def _ov_ctx() -> _ov.OverlayCtx:
     return _ov.OverlayCtx(
         hub=overlay_hub, engine=pob_engine, store=session_store, read_xml=read_build_xml,
-        resolve_session=_resolve_active_overlay_session, translate_fn=translate_item_to_english,
-        create_task=asyncio.create_task, cache_xml=cache_build_xml, rebuild_xml=rebuild_build_from_xml,
+        resolve_session=_resolve_active_overlay_session, translate_fn=_translate_item_dict,
+        create_task=_create_bg_task, cache_xml=cache_build_xml, rebuild_xml=rebuild_build_from_xml,
         add_item_value=_add_item_value, memory_fn=character_memory_from_build, bg_tasks=_background_tasks,
         in_flight=_translations_in_flight, failures=_translation_failures, key_fn=_translation_key,
         failure_ttl_s=TRANSLATION_FAILURE_TTL_S, timeout_s=TRANSLATION_PENDING_TIMEOUT_S,
@@ -1054,6 +1066,14 @@ async def overlay_compare_item_endpoint(req: OverlayCompareRequest):
     return await _compare_item(req, publish=not req.without_build)
 
 
+def _resolve_price_item_text(raw_text: str) -> str | None:
+    text = _english_item_text(raw_text)
+    if not text and overlay_hub.latest_comparison_raw == raw_text:
+        raw_pob = overlay_hub.latest_comparison_meta.get("pob_text")
+        text = raw_pob if isinstance(raw_pob, str) else None
+    return text or None
+
+
 @app.post("/api/overlay/item-price")
 async def overlay_item_price_endpoint(req: ItemPriceRequest):
     """Live asking prices of items like the copied one. Runs on a click only, never on Ctrl+C.
@@ -1064,10 +1084,10 @@ async def overlay_item_price_endpoint(req: ItemPriceRequest):
         return {"error": "price_check_disabled", "message": "The live price check is off. Turn it on in Settings."}
     if not looks_like_item_copy(req.raw_text):
         raise HTTPException(status_code=400, detail=NOT_AN_ITEM_MESSAGE)
-    text = _english_item_text(req.raw_text)
-    if not text and overlay_hub.latest_comparison_raw == req.raw_text:
-        text = overlay_hub.latest_comparison_meta.get("pob_text")
-    item = await asyncio.to_thread(pob_engine.item_mods, text) if text else None
+    text = _resolve_price_item_text(req.raw_text)
+    if not text:
+        return {"error": "nothing_to_search", "message": "No mods of this item are worth a price search."}
+    item = await asyncio.to_thread(pob_engine.item_mods, text)
     spec = price_spec(item, parse_single_item(text)) if item else None
     if not spec:
         return {"error": "nothing_to_search", "message": "No mods of this item are worth a price search."}
@@ -1095,11 +1115,11 @@ async def _translate_for_chat(item_text: str) -> JsonDict | None:
         return None
 
 
-async def _judge_items_for_chat(item_texts: list[str]) -> list[dict]:
+async def _judge_items_for_chat(item_texts: list[str]) -> list[dict[str, object]]:
     """Cards for items pasted into a chat without a build: only what the item is worth to other builds."""
     texts = item_texts[:MAX_CHAT_COMPARISONS]
     translations = await asyncio.gather(*(_translate_for_chat(text) for text in texts[:MAX_CHAT_TRANSLATIONS]))
-    cards = []
+    cards: list[dict[str, object]] = []
     for text, translated in itertools.zip_longest(texts, translations):
         try:
             request = OverlayCompareRequest(raw_text=text, without_build=True)
@@ -1119,13 +1139,13 @@ MAX_CHAT_COMPARISONS = 20
 MAX_CHAT_TRANSLATIONS = 4
 
 
-async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> list[dict]:
+async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> list[dict[str, object]]:
     """Comparison cards for items pasted into the chat; ``other_slots`` (second ring...) is for the model.
 
     A single item becomes the "last compared" one, so "I equipped it" works for it. With several
     items that would be a guess, so none is published.
     """
-    cards = []
+    cards: list[dict[str, object]] = []
     texts = item_texts[:MAX_CHAT_COMPARISONS]
     translations = await asyncio.gather(*(_translate_for_chat(text) for text in texts[:MAX_CHAT_TRANSLATIONS]))
     for text, translated in itertools.zip_longest(texts, translations):
@@ -1258,7 +1278,7 @@ async def overlay_command_endpoint(req: OverlayCommandRequest):
 OVERLAY_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "overlay_settings.json"
 # The overlay process this server started last; guards against a double click launching two overlays
 # in the second or two before the first one's window exists.
-_overlay_proc: subprocess.Popen | None = None
+_overlay_proc: subprocess.Popen[bytes] | None = None
 
 
 def _overlay_drawer_key_label() -> str:

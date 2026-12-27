@@ -783,7 +783,7 @@ async def poe2_search_gems(
 @_reports_errors
 def poe2_pob_build_section(
     build: Annotated[
-        str, Field(min_length=1, description="The `pob_xml_path` an import tool returned, or just its 40-character file name.")
+        str, Field(min_length=1, description="The `pob_xml_path` an import tool returned, or just its 40- or 64-character hex file name.")
     ],
     section: Annotated[
         str | None, Field(description="Part to read, e.g. 'Items', 'Skills', 'Tree', 'Config', 'Notes' or 'Build'. Omit for the list.")

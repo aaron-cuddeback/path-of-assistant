@@ -622,11 +622,14 @@ def _wait_for_lock(
 
 
 def _seed_lock_byte(handle: BinaryIO) -> int:
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"\0")
-        handle.flush()
-    return handle.fileno()
+    fd = handle.fileno()
+    if os.fstat(fd).st_size == 0:
+        try:
+            os.write(fd, b"\0")
+        except PermissionError as exc:
+            if exc.errno not in (None, errno.EACCES):
+                raise
+    return fd
 
 
 @contextmanager

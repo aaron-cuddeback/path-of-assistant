@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sized
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,7 @@ from app._agent_text import (
     trade_url_is_tool_shaped,
 )
 from app._agent_turn import TurnPorts, TurnRequest, run_chat_turn
-from app._agent_types import as_obj_dict, is_obj_mapping
+from app._agent_types import as_obj_dict, is_obj_list, is_obj_mapping
 from app.ai.mcp_chat import oneshot_gemini_text, resolve_gemini_api_key, stream_gemini_mcp_turn
 from app.app_settings import ui_language
 from app.config import get_settings
@@ -261,7 +262,7 @@ def _flatten_loaded_build(loaded_build: dict[str, Any]) -> dict[str, Any]:
     return flatten_loaded_build(loaded_build)
 
 
-def _main_tree_node_ids(selected_ids: list[Any] | None) -> list[str]:
+def _main_tree_node_ids(selected_ids: object) -> list[str]:
     """The allocated ids a passive route can start from (main tree, known to the local tree data)."""
     return main_tree_node_ids(selected_ids)
 
@@ -272,8 +273,9 @@ def _allocated_node_ids(loaded_build: Mapping[str, object] | None) -> list[str]:
         return []
     build = _fill_from_snapshot(_flatten_loaded_build(dict(loaded_build)))
     raw_passives: object = build.get("passives")
-    passives = raw_passives if isinstance(raw_passives, dict) else {}
-    return _main_tree_node_ids(passives.get("selected_ids"))
+    passives = as_obj_dict(raw_passives) if is_obj_mapping(raw_passives) else {}
+    raw_ids = passives.get("selected_ids")
+    return _main_tree_node_ids(raw_ids)
 
 
 def _passive_plan_block(
@@ -307,14 +309,14 @@ def _parse_snapshot(path: str, mtime_ns: int, size: int) -> dict[str, Any] | Non
         xml_text = Path(path).read_text(encoding="utf-8", errors="replace")
         build = parse_pob_xml(xml_text)
         raw_variants = build.get("variants")
-        first: object = raw_variants[0] if isinstance(raw_variants, list) and raw_variants else None
+        first: object = raw_variants[0] if is_obj_list(raw_variants) and raw_variants else None
         variant = as_obj_dict(first) if is_obj_mapping(first) else None
         if variant is None:
             return None
         raw_stats = build.get("pob_stats")
         pob_stats = as_obj_dict(raw_stats) if is_obj_mapping(raw_stats) else {}
         return {**variant, "pob_stats": pob_stats}
-    except Exception as exc:  # noqa: BLE001 - the prompt is still built from the stored build
+    except (OSError, ValueError, KeyError, TypeError, LookupError, RuntimeError, ET.ParseError) as exc:
         logger.warning("PoB2 snapshot %s could not be re-read: %s", path, exc)
         return None
 
@@ -632,11 +634,11 @@ _extract_attached_pasted_items = extract_attached_pasted_items
 _swap_for_prompt = swap_for_prompt
 
 
-def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, object]]:
     """Comparison cards as saved with the answer: none may wait for a translation after a reload."""
     from app.overlay_state import overlay_hub
 
-    stored = []
+    stored: list[dict[str, object]] = []
     for card in cards:
         comparison = card["comparison"]
         if comparison.get("character_pending"):
@@ -697,7 +699,7 @@ def _equip_tool_wanted(session_id: str | None, latest_user_text: str) -> bool:
         from app.overlay_state import overlay_hub
 
         return bool(overlay_hub.latest_comparison) and overlay_hub.latest_comparison_meta.get("session_id") == session_id
-    except Exception:  # noqa: BLE001 - the tool is optional
+    except (ImportError, AttributeError, RuntimeError):
         return False
 
 
