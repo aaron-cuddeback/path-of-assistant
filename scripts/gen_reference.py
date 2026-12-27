@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import difflib
+import functools
 import hashlib
 import json
 import re
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -91,19 +93,38 @@ def _json_record_count(data: object) -> str:
     return type(data).__name__
 
 
-def _collect_data_tables(root: Path, tracked: list[str]) -> list[tuple[str, int, str, str]]:
+def _read_existing_bytes(root: Path, rel: str) -> tuple[str, bytes] | None:
+    p = root / rel
+    return (rel, p.read_bytes()) if p.is_file() else None
+
+
+def _load_bytes_map(root: Path, rels: Iterable[str]) -> dict[str, bytes]:
+    loaded = list(map(functools.partial(_read_existing_bytes, root), rels))
+    return {item[0]: item[1] for item in loaded if item is not None}
+
+
+def _build_data_table_row(rel: str, raw_orig: bytes) -> tuple[str, int, str, str]:
+    raw = raw_orig.replace(b"\r\n", b"\n")
+    sha = hashlib.sha256(raw).hexdigest()[:16]
+    try:
+        count_desc = _json_record_count(json.loads(raw.decode("utf-8")))
+    except ValueError:
+        count_desc = "invalid-json"
+    return rel, len(raw), count_desc, sha
+
+
+def _collect_data_tables(
+    root: Path,
+    tracked: list[str],
+    raw_map: Mapping[str, bytes] | None = None,
+) -> list[tuple[str, int, str, str]]:
+    targets = sorted(r for r in tracked if _is_top_level_data_json(r))
+    source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     rows: list[tuple[str, int, str, str]] = []
-    for rel in sorted(r for r in tracked if _is_top_level_data_json(r)):
-        p = root / rel
-        if not p.is_file():
-            continue
-        raw = p.read_bytes().replace(b"\r\n", b"\n")
-        sha = hashlib.sha256(raw).hexdigest()[:16]
-        try:
-            count_desc = _json_record_count(json.loads(raw.decode("utf-8")))
-        except ValueError:
-            count_desc = "invalid-json"
-        rows.append((rel, len(raw), count_desc, sha))
+    for rel in targets:
+        raw_orig = source_bytes.get(rel)
+        if raw_orig is not None:
+            rows.append(_build_data_table_row(rel, raw_orig))
     return rows
 
 
@@ -111,14 +132,22 @@ def _is_backend_source(rel: str) -> bool:
     return rel.startswith("backend/") and rel.endswith(".py") and "/tests/" not in f"/{rel}"
 
 
-def _collect_native_hooks(root: Path, tracked: list[str]) -> list[tuple[str, list[str]]]:
+def _native_hits_for_bytes(raw: bytes) -> list[str]:
+    text = raw.decode("utf-8", errors="ignore")
+    return [label for label, rx in NATIVE_PATTERNS if rx.search(text)]
+
+
+def _collect_native_hooks(
+    root: Path,
+    tracked: list[str],
+    raw_map: Mapping[str, bytes] | None = None,
+) -> list[tuple[str, list[str]]]:
+    targets = [r for r in tracked if _is_backend_source(r)]
+    source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     rows: list[tuple[str, list[str]]] = []
-    for rel in tracked:
-        p = root / rel
-        if not _is_backend_source(rel) or not p.is_file():
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        hits = [label for label, rx in NATIVE_PATTERNS if rx.search(text)]
+    for rel in targets:
+        raw = source_bytes.get(rel)
+        hits = _native_hits_for_bytes(raw) if raw is not None else []
         if hits:
             rows.append((rel, hits))
     return rows
@@ -134,27 +163,36 @@ def _extract_valid_host(raw_url: str) -> str | None:
     return host
 
 
-def _scan_file_domains(root: Path, rel: str, by_domain: dict[str, set[str]]) -> None:
-    p = root / rel
-    if not p.is_file() or p.suffix not in _DOMAIN_SUFFIXES:
-        return
-    for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+def _is_domain_source(rel: str) -> bool:
+    return rel.startswith(("backend/app/", "frontend/src/")) and rel.endswith(_DOMAIN_SUFFIXES)
+
+
+def _scan_text_domains(rel: str, text: str, by_domain: dict[str, set[str]]) -> None:
+    for lineno, line in enumerate(text.splitlines(), 1):
         for raw_url in URL_RE.findall(line):
             host = _extract_valid_host(raw_url)
             if host is not None:
                 by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
 
 
-def _collect_domains(root: Path, tracked: list[str]) -> list[tuple[str, str, list[str]]]:
+def _format_domain_row(host: str, refs: set[str]) -> tuple[str, str, list[str]]:
+    kind = "active-api" if host in _ACTIVE_API_HOSTS else "link-or-metadata"
+    return host, kind, sorted(refs)[:4]
+
+
+def _collect_domains(
+    root: Path,
+    tracked: list[str],
+    raw_map: Mapping[str, bytes] | None = None,
+) -> list[tuple[str, str, list[str]]]:
+    targets = [r for r in tracked if _is_domain_source(r)]
+    source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     by_domain: dict[str, set[str]] = {}
-    for rel in tracked:
-        if rel.startswith(("backend/app/", "frontend/src/")):
-            _scan_file_domains(root, rel, by_domain)
-    rows: list[tuple[str, str, list[str]]] = []
-    for host in sorted(by_domain):
-        kind = "active-api" if host in _ACTIVE_API_HOSTS else "link-or-metadata"
-        rows.append((host, kind, sorted(by_domain[host])[:4]))
-    return rows
+    for rel in targets:
+        raw = source_bytes.get(rel)
+        if raw is not None:
+            _scan_text_domains(rel, raw.decode("utf-8", errors="ignore"), by_domain)
+    return [_format_domain_row(host, by_domain[host]) for host in sorted(by_domain)]
 
 
 def _string_sequence_from_assign(node: ast.Assign, target_name: str) -> list[str]:
@@ -236,6 +274,7 @@ def _append_security_sections(
     lines: list[str],
     native_rows: list[tuple[str, list[str]]],
     domain_rows: list[tuple[str, str, list[str]]],
+    *,
     excluded: list[str],
     protected: list[str],
 ) -> None:
@@ -252,8 +291,13 @@ def _append_security_sections(
     lines.append("")
 
 
+def _needs_ref_preload(rel: str) -> bool:
+    return _is_top_level_data_json(rel) or _is_backend_source(rel) or _is_domain_source(rel)
+
+
 def generate_markdown(root: Path) -> str:
     tracked = _tracked_files(root)
+    raw_map = _load_bytes_map(root, [r for r in tracked if _needs_ref_preload(r)])
     groups = _count_area_groups(tracked)
     lines: list[str] = [
         "# Path of Assistant Reference",
@@ -269,25 +313,43 @@ def generate_markdown(root: Path) -> str:
         "| --- | ---: |",
     ]
     lines.extend(f"| `{area}` | {groups[area]} |" for area in sorted(groups))
-    _append_data_and_frontend_sections(lines, _collect_data_tables(root, tracked), _frontend_inventory(root))
+    _append_data_and_frontend_sections(lines, _collect_data_tables(root, tracked, raw_map), _frontend_inventory(root))
     excluded, protected = _collect_release_exclusions(root)
-    _append_security_sections(lines, _collect_native_hooks(root, tracked), _collect_domains(root, tracked), excluded, protected)
+    _append_security_sections(
+        lines,
+        _collect_native_hooks(root, tracked, raw_map),
+        _collect_domains(root, tracked, raw_map),
+        excluded=excluded,
+        protected=protected,
+    )
     return "\n".join(lines)
+
+
+def _read_out_asset(root: Path, p: Path) -> tuple[str, str]:
+    return p.relative_to(root).as_posix(), p.read_text(encoding="utf-8", errors="ignore")
+
+
+def _check_out_asset_text(rel: str, text: str) -> str | None:
+    if "fonts.googleapis.com" in text or "fonts.gstatic.com" in text:
+        return f"online Google Fonts reference found in {rel}"
+    if "new EventSource(" in text:
+        return f"raw EventSource call found in {rel}"
+    return None
+
+
+def _is_out_asset_path(p: Path) -> bool:
+    return p.is_file() and p.suffix in (".js", ".css", ".html")
 
 
 def check_frontend_out(root: Path) -> str | None:
     out_dir = root / "frontend" / "out"
     if not out_dir.is_dir():
         return f"missing built frontend output directory: {out_dir}"
-    for p in sorted(out_dir.rglob("*")):
-        if not p.is_file() or p.suffix not in (".js", ".css", ".html"):
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        rel = p.relative_to(root).as_posix()
-        if "fonts.googleapis.com" in text or "fonts.gstatic.com" in text:
-            return f"online Google Fonts reference found in {rel}"
-        if "new EventSource(" in text:
-            return f"raw EventSource call found in {rel}"
+    asset_paths = [p for p in sorted(out_dir.rglob("*")) if _is_out_asset_path(p)]
+    for rel, text in list(map(functools.partial(_read_out_asset, root), asset_paths)):
+        err = _check_out_asset_text(rel, text)
+        if err is not None:
+            return err
     return None
 
 

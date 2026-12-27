@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import json
 import os
 import socket
@@ -32,6 +33,22 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _health_ok(url: str) -> bool:
+    try:
+        return httpx.get(url, timeout=1.0).status_code == 200
+    except httpx.HTTPError:
+        time.sleep(0.1)
+        return False
+
+
+def _stop_child(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 @pytest.fixture(scope="module")
 def live_server(tmp_path_factory: pytest.TempPathFactory):
     tmp = tmp_path_factory.mktemp("poa_char_srv")
@@ -52,24 +69,45 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
     )
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(60):
-            try:
-                r = httpx.get(f"{base}/api/health", timeout=1.0)
-                if r.status_code == 200:
-                    break
-            except Exception:
-                time.sleep(0.1)
-        else:
+        if not any(_health_ok(f"{base}/api/health") for _ in range(60)):
             raise RuntimeError("uvicorn failed to reach /api/health 200")
         token = token_file.read_text(encoding="utf-8").strip()
         assert token and (token_file.stat().st_mode & 0o777) == 0o600
         yield base, {"X-POA-Token": token}
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _stop_child(proc)
+
+
+def _read_rpc_response(stdout: object, mid: int) -> dict:
+    assert isinstance(stdout, object) and hasattr(stdout, "readline")
+    while True:
+        ln = stdout.readline()
+        if not ln:
+            raise RuntimeError("EOF from stdio MCP server")
+        data = json.loads(ln)
+        if data.get("id") == mid:
+            return data
+
+
+def _mcp_rpc(
+    proc: subprocess.Popen[str],
+    mid: int | None,
+    method: str,
+    *,
+    params: dict | None = None,
+) -> dict | None:
+    msg: dict = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        msg["id"] = mid
+    if params is not None:
+        msg["params"] = params
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    if mid is None:
+        return None
+    return _read_rpc_response(proc.stdout, mid)
 
 
 def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[dict]]:
@@ -83,44 +121,25 @@ def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[d
         stderr=subprocess.PIPE,
         text=True,
     )
-
-    def rpc(mid: int | None, method: str, params: dict | None = None) -> dict | None:
-        msg: dict = {"jsonrpc": "2.0", "method": method}
-        if mid is not None:
-            msg["id"] = mid
-        if params is not None:
-            msg["params"] = params
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(msg) + "\n")
-        proc.stdin.flush()
-        if mid is None:
-            return None
-        while True:
-            ln = proc.stdout.readline()
-            if not ln:
-                raise RuntimeError("EOF from stdio MCP server")
-            data = json.loads(ln)
-            if data.get("id") == mid:
-                return data
-
     try:
-        rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "char", "version": "1.0"}})
-        rpc(None, "notifications/initialized")
-        tools_resp = rpc(2, "tools/list")
+        _mcp_rpc(
+            proc,
+            1,
+            "initialize",
+            params={"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "char", "version": "1.0"}},
+        )
+        _mcp_rpc(proc, None, "notifications/initialized")
+        tools_resp = _mcp_rpc(proc, 2, "tools/list")
         assert tools_resp is not None
         tool_names = sorted(t["name"] for t in tools_resp["result"]["tools"])
         results = []
         for idx, (name, args) in enumerate(calls, 3):
-            r = rpc(idx, "tools/call", {"name": name, "arguments": args})
+            r = _mcp_rpc(proc, idx, "tools/call", params={"name": name, "arguments": args})
             assert r is not None
             results.append(r["result"])
         return tool_names, results
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _stop_child(proc)
 
 
 def test_http_health(live_server: tuple[str, dict[str, str]]) -> None:
@@ -160,13 +179,18 @@ def test_sse_overlay_events_connected(live_server: tuple[str, dict[str, str]]) -
     assert json.loads(frame) == expected
 
 
+def _fetch_ui_route(base: str, route: str) -> tuple[str, httpx.Response]:
+    return route, httpx.get(f"{base}{route}", timeout=5.0)
+
+
 def test_static_ui_routes(live_server: tuple[str, dict[str, str]]) -> None:
     base, _ = live_server
     if not (REPO / "frontend" / "out" / "index.html").is_file():
         pytest.skip("frontend/out static export not built")
     expected = json.loads((GOLDEN / "ui_routes_summary.json").read_text())
+    responses = dict(map(functools.partial(_fetch_ui_route, base), expected))
     for route, spec in expected.items():
-        r = httpx.get(f"{base}{route}", timeout=5.0)
+        r = responses[route]
         assert r.status_code == spec["status"] == 200
         assert ("<html" in r.text.lower()) is spec["has_html"]
 
@@ -211,6 +235,47 @@ def test_cli_poe2_tool_golden() -> None:
     assert json.loads(path_r.stdout) == expected["tree_path_out"]
 
 
+_LUA_ABI_SPECS: tuple[tuple[str, list[type], type | None], ...] = (
+    ("luaL_newstate", [], ctypes.c_void_p),
+    ("luaL_openlibs", [ctypes.c_void_p], None),
+    ("luaL_loadbuffer", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p], ctypes.c_int),
+    ("lua_pcall", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int),
+    ("lua_tolstring", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_char_p),
+    ("lua_settop", [ctypes.c_void_p, ctypes.c_int], None),
+    ("lua_getfield", [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p], None),
+    ("lua_pushlstring", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t], None),
+)
+
+
+def _init_luajit_state(luajit_lib: str) -> tuple[ctypes.CDLL, int]:
+    lib = ctypes.CDLL(luajit_lib, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+    for sym_name, arg_types, res_type in _LUA_ABI_SPECS:
+        c_fn = getattr(lib, sym_name)
+        c_fn.argtypes = arg_types
+        if res_type is not None:
+            c_fn.restype = res_type
+    vm_handle = lib.luaL_newstate()
+    lib.luaL_openlibs(vm_handle)
+    return lib, vm_handle
+
+
+def _weapon1_dps(slots: list[dict]) -> object:
+    return next((s["stats"].get("CombinedDPS") for s in slots if s["slot"] == "Weapon 1"), None)
+
+
+def _summarize_pob2_math(load_r: dict, cmp_r: dict, gems_r: dict) -> dict:
+    stats = load_r.get("stats") or {}
+    return {
+        "load_ok": load_r.get("ok"),
+        "dps_stat": load_r.get("dps_stat"),
+        "CombinedDPS": stats.get("CombinedDPS"),
+        "Life": stats.get("Life"),
+        "TotalEHP": stats.get("TotalEHP"),
+        "Weapon1_CombinedDPS": _weapon1_dps(cmp_r.get("slots") or []),
+        "gems_count": len(gems_r.get("gems") or []),
+    }
+
+
 @pytest.mark.real_pob2
 def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
     pob_dir = os.environ.get("POA_POB2_DIR")
@@ -228,18 +293,7 @@ def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
     old_cwd = os.getcwd()
     try:
         os.chdir(pob_dir)
-        lib = ctypes.CDLL(luajit_lib, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
-        lib.luaL_newstate.restype = ctypes.c_void_p
-        lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
-        lib.luaL_loadbuffer.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
-        lib.lua_pcall.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        lib.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
-        lib.lua_tolstring.restype = ctypes.c_char_p
-        lib.lua_settop.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.lua_getfield.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
-        lib.lua_pushlstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
-        state = lib.luaL_newstate()
-        lib.luaL_openlibs(state)
+        lib, state = _init_luajit_state(luajit_lib)
 
         def run(code: str) -> None:
             b = code.encode("utf-8")
@@ -261,19 +315,7 @@ def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
             f'package.cpath = "./?.so;" .. package.cpath\nPOA_USER_PATH = [[{tmp_path}/]]\n'
         )
         run(headless)
-        load_r = call("poa_load_build", sample_xml)
-        cmp_r = call("poa_compare", upgrade_bow)
-        gems_r = call("poa_gems", "")
-        w1 = next((s["stats"].get("CombinedDPS") for s in (cmp_r.get("slots") or []) if s["slot"] == "Weapon 1"), None)
-        actual = {
-            "load_ok": load_r.get("ok"),
-            "dps_stat": load_r.get("dps_stat"),
-            "CombinedDPS": (load_r.get("stats") or {}).get("CombinedDPS"),
-            "Life": (load_r.get("stats") or {}).get("Life"),
-            "TotalEHP": (load_r.get("stats") or {}).get("TotalEHP"),
-            "Weapon1_CombinedDPS": w1,
-            "gems_count": len(gems_r.get("gems") or []),
-        }
+        actual = _summarize_pob2_math(call("poa_load_build", sample_xml), call("poa_compare", upgrade_bow), call("poa_gems", ""))
         assert actual == expected
     finally:
         os.chdir(old_cwd)

@@ -168,21 +168,22 @@ def _server_ready(url: str, token_file: Path) -> bool:
     return code == 200 and payload.get("status") == "ok" and token_file.is_file() and bool(token_file.read_text(encoding="utf-8").strip())
 
 
-def _stop_pid(pid: int) -> bool:
-    if not _pid_alive(pid):
-        return True
+def _try_kill(pid: int, sig: int) -> bool:
     try:
-        os.kill(pid, signal.SIGTERM)
+        os.kill(pid, sig)
     except OSError:
         return not _pid_alive(pid)
+    return True
+
+
+def _stop_pid(pid: int) -> bool:
+    if not _pid_alive(pid) or not _try_kill(pid, signal.SIGTERM):
+        return True
     for _ in range(30):
         if not _pid_alive(pid):
             return True
         time.sleep(0.1)
-    try:
-        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-    except OSError:
-        pass
+    _try_kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
     return not _pid_alive(pid)
 
 
@@ -238,6 +239,12 @@ def _doctor_ui_status(url: str) -> tuple[bool, bool]:
     return True, status == 200 and b"<html" in body.lower()
 
 
+def _doctor_tree_status(code: int, health: dict[str, object]) -> tuple[bool, object]:
+    pt = health.get("passive_tree")
+    nodes = pt.get("nodes") if _is_obj_dict(pt) else None
+    return (code == 200 and health.get("status") == "ok" and nodes == 5443), nodes
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     state = _read_state(Path(args.state_file))
     pid = int(str(state["pid"]))
@@ -247,12 +254,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     url = str(state["url"])
     token_present = _doctor_token_present(state)
     code, health = _http_json(f"{url}/api/health")
-    pt = health.get("passive_tree")
-    nodes = pt.get("nodes") if _is_obj_dict(pt) else None
+    tree_ok, nodes = _doctor_tree_status(code, health)
     unauth_code, _ = _http_request(f"{url}/api/passive-tree/layout")
     auth_enforced = unauth_code == 401
     ui_checked, ui_ok = _doctor_ui_status(url)
-    ok = token_present and code == 200 and health.get("status") == "ok" and nodes == 5443 and auth_enforced and ui_ok
+    ok = all((token_present, tree_ok, auth_enforced, ui_ok))
     result = {
         "action": "doctor",
         "ok": ok,
@@ -327,30 +333,34 @@ def _drive_overlay_sse(state: dict[str, object], token: str) -> tuple[bool, dict
     return ok, {"feature": "overlay-sse", "ok": ok, "status": status, "first_event": parsed}
 
 
+def _await_mcp_id(stdout: object, mid: int) -> dict[str, object]:
+    readline = getattr(stdout, "readline", None)
+    while callable(readline):
+        ln = str(readline())
+        if not ln:
+            break
+        decoded = _as_str_dict(json.loads(ln))
+        if decoded.get("id") == mid:
+            return decoded
+    raise RuntimeError("EOF from MCP")
+
+
 def _mcp_rpc(
     proc: subprocess.Popen[str],
     mid: int | None,
     method: str,
     params: dict[str, object] | None = None,
 ) -> dict[str, object]:
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("MCP stdio pipes are not open")
     msg: dict[str, object] = {"jsonrpc": "2.0", "method": method}
     if mid is not None:
         msg["id"] = mid
     if params is not None:
         msg["params"] = params
-    if proc.stdin is None or proc.stdout is None:
-        raise RuntimeError("MCP stdio pipes are not open")
     proc.stdin.write(json.dumps(msg) + "\n")
     proc.stdin.flush()
-    if mid is None:
-        return {}
-    while True:
-        ln = proc.stdout.readline()
-        if not ln:
-            raise RuntimeError("EOF from MCP")
-        decoded = _as_str_dict(json.loads(ln))
-        if decoded.get("id") == mid:
-            return decoded
+    return {} if mid is None else _await_mcp_id(proc.stdout, mid)
 
 
 def _extract_mcp_tools(list_resp: dict[str, object]) -> list[str]:

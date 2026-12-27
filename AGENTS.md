@@ -4,7 +4,7 @@ This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in 
 
 | Rule | Enforced by | Level |
 | :--- | :--- | :--- |
-| Single-source release archive allowlist, exclusions, and Unix script exec bits | `installer/build_release.py` (`EXCLUDED_PREFIXES`, `EXCLUDED_EXACT`, `ALLOWED_RELEASE_PREFIXES`, `ALLOWED_RELEASE_EXACT`, `verify_archive`) called by `create_zip`, `create_tar_gz`, and `--verify-archive`; `scripts/fitness_checks.py` (`F08`); `tests/ci/test_release_archive.py` | 1 Architecture + 2 CI |
+| Single-source release archive allowlist, exclusions, Unix script exec bits, and setup-script fork ownership | `installer/build_release.py` (`EXCLUDED_PREFIXES`, `EXCLUDED_EXACT`, `ALLOWED_RELEASE_PREFIXES`, `ALLOWED_RELEASE_EXACT`, `verify_archive`) called by `create_zip`, `create_tar_gz`, and `--verify-archive`; `scripts/fitness_checks.py` (`F08` across `build_release.py`, `setup.sh`, `setup.ps1`); `tests/ci/test_release_archive.py`; `tests/ci/test_fitness_mutation.py` | 1 Architecture + 2 CI |
 | Single `PobEngine` spawn teardown and backoff path on any failure | `backend/app/pob_engine/__init__.py` (`_terminate_proc`, unified `except BaseException`); `backend/tests/test_pob_engine.py` (`test_unexpected_spawn_exception_cleans_up_and_triggers_backoff`) | 1 Architecture + 3 Test |
 | No exit-code masking (`\|\| true`, `\|\| :`, unguarded pipes) and mandatory `-rs` skip summaries in all workflows | `scripts/fitness_checks.py` (`F11_ci_no_exit_masking` across `.github/workflows/*.yml`); `tests/ci/test_fitness_mutation.py` | 2 CI |
 | Tracked-files-only reference inventory with valid hostnames | `scripts/gen_reference.py` (`--check`, `DOMAIN_RE`, CRLF normalization); `tests/ci/test_scripts_invariants.py` | 1 Architecture + 3 Test |
@@ -18,6 +18,7 @@ This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in 
 | Acyclic `app.security` and `app.ai` imports with no `app.main`/`app.agent` back-edges | `scripts/fitness_checks.py` (`F09_acyclic_security_ai`) | 2 CI |
 | Monotonic diagnostic and escape-hatch debt ratchet | `scripts/check_diagnostic_ratchet.py --check`; `policy/diagnostic-baseline.json`; `scripts/fitness_checks.py` (`F10`) | 2 CI |
 | No unreferenced public exports in `app.ai` or `app.security` | `scripts/fitness_checks.py` (`F12_no_unreferenced_ai_security_exports`); `tests/ci/test_fitness_mutation.py` | 2 CI |
+| Function CCN (`<= 8`), nesting (`<= 3`), code-line (`<= 59`), and positional scalar parameter (`<= 4`) ceilings | `scripts/fitness_checks.py` (`F13_code_shape_and_signature_ceilings`); `tests/ci/test_fitness_mutation.py` | 2 CI |
 | Never open pull requests on upstream `ariftahab/path-of-assistant` | Operator review (external forge policy) | 4 Prose |
 | Keep `backend/data/*.json` unchanged outside explicit manual game-data syncs | Operator review and `git diff upstream-base -- backend/data/` | 4 Prose |
 | Land pull requests manually with zero auto-merge or unapproved releases | Operator authority (single-maintainer branch protection on `main`) | 4 Prose |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import functools
 import json
 import os
 import re
@@ -24,6 +25,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 DEFAULT_UPSTREAM_URL = "https://github.com/ariftahab/path-of-assistant.git"
 ALLOWED_DATA_RE = re.compile(r"^backend/data/[A-Za-z0-9._-]+\.json$")
 TMP_REF = "refs/remotes/poa-data-sync/source"
+_LOCK_POLL_INTERVAL_S = 0.02
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +33,13 @@ class SyncOptions:
     dry_run: bool = False
     allow_dirty: bool = False
     update_reference: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _SyncLockBackend:
+    try_acquire: Callable[[BinaryIO], None]
+    release: Callable[[BinaryIO], None]
+    transient_codes: tuple[int, ...] = ()
 
 
 def _git_bin() -> str:
@@ -49,13 +58,42 @@ def _git(root: Path, args: list[str], *, check: bool = True) -> subprocess.Compl
     )
 
 
-def _git_bytes(root: Path, args: list[str]) -> bytes:
+def _git_batch_blobs(root: Path, candidates: list[str]) -> dict[str, bytes]:
+    stdin_payload = "".join(f"{TMP_REF}:{rel}\n" for rel in candidates).encode("utf-8")
     proc = subprocess.run(
-        [_git_bin(), "-C", str(root), *args],
+        [_git_bin(), "-C", str(root), "cat-file", "--batch"],
+        input=stdin_payload,
         capture_output=True,
         check=True,
     )
-    return proc.stdout
+    return _decode_cat_file_output(proc.stdout, candidates)
+
+
+def _parse_cat_blob_len(header_line: bytes, rel: str) -> int:
+    tokens = header_line.decode("utf-8", errors="replace").split()
+    if len(tokens) < 3 or tokens[1] != "blob":
+        raise RuntimeError(f"Unexpected git cat-file object header for {rel}: {tokens!r}")
+    return int(tokens[2])
+
+
+def _read_cat_blob(raw_stream: bytes, cursor: int, rel: str) -> tuple[bytes, int]:
+    header_end = raw_stream.find(b"\n", cursor)
+    if header_end < 0:
+        raise RuntimeError(f"Truncated git cat-file header for {rel}")
+    blob_len = _parse_cat_blob_len(raw_stream[cursor:header_end], rel)
+    start = header_end + 1
+    end = start + blob_len
+    if end > len(raw_stream):
+        raise RuntimeError(f"Truncated git cat-file payload for {rel}")
+    return raw_stream[start:end], end + int(raw_stream[end : end + 1] == b"\n")
+
+
+def _decode_cat_file_output(raw_stream: bytes, candidates: list[str]) -> dict[str, bytes]:
+    blobs: dict[str, bytes] = {}
+    cursor = 0
+    for rel in candidates:
+        blobs[rel], cursor = _read_cat_blob(raw_stream, cursor, rel)
+    return blobs
 
 
 def _is_protected_path(rel_path: str, root: Path = ROOT) -> bool:
@@ -93,23 +131,55 @@ def _safe_data_dest(root: Path, rel: str) -> Path:
     return dest
 
 
+def _try_lock_step(
+    acquire_fn: Callable[[], None],
+    retry_errnos: tuple[int, ...],
+) -> bool:
+    try:
+        acquire_fn()
+        return True
+    except OSError as exc:
+        if retry_errnos and exc.errno not in retry_errnos:
+            raise
+        return False
+
+
 def _wait_for_lock(
     acquire_fn: Callable[[], None],
     lock_path: Path,
     timeout_s: float,
     retry_errnos: tuple[int, ...],
 ) -> None:
-    deadline = time.monotonic() + timeout_s
-    while True:
-        try:
-            acquire_fn()
-            return
-        except OSError as exc:
-            if retry_errnos and exc.errno not in retry_errnos:
-                raise
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
-            time.sleep(0.02)
+    stop_at = time.monotonic() + max(0.0, timeout_s)
+    while not _try_lock_step(acquire_fn, retry_errnos):
+        if time.monotonic() >= stop_at:
+            raise TimeoutError(f"Timed out waiting for lock: {lock_path}")
+        time.sleep(_LOCK_POLL_INTERVAL_S)
+
+
+@contextmanager
+def _hold_backend_lock(
+    backend: _SyncLockBackend,
+    handle: BinaryIO,
+    lock_path: Path,
+    timeout_s: float,
+) -> Generator[None]:
+    _wait_for_lock(lambda: backend.try_acquire(handle), lock_path, timeout_s, backend.transient_codes)
+    try:
+        yield
+    finally:
+        backend.release(handle)
+
+
+def _prime_single_byte_lockfile(handle: BinaryIO) -> None:
+    fd = handle.fileno()
+    if os.fstat(fd).st_size != 0:
+        return
+    try:
+        os.write(fd, b"\0")
+    except PermissionError as exc:
+        if exc.errno not in (None, errno.EACCES):
+            raise
 
 
 @contextmanager
@@ -121,46 +191,34 @@ def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generat
     except ImportError as exc:
         raise RuntimeError("win32 file lock requires Windows") from exc
 
-    fh.seek(0, os.SEEK_END)
-    if fh.tell() == 0:
-        fh.write(b"\0")
-        fh.flush()
-
-    def _acquire() -> None:
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-
-    _wait_for_lock(_acquire, lock_path, timeout_s, ())
-    try:
+    _prime_single_byte_lockfile(fh)
+    backend = _SyncLockBackend(
+        try_acquire=lambda h: (h.seek(0), msvcrt.locking(h.fileno(), msvcrt.LK_NBLCK, 1))[1],
+        release=lambda h: (h.seek(0), msvcrt.locking(h.fileno(), msvcrt.LK_UNLCK, 1))[1],
+    )
+    with _hold_backend_lock(backend, fh, lock_path, timeout_s):
         yield
-    finally:
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextmanager
 def _posix_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generator[None]:
     import fcntl
 
-    _wait_for_lock(
-        lambda: fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB),
-        lock_path,
-        timeout_s,
-        (errno.EACCES, errno.EAGAIN),
+    backend = _SyncLockBackend(
+        try_acquire=lambda h: fcntl.flock(h.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB),
+        release=lambda h: fcntl.flock(h.fileno(), fcntl.LOCK_UN),
+        transient_codes=(errno.EACCES, errno.EAGAIN),
     )
-    try:
+    with _hold_backend_lock(backend, fh, lock_path, timeout_s):
         yield
-    finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager
 def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as fh:
-        locker = _win32_file_lock if sys.platform == "win32" else _posix_file_lock
-        with locker(fh, lock_path, timeout_s):
-            yield
+    strategy = _win32_file_lock if sys.platform == "win32" else _posix_file_lock
+    with lock_path.open("a+b") as handle, strategy(handle, lock_path, timeout_s):
+        yield
 
 
 def _sync_lock_path(root: Path) -> Path:
@@ -183,13 +241,16 @@ def _safe_data_dir_for_cleanup(root: Path) -> Path | None:
     return data_dir
 
 
+def _unlink_stale_temp(candidate: Path) -> None:
+    if not candidate.is_symlink() and candidate.is_file():
+        candidate.unlink(missing_ok=True)
+
+
 def _cleanup_stale_sync_temps(root: Path) -> None:
     data_dir = _safe_data_dir_for_cleanup(root)
     if data_dir is None:
         return
-    for candidate in data_dir.glob(".poa_sync_*.tmp"):
-        if not candidate.is_symlink() and candidate.is_file():
-            candidate.unlink(missing_ok=True)
+    list(map(_unlink_stale_temp, data_dir.glob(".poa_sync_*.tmp")))
 
 
 def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
@@ -207,7 +268,7 @@ def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
         if sys.platform != "win32":
             os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, dest)
-    except BaseException:
+    except (OSError, ValueError, TypeError, KeyboardInterrupt, SystemExit):
         tmp_path.unlink(missing_ok=True)
         raise
     return dest
@@ -238,22 +299,39 @@ def _fetch_valid_candidates(root: Path) -> list[str]:
     return candidates
 
 
+def _read_dest_bytes(root: Path, rel: str) -> tuple[str, bytes | None]:
+    dest = _safe_data_dest(root, rel)
+    return rel, (dest.read_bytes() if dest.is_file() else None)
+
+
+def _write_changed_pair(root: Path, item: tuple[str, bytes]) -> Path:
+    return _atomic_write_data_file(root, item[0], item[1])
+
+
+def _validate_upstream_json(rel: str, src_bytes: bytes) -> None:
+    try:
+        json.loads(src_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
+
+
 def _sync_candidates(root: Path, candidates: list[str], *, dry_run: bool) -> tuple[list[str], list[str]]:
+    upstream_blobs = _git_batch_blobs(root, candidates)
+    for rel in candidates:
+        _validate_upstream_json(rel, upstream_blobs[rel])
+    existing = dict(map(functools.partial(_read_dest_bytes, root), candidates))
     changed: list[str] = []
     unchanged: list[str] = []
+    writes: list[tuple[str, bytes]] = []
     for rel in candidates:
-        src_bytes = _git_bytes(root, ["show", f"{TMP_REF}:{rel}"])
-        try:
-            json.loads(src_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise RuntimeError(f"Invalid JSON in upstream {rel}: {exc}") from exc
-        dest = _safe_data_dest(root, rel)
-        if dest.is_file() and dest.read_bytes() == src_bytes:
+        src_bytes = upstream_blobs[rel]
+        if existing.get(rel) == src_bytes:
             unchanged.append(rel)
             continue
         changed.append(rel)
-        if not dry_run:
-            _atomic_write_data_file(root, rel, src_bytes)
+        writes.append((rel, src_bytes))
+    if not dry_run and writes:
+        list(map(functools.partial(_write_changed_pair, root), writes))
     return changed, unchanged
 
 

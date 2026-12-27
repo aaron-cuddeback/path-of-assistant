@@ -429,9 +429,7 @@ def test_fitness_checks_in_process_exec_ast_edge_cases(
         ("imp_only.py", "import importlib\nimportlib.import_module('os')\n", 1),
     ]
     for name, code, min_hits in snippets:
-        p = tmp_path / name
-        p.write_text(code, encoding="utf-8")
-        hits = fc._count_exec_call_sites(p, code)
+        hits = fc._count_exec_call_sites(tmp_path / name, code)
         assert len(hits) >= min_hits, f"{name}: {hits}"
 
     (tmp_path / "backend" / "app").mkdir(parents=True)
