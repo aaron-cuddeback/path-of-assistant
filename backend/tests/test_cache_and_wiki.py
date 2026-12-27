@@ -221,7 +221,8 @@ def test_client_log_discovery_parsing_and_rotation(monkeypatch: pytest.MonkeyPat
     client_txt = poe_logs / "Client.txt"
     client_txt.write_text("", encoding="utf-8")
 
-    vdf_text = f'"libraryfolders" {{ "0" {{ "path" "{ext_lib}" }} }}'
+    ext_lib_vdf = str(ext_lib).replace("\\", "\\\\")
+    vdf_text = f'"libraryfolders" {{ "0" {{ "path" "{ext_lib_vdf}" }} }}'
     (steamapps / "libraryfolders.vdf").write_text(vdf_text, encoding="utf-8")
     monkeypatch.setattr(client_log_mod.Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.delenv("POE2_CLIENT_TXT", raising=False)
@@ -262,7 +263,7 @@ def test_client_log_discovery_parsing_and_rotation(monkeypatch: pytest.MonkeyPat
     assert len(watcher.state.recent_zones) == 1
 
     # File truncation / rotation resets _offset
-    client_txt.write_text("short\n", encoding="utf-8")
+    client_txt.write_bytes(b"short\n")
     watcher.poll()
     assert watcher._offset == len(b"short\n")
 
@@ -429,6 +430,9 @@ def test_pob_sandbox_linux_mounts_and_windows_job_unit_paths(
             mount_calls.append(("umount2", dst, flags))
             return 0
 
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox_mod, "_preserved_mount_flags", lambda _p: 0)
+    monkeypatch.setattr(sandbox_mod, "_pick_stage_parent", lambda _m: tmp_path)
     monkeypatch.setattr(sandbox_mod, "_load_linux_mount_libc", lambda: _FakeLibc())
     mask_dir = tmp_path / "fake_home"
     ro_sub = mask_dir / "ro"
@@ -501,7 +505,8 @@ def test_worker_luajit_discovery_and_path_containment(
     monkeypatch.setenv("POB2_LUAJIT_LIB", str(fake_dll))
     assert worker_mod._find_env_luajit() == str(fake_dll)
 
-    assert worker_mod._ascii_path(Path("/tmp/plain_ascii")) == "/tmp/plain_ascii"
+    plain = Path("/tmp/plain_ascii")
+    assert worker_mod._ascii_path(plain) == str(plain)
     assert worker_mod._ascii_path(Path("/tmp/türkçe_yol")) is None
 
 

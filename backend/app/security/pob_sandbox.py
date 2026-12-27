@@ -367,6 +367,8 @@ def _verify_linux_sandbox(linux_fs_isolated: bool) -> None:
 
 
 def _verify_macos_sandbox() -> None:
+    if sys.platform == "win32":
+        return
     import resource
 
     soft_cpu, _hard_cpu = resource.getrlimit(resource.RLIMIT_CPU)
