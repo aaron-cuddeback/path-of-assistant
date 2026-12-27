@@ -1,31 +1,23 @@
 import type {
   AttachedBuildElement,
   CharacterMemory,
-  ChatComparison,
+  MobalyticsBuild,
   ParsedPoEItem,
-  PassivePlan,
   SessionSummary,
-  SourceCitation,
-  StoredMessage,
 } from "@/lib/api";
+import type { ChatUIMessage } from "@/lib/chatWorkbenchReducer";
 import type { useI18n } from "@/lib/i18n";
 import { serverText, statLabel } from "@/lib/translate";
 
-export type TranslateFn = ReturnType<typeof useI18n>["t"];
+export {
+  type ChatUIMessage as UIMessage,
+  EMPTY_CHARACTER_MEMORY as EMPTY_MEMORY,
+  CHAT_MESSAGE_WINDOW_SIZE as MESSAGE_WINDOW_SIZE,
+  normalizeChatEnvTitle as normalizeEnvTitle,
+  storedMessageToChatUIMessage as toUIMessage,
+} from "@/lib/chatWorkbenchReducer";
 
-export interface UIMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  attachedElements?: AttachedBuildElement[];
-  images?: string[];
-  statuses?: string[];
-  sources?: SourceCitation[];
-  comparisons?: ChatComparison[];
-  passivePlan?: PassivePlan | null;
-  isStreaming?: boolean;
-  error?: string;
-}
+export type TranslateFn = ReturnType<typeof useI18n>["t"];
 
 export type WorkspaceTab = "equipment" | "skills" | "tree";
 
@@ -43,16 +35,6 @@ interface RarityTheme {
   badge: string;
 }
 
-export const EMPTY_MEMORY: CharacterMemory = {
-  class_name: "",
-  ascendancy: "",
-  level_or_stage: "",
-  main_skills: [],
-  equipped_items: [],
-  passive_nodes: [],
-  notes: "",
-};
-
 export const MIN_CHAT_WIDTH = 380;
 export const DEFAULT_CHAT_WIDTH = 430;
 const ABSOLUTE_MAX_CHAT_WIDTH = 620;
@@ -60,10 +42,6 @@ const MIN_BUILD_STAGE_WIDTH = 560;
 const SIDEBAR_WIDTH = 240;
 const RESIZE_HANDLE_WIDTH = 6;
 
-// Rendering every message in a long session at once (hundreds of turns)
-// makes the whole app jank. Only render the most recent window, and grow
-// it as the user scrolls up toward older history.
-export const MESSAGE_WINDOW_SIZE = 60;
 export const NO_PASSIVES: string[] = [];
 export const MAX_ATTACHED_IMAGES = 4;
 export const MAX_IMAGE_DATA_URL_CHARS = 12_000_000;
@@ -133,29 +111,8 @@ const POB_SHARE_CODE_RE = /^eN[\w+/=-]{300,}$/;
 const ITEM_CHUNK_SPLIT_RE = /(?=(?:^|\n)(?:Item Class|Eşya Sınıfı):)/;
 const NEW_CHAT_SUFFIX_RE = / — New Chat$/;
 
-function orEmpty<T>(items: T[] | undefined): T[] {
-  return items ? items : [];
-}
-
 function optionalText(value: string): string | undefined {
   return value ? value : undefined;
-}
-
-export function normalizeEnvTitle(envTitle?: string): string {
-  if (envTitle && envTitle !== "Genel / Serbest") return envTitle;
-  return "General";
-}
-
-export function toUIMessage(m: StoredMessage): UIMessage {
-  return {
-    id: m.id,
-    role: m.role,
-    content: m.content,
-    sources: orEmpty(m.sources),
-    comparisons: orEmpty(m.comparisons),
-    passivePlan: m.passive_plan,
-    statuses: orEmpty(m.statuses),
-  };
 }
 
 /** A message that is nothing but a build link or a PoB2 share code: it is imported, not asked about. */
@@ -332,4 +289,58 @@ export function computeMaxChatWidth(sidebarOpen: boolean): number {
     MIN_CHAT_WIDTH,
     Math.min(ABSOLUTE_MAX_CHAT_WIDTH, byRemainingStage)
   );
+}
+
+export function resolveComposerPlaceholder(
+  imageCount: number,
+  elementCount: number,
+  buildStageOpen: boolean,
+  t: TranslateFn
+): string {
+  if (imageCount > 0) return t("chat.ph_images");
+  if (elementCount > 0) return t("chat.ph_items");
+  return buildStageOpen ? t("chat.ph_build") : t("chat.ph_default");
+}
+
+function localizationClassLabel(m: CharacterMemory | undefined): string {
+  return m?.ascendancy || m?.class_name || "";
+}
+
+function activeVariantKeystones(loadedBuild: MobalyticsBuild | null, variantIdx: number) {
+  const variant = loadedBuild?.variants?.[variantIdx] || loadedBuild?.variants?.[0];
+  return variant?.passives?.keystones ?? [];
+}
+
+function localChangeNames(loadedBuild: MobalyticsBuild | null): string[] {
+  return (loadedBuild?.local_changes ?? []).flatMap((c) => [c.item, c.replaced ?? ""]);
+}
+
+function elementMods(el: AttachedBuildElement): string[] {
+  return (el.data?.parsed as ParsedPoEItem | undefined)?.mods ?? [];
+}
+
+export function buildLocalizationInputs(
+  activeMemory: CharacterMemory,
+  sessions: SessionSummary[],
+  loadedBuild: MobalyticsBuild | null,
+  activeVariantIdx: number,
+  attachedElements: AttachedBuildElement[],
+  visibleMessages: ChatUIMessage[]
+): { names: string[]; stats: string[] } {
+  const keystones = activeVariantKeystones(loadedBuild, activeVariantIdx);
+  const pasted = [...attachedElements, ...visibleMessages.flatMap((m) => m.attachedElements ?? [])];
+  const classLabels = [activeMemory, ...sessions.map((s) => s.character_memory)].map(localizationClassLabel);
+  return {
+    names: [
+      "Ranger",
+      "Arcane Archery",
+      ...classLabels,
+      ...keystones.map((k) => k.name),
+      loadedBuild?.main_skill ?? "",
+      loadedBuild?.auto_main_skill?.selected ?? "",
+      ...localChangeNames(loadedBuild),
+      ...pasted.flatMap((el) => [el.name, ...el.subtitle.split(" • ")]),
+    ],
+    stats: [...keystones.flatMap((k) => k.stats ?? []), ...pasted.flatMap(elementMods)],
+  };
 }

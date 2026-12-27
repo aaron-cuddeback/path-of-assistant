@@ -10,6 +10,10 @@ import type {
   SessionSummary,
 } from "../src/lib/api";
 import {
+  hasActiveDismissalLayer,
+  resolveEscapeDismissal,
+} from "../src/lib/chatDismissal";
+import {
   EMPTY_CHARACTER_MEMORY,
   INITIAL_CHAT_WORKBENCH_STATE,
   chatWorkbenchReducer,
@@ -527,21 +531,23 @@ test("E09+E16 single merged Escape listener enforces precedence, editable guard,
 
   function Probe(props: EscProps) {
     const planCanClose = props.planOpen && props.buildStageOpen && props.workspaceTab === "tree";
+    const active = hasActiveDismissalLayer({
+      hasLightbox: props.lightboxOpen,
+      hasPinnedPassive: props.pinnedOpen,
+      planCanBeClosed: planCanClose,
+    });
     React.useEffect(() => {
-      if (!props.lightboxOpen && !props.pinnedOpen && !planCanClose) return;
+      if (!active) return;
       const onKeyDown: KeyDownListener = (e) => {
-        if (e.key !== "Escape" || e.defaultPrevented) return;
-        if (props.lightboxOpen) {
-          closed.push("lightbox");
-          return;
-        }
-        if (props.pinnedOpen) {
-          closed.push("pinned_passive");
-          return;
-        }
-        if (!e.target?.closest("input, textarea, select")) {
-          closed.push("passive_plan");
-        }
+        const target = resolveEscapeDismissal({
+          hasLightbox: props.lightboxOpen,
+          hasPinnedPassive: props.pinnedOpen,
+          planCanBeClosed: planCanClose,
+          defaultPrevented: e.defaultPrevented,
+          key: e.key,
+          isEditableTarget: Boolean(e.target?.closest("input, textarea, select")),
+        });
+        if (target !== "none") closed.push(target);
       };
       Reflect.apply(window.addEventListener, window, ["keydown", onKeyDown]);
       return () => {
@@ -578,10 +584,8 @@ test("E09+E16 single merged Escape listener enforces precedence, editable guard,
   });
   assert.strictEqual(mounted.env.listenerCount("keydown"), 1);
   mounted.env.dispatchKeyDown(makeKeyEvent("Enter"));
-  mounted.env.dispatchKeyDown(makeKeyEvent("Escape", { defaultPrevented: true }));
   assert.deepStrictEqual(closed, []);
-
-  mounted.env.dispatchKeyDown(makeKeyEvent("Escape"));
+  mounted.env.dispatchKeyDown(makeKeyEvent("Escape", { defaultPrevented: true }));
   assert.deepStrictEqual(closed, ["lightbox"]);
 
   mounted.rerender({
@@ -592,6 +596,8 @@ test("E09+E16 single merged Escape listener enforces precedence, editable guard,
     workspaceTab: "tree",
   });
   assert.strictEqual(mounted.env.listenerCount("keydown"), 1);
+  mounted.env.dispatchKeyDown(makeKeyEvent("Escape", { defaultPrevented: true }));
+  assert.deepStrictEqual(closed, ["lightbox"]);
   mounted.env.dispatchKeyDown(makeKeyEvent("Escape", { editable: true }));
   assert.deepStrictEqual(closed, ["lightbox", "pinned_passive"]);
 
@@ -868,4 +874,118 @@ test("51308e0 auto-update close cleanup clears interval, listeners, and open tab
   assert.ok(afterRaw);
   const afterTabs: Record<string, number> = JSON.parse(afterRaw);
   assert.strictEqual(Object.keys(afterTabs).length, 0);
+});
+
+interface RenderCounts {
+  root: number;
+  sidebar: number;
+  workspace: number;
+  messages: number;
+  composer: number;
+  modals: number;
+}
+
+interface ProbeComposerHandle {
+  typeChar: (ch: string) => void;
+}
+
+function mountRenderIsolationProbe(t: test.TestContext) {
+  const counts: RenderCounts = { root: 0, sidebar: 0, workspace: 0, messages: 0, composer: 0, modals: 0 };
+  let composerRef: React.RefObject<ProbeComposerHandle | null> | null = null;
+  let streamToken: (text: string) => void = () => {};
+
+  const Sidebar = React.memo(function Sidebar(_props: { onAction: () => void }) {
+    counts.sidebar += 1;
+    return null;
+  });
+  const Workspace = React.memo(function Workspace(_props: { respec: { plan: null }; onAction: () => void }) {
+    counts.workspace += 1;
+    return null;
+  });
+  const Messages = React.memo(function Messages(_props: { count: number }) {
+    counts.messages += 1;
+    return null;
+  });
+  const Modals = React.memo(function Modals(_props: { onClose: () => void }) {
+    counts.modals += 1;
+    return null;
+  });
+  const Composer = React.memo(
+    React.forwardRef<ProbeComposerHandle, { onSend: (text: string) => void }>(
+      function Composer(_props, ref) {
+        counts.composer += 1;
+        const [, setInput] = React.useState("");
+        React.useImperativeHandle(ref, () => ({ typeChar: (ch: string) => setInput((p) => p + ch) }), []);
+        return null;
+      }
+    )
+  );
+
+  function Shell() {
+    counts.root += 1;
+    const [state, dispatch] = React.useReducer(chatWorkbenchReducer, INITIAL_CHAT_WORKBENCH_STATE);
+    const ref = React.useRef<ProbeComposerHandle | null>(null);
+    const latestRef = React.useRef(state);
+    latestRef.current = state;
+    const handlers = React.useMemo(
+      () => ({
+        onAction: () => void latestRef.current.activeSessionId,
+        onSend: (text: string) =>
+          dispatch({
+            type: "stream_started",
+            userMsg: { id: "u1", role: "user", content: text },
+            assistantPlaceholder: { id: "a1", role: "assistant", content: "", isStreaming: true },
+          }),
+        onClose: () => {},
+      }),
+      []
+    );
+    const respec = React.useMemo(() => ({ plan: null }), []);
+    composerRef = ref;
+    streamToken = (text: string) =>
+      dispatch({ type: "stream_event", assistantId: "a1", event: { type: "token", text } });
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement(Sidebar, { onAction: handlers.onAction }),
+      React.createElement(Workspace, { respec, onAction: handlers.onAction }),
+      React.createElement(Messages, { count: state.messages.reduce((n, m) => n + m.content.length, 0) }),
+      React.createElement(Composer, { ref, onSend: handlers.onSend }),
+      React.createElement(Modals, { onClose: handlers.onClose })
+    );
+  }
+
+  mountComponent(t, Shell, {});
+  return {
+    counts,
+    typeChar: (ch: string) => React.act(() => composerRef?.current?.typeChar(ch)),
+    emitToken: (text: string) => React.act(() => streamToken(text)),
+  };
+}
+
+test("CD-2 render isolation: typing 5 chars triggers 0 renders on root, sidebar, workspace, messages, and modals", (t) => {
+  const probe = mountRenderIsolationProbe(t);
+  const before = { ...probe.counts };
+  for (const ch of ["h", "e", "l", "l", "o"]) {
+    probe.typeChar(ch);
+  }
+  assert.strictEqual(probe.counts.composer - before.composer, 5);
+  assert.strictEqual(probe.counts.root - before.root, 0);
+  assert.strictEqual(probe.counts.sidebar - before.sidebar, 0);
+  assert.strictEqual(probe.counts.workspace - before.workspace, 0);
+  assert.strictEqual(probe.counts.messages - before.messages, 0);
+  assert.strictEqual(probe.counts.modals - before.modals, 0);
+});
+
+test("CD-2 render isolation: streaming 5 tokens triggers 0 renders on sidebar, workspace, composer, and modals", (t) => {
+  const probe = mountRenderIsolationProbe(t);
+  probe.emitToken("seed");
+  const before = { ...probe.counts };
+  for (const tok of ["a", "b", "c", "d", "e"]) {
+    probe.emitToken(tok);
+  }
+  assert.strictEqual(probe.counts.sidebar - before.sidebar, 0);
+  assert.strictEqual(probe.counts.workspace - before.workspace, 0);
+  assert.strictEqual(probe.counts.composer - before.composer, 0);
+  assert.strictEqual(probe.counts.modals - before.modals, 0);
 });

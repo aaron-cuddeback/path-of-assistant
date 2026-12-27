@@ -1,6 +1,6 @@
 "use client";
 
-import type { MouseEvent } from "react";
+import React, { useCallback, useState, type MouseEvent } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -21,10 +21,8 @@ import {
 
 export interface ChatInterfaceSidebarProps {
   envGroups: EnvGroup[];
-  collapsedEnvs: Record<string, boolean>;
   activeEnvKey: string;
   activeSessionId: string | null;
-  onToggleEnv: (envKey: string) => void;
   onNewSession: (envKey: string, envTitle: string) => void;
   onLoadSession: (sessionId: string) => void;
   onDeleteSession: (e: MouseEvent, sessionId: string) => void;
@@ -227,7 +225,12 @@ function SidebarHeader({
   );
 }
 
-function SidebarContent(props: ChatInterfaceSidebarProps) {
+interface SidebarContentProps extends ChatInterfaceSidebarProps {
+  collapsedEnvs: Record<string, boolean>;
+  onToggleEnv: (envKey: string) => void;
+}
+
+function SidebarContent(props: SidebarContentProps) {
   if (props.envGroups.length === 0) {
     return (
       <div className="px-2 py-6 text-center text-xs text-[#7c6a66]">
@@ -252,13 +255,27 @@ function SidebarContent(props: ChatInterfaceSidebarProps) {
   ));
 }
 
-export default function ChatInterfaceSidebar(props: ChatInterfaceSidebarProps) {
+function ChatInterfaceSidebar(props: ChatInterfaceSidebarProps) {
+  const [collapsedEnvs, setCollapsedEnvs] = useState<Record<string, boolean>>({});
+  const handleToggleEnv = useCallback((envKey: string) => {
+    setCollapsedEnvs((prev) => ({
+      ...prev,
+      [envKey]: !prev[envKey],
+    }));
+  }, []);
+
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-[#2a1618] bg-[#080506]/95">
       <SidebarHeader onNewSession={props.onNewSession} t={props.t} />
       <div className="flex-1 space-y-2.5 overflow-y-auto p-2">
-        <SidebarContent {...props} />
+        <SidebarContent
+          {...props}
+          collapsedEnvs={collapsedEnvs}
+          onToggleEnv={handleToggleEnv}
+        />
       </div>
     </aside>
   );
 }
+
+export default React.memo(ChatInterfaceSidebar);

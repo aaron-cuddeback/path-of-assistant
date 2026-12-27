@@ -1,11 +1,11 @@
 "use client";
 
-import type {
-  DragEvent,
-  FormEvent,
-  ReactNode,
-  RefObject,
-  WheelEvent as ReactWheelEvent,
+import React, {
+  type DragEvent,
+  type FormEvent,
+  type ReactNode,
+  type RefObject,
+  type WheelEvent as ReactWheelEvent,
 } from "react";
 import {
   BookOpen,
@@ -45,6 +45,7 @@ import MarkdownRenderer from "./MarkdownRenderer";
 import { PassivePlanSummary } from "./PassiveRespecPanel";
 import ChatInterfaceComposer, {
   type ChatInterfaceComposerProps,
+  type ComposerHandle,
 } from "./_ChatInterfaceComposer";
 import {
   type TranslateFn,
@@ -76,6 +77,7 @@ export interface ChatInterfacePaneProps {
   updateBadge: UpdateBadgeState;
   messagesContainerRef: RefObject<HTMLDivElement | null>;
   bottomRef: RefObject<HTMLDivElement | null>;
+  composerRef: RefObject<ComposerHandle | null>;
   totalMessages: number;
   visibleCount: number;
   visibleMessages: UIMessage[];
@@ -1005,7 +1007,7 @@ function ChatMessageList(props: ChatInterfacePaneProps) {
   );
 }
 
-export default function ChatInterfacePane(props: ChatInterfacePaneProps) {
+function ChatInterfacePane(props: ChatInterfacePaneProps) {
   const style = props.buildStageOpen ? { width: `${props.chatWidth}px` } : undefined;
   return (
     <aside
@@ -1017,7 +1019,9 @@ export default function ChatInterfacePane(props: ChatInterfacePaneProps) {
     >
       <ChatPaneHeader {...props} />
       <ChatMessageList {...props} />
-      <ChatInterfaceComposer {...props.composer} />
+      <ChatInterfaceComposer ref={props.composerRef} {...props.composer} />
     </aside>
   );
 }
+
+export default React.memo(ChatInterfacePane);

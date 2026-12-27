@@ -1,5 +1,6 @@
 "use client";
 
+import React from "react";
 import { X } from "lucide-react";
 import type {
   CharacterMemory,
@@ -65,7 +66,7 @@ function ImageLightbox({ imageSrc, onClose, t }: ImageLightboxProps) {
   );
 }
 
-export default function ChatInterfaceModals({
+function ChatInterfaceModals({
   itemModalOpen,
   onCloseItemModal,
   onInsertItem,
@@ -119,3 +120,5 @@ export default function ChatInterfaceModals({
     </>
   );
 }
+
+export default React.memo(ChatInterfaceModals);

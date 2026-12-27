@@ -1,6 +1,6 @@
 "use client";
 
-import type { FormEvent, ReactNode } from "react";
+import React, { useCallback, useState, type FormEvent, type ReactNode } from "react";
 import {
   BookmarkCheck,
   ExternalLink,
@@ -59,6 +59,11 @@ type RawResistanceRow = [
   string,
 ];
 
+interface LocalChangesToggleState {
+  showLocalChanges: boolean;
+  onToggleLocalChanges: () => void;
+}
+
 export interface ChatInterfaceWorkspaceProps {
   mobaUrl: string;
   mobaLoading: boolean;
@@ -72,7 +77,6 @@ export interface ChatInterfaceWorkspaceProps {
   activeVariant: MobalyticsVariant | null;
   activeVariantIdx: number;
   loadedBuild: MobalyticsBuild | null;
-  showLocalChanges: boolean;
   undoingLocal: boolean;
   zoneChip: ReactNode;
   passiveRespec: PassiveRespecState;
@@ -96,7 +100,6 @@ export interface ChatInterfaceWorkspaceProps {
   onSelectVariant: (idx: number) => void;
   onSelectElement: (el: AttachedBuildElement) => void;
   onClearPassiveHighlight: () => void;
-  onToggleLocalChanges: () => void;
   onUndoLocalChanges: () => void;
   locName: (name: string) => string;
   locStat: (stat: string) => string;
@@ -1230,7 +1233,11 @@ function BuildTabPanel({
   );
 }
 
-function WorkspaceBuildContent(props: ChatInterfaceWorkspaceProps) {
+interface WorkspaceBodyProps extends ChatInterfaceWorkspaceProps {
+  localChanges: LocalChangesToggleState;
+}
+
+function WorkspaceBuildContent(props: WorkspaceBodyProps) {
   const { loadedBuild, activeVariant } = props;
   if (!loadedBuild || !activeVariant) {
     return <EmptyWorkspace onOpenTree={() => props.onSelectTab("tree")} t={props.t} />;
@@ -1244,9 +1251,9 @@ function WorkspaceBuildContent(props: ChatInterfaceWorkspaceProps) {
           loadedBuild={loadedBuild}
           stats={stats}
           activeVariant={activeVariant}
-          showLocalChanges={props.showLocalChanges}
+          showLocalChanges={props.localChanges.showLocalChanges}
           undoingLocal={props.undoingLocal}
-          onToggleLocalChanges={props.onToggleLocalChanges}
+          onToggleLocalChanges={props.localChanges.onToggleLocalChanges}
           onUndoLocalChanges={props.onUndoLocalChanges}
           locName={props.locName}
           locStat={props.locStat}
@@ -1266,7 +1273,7 @@ function WorkspaceBuildContent(props: ChatInterfaceWorkspaceProps) {
   );
 }
 
-function WorkspaceBody(props: ChatInterfaceWorkspaceProps) {
+function WorkspaceBody(props: WorkspaceBodyProps) {
   if (props.workspaceTab === "tree") {
     return (
       <TreeTabContent
@@ -1289,7 +1296,12 @@ function WorkspaceBody(props: ChatInterfaceWorkspaceProps) {
   return <WorkspaceBuildContent {...props} />;
 }
 
-export default function ChatInterfaceWorkspace(props: ChatInterfaceWorkspaceProps) {
+function ChatInterfaceWorkspace(props: ChatInterfaceWorkspaceProps) {
+  const [showLocalChanges, setShowLocalChanges] = useState(false);
+  const handleToggleLocalChanges = useCallback(() => {
+    setShowLocalChanges((v) => !v);
+  }, []);
+
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <WorkspaceHeader
@@ -1321,8 +1333,13 @@ export default function ChatInterfaceWorkspace(props: ChatInterfaceWorkspaceProp
         t={props.t}
       />
       <div className="flex-1 overflow-y-auto px-4 py-2">
-        <WorkspaceBody {...props} />
+        <WorkspaceBody
+          {...props}
+          localChanges={{ showLocalChanges, onToggleLocalChanges: handleToggleLocalChanges }}
+        />
       </div>
     </div>
   );
 }
+
+export default React.memo(ChatInterfaceWorkspace);
