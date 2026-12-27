@@ -463,10 +463,14 @@ _OS_FROM_OR_AS_RE = re.compile(
 )
 
 
+def _has_backslash_continuation(text: str) -> bool:
+    return "\\\n" in text or "\\\r\n" in text
+
+
 def _may_use_os_exec(text: str) -> bool:
     if _OS_EXEC_PREFILTER_RE.search(text) is None:
         return False
-    if _OS_FROM_OR_AS_RE.search(text) is not None or _DYN_DISPATCH_RE.search(text) is not None:
+    if _has_backslash_continuation(text) or _OS_FROM_OR_AS_RE.search(text) is not None or _DYN_DISPATCH_RE.search(text) is not None:
         return True
     return _os_aliases_may_exec({"os", "posix", "nt"}, text)
 
@@ -784,7 +788,7 @@ def _collect_top_aliases(tree: ast.Module) -> _ExecAliases:
 
 
 def _top_imports_lack_exec(tree: ast.Module, text: str) -> bool:
-    if _NONTOP_IMPORT_RE.search(text) is not None:
+    if _has_backslash_continuation(text) or _NONTOP_IMPORT_RE.search(text) is not None:
         return False
     aliases = _collect_top_aliases(tree)
     aliases.prune_unused_os(text)

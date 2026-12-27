@@ -1279,3 +1279,48 @@ def test_f13_regression_signature_comments_multiline_and_strings(
         (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
         err = fc._check_f13_code_shape_and_signature_ceilings(repo)
         assert err is not None and "5 > ceiling 4 positional parameters" in err, f"{name}: got {err!r}"
+
+
+def test_f03_regression_backslash_continued_imports(
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    samples = (
+        ('def f():\n    from \\\n        subprocess import run\n    run(["id"])\n', "from_subprocess:run"),
+        ('def f():\n    import\\\n subprocess\n    subprocess.run(["id"])\n', "subprocess.run"),
+        ('if True:\\\nimport subprocess\nsubprocess.run(["id"])\n', "subprocess.run"),
+        ('from \\\n    os import system\nsystem("id")\n', "from_os:system"),
+        ('from os \\\n    import system\nsystem("id")\n', "from_os:system"),
+        ('import\\\n os as o\no.system("id")\n', "os.system"),
+    )
+    for src, expected_kind in samples:
+        hits = fc._count_exec_call_sites_text("sample.py", src)
+        assert any(kind == expected_kind for _, kind in hits), f"missed {expected_kind!r} in:\n{src}\ngot {hits}"
+
+
+def test_f13_regression_annotated_pep695_and_backslash_nesting(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    sig_samples = (
+        ("annotated", "def bad(a: Annotated[int, Meta()],\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("paren_ann", "def bad(a: (int),\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("mul_ann", "def bad(a: Foo * Bar, b: int, c: int, d: int, e: int) -> int:\n    return a\n"),
+        ("pep695", "def bad[T: (int, str)](a: int, b: int, c: int, d: int, e: int) -> int:\n    return a\n"),
+    )
+    for name, src in sig_samples:
+        repo = tmp_path / name
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
+        err = fc._check_f13_code_shape_and_signature_ceilings(repo)
+        assert err is not None and "5 > ceiling 4 positional parameters" in err, f"{name}: got {err!r}"
+    nest_repo = tmp_path / "bs_nest"
+    (nest_repo / "scripts").mkdir(parents=True)
+    (nest_repo / "scripts" / "s.py").write_text(
+        "def bad(a, b, c, d):\n    if a:\n        if b:\n            if c:\n                \\\n    if d:\n                    return 1\n    return 0\n",
+        encoding="utf-8",
+    )
+    nest_err = fc._check_f13_code_shape_and_signature_ceilings(nest_repo)
+    assert nest_err is not None and "nesting depth 4" in nest_err, f"got {nest_err!r}"
+

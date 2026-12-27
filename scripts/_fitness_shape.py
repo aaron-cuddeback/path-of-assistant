@@ -364,22 +364,22 @@ def _count_balanced_commas(tail: str) -> int:
         if ch in "#\"'":
             return F13_MAX_POS_PARAMS
         depth += _BRACKET_DELTA.get(ch, 0)
-        if depth == 0 or (depth == 1 and ch in "*="):
+        if depth == 0:
             return commas
         commas += int(ch == "," and depth == 1)
     return F13_MAX_POS_PARAMS
 
 
 def _single_line_sig_commas(first_line: str) -> int | None:
-    if ")" not in first_line or any(ch in first_line for ch in "#\"'"):
+    if first_line.count("(") != 1 or first_line.count(")") != 1 or any(ch in first_line for ch in "#\"'"):
         return None
-    commas = first_line[: first_line.rfind(")") + 1].count(",")
+    commas = first_line[: first_line.find(")") + 1].count(",")
     return commas if commas < F13_MAX_POS_PARAMS else None
 
 
 def _def_param_comma_bound(chunk: str) -> int:
     open_idx = chunk.find("(")
-    if open_idx < 0:
+    if open_idx < 0 or "[" in chunk[:open_idx]:
         return F13_MAX_POS_PARAMS
     nl_idx = chunk.find("\n", open_idx)
     first_line = chunk[open_idx : nl_idx if nl_idx > open_idx else len(chunk)]
@@ -396,6 +396,8 @@ _F13_TERNARY_ELSE_RE = re.compile(r"\belse\b(?!\s*:)")
 
 
 def _chunk_may_exceed_nesting(stripped: str) -> bool:
+    if "\\\n" in stripped or "\\\r\n" in stripped:
+        return True
     if ":" in stripped and _F13_INLINE_SUITE_RE.search(stripped) is not None:
         return True
     ctrl_indents = {len(ln) - len(ln.lstrip()) for ln in stripped.splitlines() if _F13_CTRL_LINE_RE.match(ln)}
