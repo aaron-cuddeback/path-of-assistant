@@ -3,30 +3,10 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Required, TypedDict, TypeGuard
+from typing import TypeGuard
 
-from app.item_parser import HIGHLIGHT_PATTERNS, UNCOUNTED_MOD_PREFIXES, ParsedItem, add_mod_resistances
+from app.item_parser import HIGHLIGHT_PATTERNS, UNCOUNTED_MOD_PREFIXES, add_mod_resistances
 from app.weapon_dps import weapon_dps_from_base
-
-
-class EquippedItemEntry(TypedDict, total=False):
-    name: Required[str]
-    slot: str
-    slot_label: str
-    slug: str
-    item_class: str
-    base_type: str
-    rarity: str
-    is_unique: bool
-    icon_url: str
-    stats: list[str]
-    modifiers: list[str]
-    quality: int
-    sockets: int
-    runes: list[str]
-    rune_mods: list[str]
-    parsed_full: ParsedItem | dict[str, object]
-
 
 POB_STAT_DPS_RE = re.compile(
     r"Total DPS:\s*([\d.]+)\s*\(pDPS\s*([\d.]+)\s*/\s*eDPS\s*([\d.]+)\)",
