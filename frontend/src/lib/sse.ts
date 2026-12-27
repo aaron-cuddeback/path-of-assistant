@@ -9,67 +9,101 @@ export interface SseSubscription {
   close: () => void;
 }
 
+const INITIAL_RETRY_MS = 500;
+const MAX_RETRY_MS = 10000;
+
+function extractFrameData(frame: string): string | null {
+  const dataLines: string[] = [];
+  for (const line of frame.split(/\r?\n/)) {
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
+  }
+  return dataLines.length > 0 ? dataLines.join("\n") : null;
+}
+
+function flushFrames(buffer: string, onData: (rawData: string) => void): string {
+  const frames = buffer.split(/\r?\n\r?\n/);
+  const remainder = frames.pop() ?? "";
+  for (const frame of frames) {
+    const payload = extractFrameData(frame);
+    if (payload !== null) {
+      onData(payload);
+    }
+  }
+  return remainder;
+}
+
+async function consumeEventStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onData: (rawData: string) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (!signal.aborted) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    buffer = flushFrames(buffer, onData);
+  }
+}
+
+function isTerminalAuthStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
 export function connectOverlayEvents(
   url: string,
   onData: (rawData: string) => void,
   onError?: (err: unknown) => void
 ): SseSubscription {
   const controller = new AbortController();
-  let stopped = false;
-  let retryMs = 500;
+  let retryMs = INITIAL_RETRY_MS;
 
-  const loop = async () => {
-    while (!stopped && !controller.signal.aborted) {
-      try {
-        const res = await authFetch(url, {
-          method: "GET",
-          headers: { Accept: "text/event-stream" },
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!res.ok || !res.body) {
-          onError?.(new Error(`SSE HTTP ${res.status}`));
-          if (res.status === 401 || res.status === 403) {
-            return;
-          }
-          throw new Error(`SSE HTTP ${res.status}`);
-        }
-        retryMs = 500;
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (!stopped && !controller.signal.aborted) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split(/\r?\n\r?\n/);
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const dataLines: string[] = [];
-            for (const line of frame.split(/\r?\n/)) {
-              if (line.startsWith("data:")) {
-                dataLines.push(line.slice(5).replace(/^ /, ""));
-              }
-            }
-            if (dataLines.length > 0) {
-              onData(dataLines.join("\n"));
-            }
-          }
-        }
-      } catch (err) {
-        if (stopped || controller.signal.aborted) return;
-        onError?.(err);
+  const scheduleReconnect = () => {
+    const delay = retryMs;
+    retryMs = Math.min(retryMs * 2, MAX_RETRY_MS);
+    setTimeout(() => {
+      if (!controller.signal.aborted) {
+        void connectOnce();
       }
-      if (stopped || controller.signal.aborted) return;
-      await new Promise((resolve) => setTimeout(resolve, retryMs));
-      retryMs = Math.min(retryMs * 2, 10000);
-    }
+    }, delay);
   };
 
-  void loop();
+  const openStreamOnce = async (): Promise<boolean> => {
+    const res = await authFetch(url, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!res.ok || !res.body) {
+      const httpErr = new Error(`SSE HTTP ${res.status}`);
+      onError?.(httpErr);
+      if (isTerminalAuthStatus(res.status)) return false;
+      throw httpErr;
+    }
+    retryMs = INITIAL_RETRY_MS;
+    await consumeEventStream(res.body, controller.signal, onData);
+    return true;
+  };
+
+  const connectOnce = async () => {
+    try {
+      const shouldRetry = await openStreamOnce();
+      if (!shouldRetry) return;
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      onError?.(err);
+    }
+    scheduleReconnect();
+  };
+
+  void connectOnce();
   return {
     close: () => {
-      stopped = true;
       controller.abort();
     },
   };

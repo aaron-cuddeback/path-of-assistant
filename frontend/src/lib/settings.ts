@@ -39,10 +39,14 @@ export interface AppSettings {
   ui_language?: UiLanguage;
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 async function readError(res: Response, fallback: string): Promise<string> {
   try {
-    const body = await res.json();
-    return typeof body?.detail === "string" ? body.detail : fallback;
+    const body: unknown = await res.json();
+    return isObjectRecord(body) && typeof body.detail === "string" ? body.detail : fallback;
   } catch {
     return fallback;
   }
@@ -162,20 +166,22 @@ const OPEN_TABS_KEY = "poa_open_tabs_v1";
 const TAB_STALE_MS = 60_000;
 const TAB_HEARTBEAT_MS = 20_000;
 
+function filterFreshTabs(parsed: Record<string, unknown>, now: number): Record<string, number> {
+  const fresh: Record<string, number> = {};
+  for (const [id, ts] of Object.entries(parsed)) {
+    if (typeof ts === "number" && now - ts < TAB_STALE_MS) {
+      fresh[id] = ts;
+    }
+  }
+  return fresh;
+}
+
 function readOpenTabs(): Record<string, number> {
   try {
     const raw = window.localStorage.getItem(OPEN_TABS_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const now = Date.now();
-    const fresh: Record<string, number> = {};
-    for (const [id, ts] of Object.entries(parsed)) {
-      if (typeof ts === "number" && now - ts < TAB_STALE_MS) {
-        fresh[id] = ts;
-      }
-    }
-    return fresh;
+    const parsed: unknown = JSON.parse(raw);
+    return isObjectRecord(parsed) ? filterFreshTabs(parsed, Date.now()) : {};
   } catch {
     return {};
   }
@@ -185,28 +191,35 @@ function writeOpenTabs(tabs: Record<string, number>): void {
   try {
     window.localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(tabs));
   } catch {
-    // Ignore storage errors (private mode / quota)
+    return;
   }
 }
 
-export function notifyUpdateOnClose(): void {
+function canSendBeacon(): boolean {
+  return typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function";
+}
+
+function notifyUpdateOnClose(): void {
   const url = `${API_BASE}/api/update/on-close`;
+  const useBeacon = canSendBeacon();
   try {
-    if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
-      if (navigator.sendBeacon(url)) return;
-    }
+    if (useBeacon && navigator.sendBeacon(url)) return;
     void authFetch(url, { method: "POST", keepalive: true });
   } catch {
-    // Best-effort during page unload
+    return;
   }
+}
+
+function createTabId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 export function registerAutoUpdateOnClose(): () => void {
   if (typeof window === "undefined") return () => {};
-  const tabId =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const tabId = createTabId();
 
   const touch = () => {
     const tabs = readOpenTabs();
@@ -242,33 +255,64 @@ export function registerAutoUpdateOnClose(): () => void {
   };
 }
 
+const RESTART_INITIAL_DELAY_MS = 1500;
+const RESTART_POLL_INTERVAL_MS = 750;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function readHealthVersion(body: unknown): string | null {
+  if (!isObjectRecord(body)) return null;
+  return typeof body.version === "string" ? body.version : null;
+}
+
+function hasSwitchedVersion(
+  reportedVersion: string | null,
+  previousVersion: string | null,
+  targetVersion: string | null
+): boolean {
+  if (!targetVersion || targetVersion === previousVersion) return false;
+  return reportedVersion === targetVersion;
+}
+
+async function probeHealthReady(
+  previousVersion: string | null,
+  targetVersion: string | null,
+  sawDown: boolean
+): Promise<{ ready: boolean; sawDown: boolean }> {
+  try {
+    const res = await authFetch(`${API_BASE}/api/health`, { cache: "no-store" });
+    if (!res.ok) return { ready: false, sawDown: true };
+    const version = readHealthVersion(await res.json());
+    const ready = sawDown || hasSwitchedVersion(version, previousVersion, targetVersion);
+    return { ready, sawDown };
+  } catch {
+    return { ready: false, sawDown: true };
+  }
+}
+
+async function pollRestartUntil(
+  deadline: number,
+  previousVersion: string | null,
+  targetVersion: string | null,
+  sawDown: boolean
+): Promise<boolean> {
+  if (Date.now() >= deadline) return false;
+  const next = await probeHealthReady(previousVersion, targetVersion, sawDown);
+  if (next.ready) return true;
+  await sleepMs(RESTART_POLL_INTERVAL_MS);
+  return pollRestartUntil(deadline, previousVersion, targetVersion, next.sawDown);
+}
+
 export async function waitForServerRestart(
   previousVersion: string | null,
   targetVersion: string | null,
-  timeoutMs = 90_000,
+  timeoutMs = 90_000
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  let sawDown = false;
-  await new Promise((resolve) => setTimeout(resolve, 1500));
-  while (Date.now() < deadline) {
-    try {
-      const res = await authFetch(`${API_BASE}/api/health`, { cache: "no-store" });
-      if (res.ok) {
-        const body = (await res.json()) as { version?: string };
-        const switchedVersion =
-          Boolean(targetVersion) &&
-          body.version === targetVersion &&
-          targetVersion !== previousVersion;
-        if (sawDown || switchedVersion) return true;
-      } else {
-        sawDown = true;
-      }
-    } catch {
-      sawDown = true;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 750));
-  }
-  return false;
+  await sleepMs(RESTART_INITIAL_DELAY_MS);
+  return pollRestartUntil(deadline, previousVersion, targetVersion, false);
 }
 
 async function saveSettings(patch: Record<string, unknown>): Promise<AppSettings> {

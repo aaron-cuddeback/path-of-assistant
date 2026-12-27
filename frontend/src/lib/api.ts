@@ -376,14 +376,29 @@ export async function getPassiveTreeLayout(
   return res.json();
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+async function readErrorDetail(res: Response, fallback: string): Promise<string> {
+  try {
+    const body: unknown = await res.json();
+    if (isRecord(body) && typeof body.detail === "string" && body.detail.length > 0) {
+      return body.detail;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function localizeGameText(
   lang: string,
   names: string[],
   stats: string[]
 ): Promise<{ names: Record<string, string>; stats: Record<string, string> }> {
-  if (!lang || lang === "en" || (names.length === 0 && stats.length === 0)) {
-    return { names: {}, stats: {} };
-  }
+  if (!lang || lang === "en") return { names: {}, stats: {} };
+  if (names.length === 0 && stats.length === 0) return { names: {}, stats: {} };
   const res = await authFetch(`${API_BASE}/api/i18n/localize`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -404,66 +419,83 @@ export async function getGemDetails(
     body: JSON.stringify({ names, lang }),
   });
   if (!res.ok) return {};
-  const data = (await res.json()) as { gems?: Record<string, GemDetail> };
+  const data: { gems?: Record<string, GemDetail> } = await res.json();
   return data.gems ?? {};
+}
+
+async function postBuildImport(
+  path: string,
+  body: Record<string, unknown>,
+  fallbackPrefix: string
+): Promise<MobalyticsBuild> {
+  const res = await authFetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err: { detail?: string } = await res
+      .json()
+      .catch(() => ({ detail: `Error (${res.status})` }));
+    throw new Error(err.detail || `${fallbackPrefix} (${res.status})`);
+  }
+  return res.json();
 }
 
 export async function syncLocalPoB2Build(
   sessionId?: string | null,
   filePath?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await authFetch(`${API_BASE}/api/pob/sync-local`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId || null, file_path: filePath || null }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: `Error (${res.status})` }));
-    throw new Error(err.detail || `Failed to refresh local PoB2 build (${res.status})`);
-  }
-  return res.json();
+  return postBuildImport(
+    "/api/pob/sync-local",
+    { session_id: sessionId || null, file_path: filePath || null },
+    "Failed to refresh local PoB2 build"
+  );
 }
 
 export async function importPoB2Build(
   codeOrUrl: string,
   sessionId?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await authFetch(`${API_BASE}/api/pob/import`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code_or_url: codeOrUrl, session_id: sessionId || null }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: `Error (${res.status})` }));
-    throw new Error(err.detail || `Failed to import PoB2 character (${res.status})`);
-  }
-  return res.json();
+  return postBuildImport(
+    "/api/pob/import",
+    { code_or_url: codeOrUrl, session_id: sessionId || null },
+    "Failed to import PoB2 character"
+  );
 }
 
 export async function parseMobalyticsBuild(
   url: string,
   sessionId?: string | null
 ): Promise<MobalyticsBuild> {
-  const res = await authFetch(`${API_BASE}/api/mobalytics/parse`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, session_id: sessionId || null }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: `Error (${res.status})` }));
-    throw new Error(err.detail || `Failed to load Mobalytics build (${res.status})`);
-  }
-  return res.json();
+  return postBuildImport(
+    "/api/mobalytics/parse",
+    { url, session_id: sessionId || null },
+    "Failed to load Mobalytics build"
+  );
 }
 
 /** End a turn on the server. Aborting the stream alone leaves it running so its reply is saved. */
 export async function stopChatTurn(turnId: string): Promise<void> {
   await authFetch(`${API_BASE}/api/chat/stop/${encodeURIComponent(turnId)}`, { method: "POST" }).catch(
-    () => {}
+    () => null
   );
 }
 
-export async function streamChat(
+export interface StreamChatRequest {
+  messages: ChatMessagePayload[];
+  mode: ModelMode;
+  sourcesMode: SourcesMode;
+  onEvent: (event: StreamEvent) => void;
+  signal?: AbortSignal;
+  sessionId?: string | null;
+  attachedElements?: AttachedBuildElement[];
+  loadedBuildContext?: Record<string, unknown> | null;
+  images?: string[];
+  turnId?: string;
+}
+
+type LegacyStreamChatArgs = [
   messages: ChatMessagePayload[],
   mode: ModelMode,
   sourcesMode: SourcesMode,
@@ -473,57 +505,102 @@ export async function streamChat(
   attachedElements?: AttachedBuildElement[],
   loadedBuildContext?: Record<string, unknown> | null,
   images?: string[],
-  turnId?: string
-): Promise<void> {
-  const res = await authFetch(`${API_BASE}/api/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      messages,
-      mode,
-      sources_mode: sourcesMode,
-      session_id: sessionId || null,
-      attached_elements: attachedElements && attachedElements.length > 0 ? attachedElements : null,
-      loaded_build: loadedBuildContext || null,
-      images: images && images.length > 0 ? images : null,
-      turn_id: turnId || null,
-    }),
-    signal,
+  turnId?: string,
+];
+
+function normalizeStreamRequest(
+  args: [request: StreamChatRequest] | LegacyStreamChatArgs
+): StreamChatRequest {
+  if (args.length === 1) return args[0];
+  return {
+    messages: args[0],
+    mode: args[1],
+    sourcesMode: args[2],
+    onEvent: args[3],
+    signal: args[4],
+    sessionId: args[5],
+    attachedElements: args[6],
+    loadedBuildContext: args[7],
+    images: args[8],
+    turnId: args[9],
+  };
+}
+
+function nonEmptyOrNull<T>(items?: T[]): T[] | null {
+  return items && items.length > 0 ? items : null;
+}
+
+function serializeStreamBody(req: StreamChatRequest): string {
+  return JSON.stringify({
+    messages: req.messages,
+    mode: req.mode,
+    sources_mode: req.sourcesMode,
+    session_id: req.sessionId || null,
+    attached_elements: nonEmptyOrNull(req.attachedElements),
+    loaded_build: req.loadedBuildContext || null,
+    images: nonEmptyOrNull(req.images),
+    turn_id: req.turnId || null,
   });
+}
 
-  if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => "Unknown server error");
-    onEvent({ type: "error", message: `API error (${res.status}): ${errText}` });
-    return;
+function isStreamEvent(value: unknown): value is StreamEvent {
+  return isRecord(value) && typeof value.type === "string";
+}
+
+function parseStreamEvent(part: string): StreamEvent | null {
+  const line = part.split("\n").find((l) => l.startsWith("data: "));
+  if (!line) return null;
+  const jsonStr = line.slice(6).trim();
+  if (!jsonStr) return null;
+  try {
+    const parsed: unknown = JSON.parse(jsonStr);
+    return isStreamEvent(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
+}
 
-  const reader = res.body.getReader();
+function emitCompleteChatParts(buffer: string, onEvent: (event: StreamEvent) => void): string {
+  const parts = buffer.split("\n\n");
+  const remainder = parts.pop() || "";
+  for (const part of parts) {
+    const event = parseStreamEvent(part);
+    if (event) onEvent(event);
+  }
+  return remainder;
+}
+
+async function consumeChatStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (event: StreamEvent) => void
+): Promise<void> {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-
     buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() || "";
-
-    for (const part of parts) {
-      const line = part
-        .split("\n")
-        .find((l) => l.startsWith("data: "));
-      if (!line) continue;
-      const jsonStr = line.slice(6).trim();
-      if (!jsonStr) continue;
-      try {
-        const parsed = JSON.parse(jsonStr) as StreamEvent;
-        onEvent(parsed);
-      } catch {
-        // Ignore partial or malformed SSE lines
-      }
-    }
+    buffer = emitCompleteChatParts(buffer, onEvent);
   }
+}
+
+export async function streamChat(
+  ...args: [request: StreamChatRequest] | LegacyStreamChatArgs
+): Promise<void> {
+  const req = normalizeStreamRequest(args);
+  const res = await authFetch(`${API_BASE}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: serializeStreamBody(req),
+    signal: req.signal,
+  });
+  if (!res.ok || !res.body) {
+    const errText = await res.text().catch(() => "Unknown server error");
+    req.onEvent({ type: "error", message: `API error (${res.status}): ${errText}` });
+    return;
+  }
+  await consumeChatStream(res.body, req.onEvent);
 }
 
 export interface ClientLogState {
@@ -765,12 +842,7 @@ export async function compareOverlayItem(
     }),
   });
   if (!res.ok) {
-    let detail = `Item compare failed (${res.status})`;
-    try {
-      const err = await res.json();
-      if (err?.detail) detail = err.detail;
-    } catch {}
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res, `Item compare failed (${res.status})`));
   }
   return res.json();
 }
@@ -806,12 +878,7 @@ async function postLocalChange(
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    let detail = `${fallback} (${res.status})`;
-    try {
-      const err = await res.json();
-      if (typeof err?.detail === "string") detail = err.detail;
-    } catch {}
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res, `${fallback} (${res.status})`));
   }
   return res.json();
 }
@@ -857,12 +924,7 @@ export async function updateOverlayConfig(patch: {
     body: JSON.stringify(patch),
   });
   if (!res.ok) {
-    let detail = `Failed to update overlay config (${res.status})`;
-    try {
-      const err = await res.json();
-      if (typeof err?.detail === "string") detail = err.detail;
-    } catch {}
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res, `Failed to update overlay config (${res.status})`));
   }
   return res.json();
 }
@@ -925,12 +987,7 @@ export async function launchInGameOverlay(): Promise<{
     method: "POST",
   });
   if (!res.ok) {
-    let detail = `Failed to launch overlay (${res.status})`;
-    try {
-      const err = await res.json();
-      if (err?.detail) detail = err.detail;
-    } catch {}
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res, `Failed to launch overlay (${res.status})`));
   }
   return res.json();
 }
@@ -977,12 +1034,7 @@ async function postItemCheck(path: string, body: object) {
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    let detail = `Could not check the items (${res.status})`;
-    try {
-      const err = await res.json();
-      if (typeof err?.detail === "string") detail = err.detail;
-    } catch {}
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res, `Could not check the items (${res.status})`));
   }
   return res.json();
 }
@@ -997,20 +1049,26 @@ export async function getSavedItemRatings(sessionId: string): Promise<ItemRating
   return res.ok ? (await res.json()).items ?? null : null;
 }
 
-/** Click handler that opens trade site links in the default browser, also when the app runs in another one. */
-export async function openTradeLink(e: { preventDefault: () => void }, url: string | undefined) {
-  if (!url?.startsWith("https://www.pathofexile.com/trade2/")) return;
-  e.preventDefault();
+async function tryBackendTradeOpen(url: string): Promise<boolean> {
   try {
     const res = await authFetch(`${API_BASE}/api/open-trade-link`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
     });
-    if (res.ok && (await res.json()).opened) return;
+    if (!res.ok) return false;
+    const data: { opened?: boolean } = await res.json();
+    return Boolean(data.opened);
   } catch {
-    // Opened here instead
+    return false;
   }
+}
+
+/** Click handler that opens trade site links in the default browser, also when the app runs in another one. */
+export async function openTradeLink(e: { preventDefault: () => void }, url: string | undefined): Promise<void> {
+  if (!url?.startsWith("https://www.pathofexile.com/trade2/")) return;
+  e.preventDefault();
+  if (await tryBackendTradeOpen(url)) return;
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
@@ -1113,10 +1171,10 @@ export interface BuildGuide {
 
 async function guideRequest(query: string, init?: RequestInit): Promise<BuildGuide | null> {
   const res = await authFetch(`${API_BASE}/api/build-guide${query}`, init);
-  const body = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not read the guide (${res.status})`);
+    throw new Error(await readErrorDetail(res, `Could not read the guide (${res.status})`));
   }
+  const body: { guide?: BuildGuide | null } | null = await res.json().catch(() => null);
   return body?.guide ?? null;
 }
 
@@ -1170,13 +1228,16 @@ export interface SquireState {
   available: boolean;
 }
 
-export async function getSquireGear(sessionId: string): Promise<SquireState> {
-  const res = await authFetch(`${API_BASE}/api/squire?session_id=${encodeURIComponent(sessionId)}`);
-  const body = await res.json().catch(() => null);
+async function squireRequest<T>(path: string, fallbackPrefix: string, init?: RequestInit): Promise<T> {
+  const res = await authFetch(`${API_BASE}/api/squire${path}`, init);
   if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not load Squire gear (${res.status})`);
+    throw new Error(await readErrorDetail(res, `${fallbackPrefix} (${res.status})`));
   }
-  return body;
+  return res.json();
+}
+
+export async function getSquireGear(sessionId: string): Promise<SquireState> {
+  return squireRequest(`?session_id=${encodeURIComponent(sessionId)}`, "Could not load Squire gear");
 }
 
 export async function setSquireItem(
@@ -1184,52 +1245,32 @@ export async function setSquireItem(
   rawText: string,
   slot?: string
 ): Promise<SquireState & { slot: string; item: MobalyticsItem }> {
-  const res = await authFetch(`${API_BASE}/api/squire/item`, {
+  return squireRequest("/item", "Could not equip Squire item", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, raw_text: rawText, slot: slot || undefined }),
   });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not equip Squire item (${res.status})`);
-  }
-  return body;
 }
 
 export async function setSquireSkills(sessionId: string, skills: SquireSkill[]): Promise<SquireState> {
-  const res = await authFetch(`${API_BASE}/api/squire/skills`, {
+  return squireRequest("/skills", "Could not update Squire skills", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, skills }),
   });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not update Squire skills (${res.status})`);
-  }
-  return body;
 }
 
 export async function resetSquireGear(sessionId: string): Promise<SquireState> {
-  const res = await authFetch(`${API_BASE}/api/squire/reset`, {
+  return squireRequest("/reset", "Could not reset Squire gear", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId }),
   });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not reset Squire gear (${res.status})`);
-  }
-  return body;
 }
 
 export async function deleteSquireItem(sessionId: string, slot?: string): Promise<SquireState> {
   const qs = slot
     ? `?session_id=${encodeURIComponent(sessionId)}&slot=${encodeURIComponent(slot)}`
     : `?session_id=${encodeURIComponent(sessionId)}`;
-  const res = await authFetch(`${API_BASE}/api/squire/item${qs}`, { method: "DELETE" });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(typeof body?.detail === "string" ? body.detail : `Could not remove Squire item (${res.status})`);
-  }
-  return body;
+  return squireRequest(`/item${qs}`, "Could not remove Squire item", { method: "DELETE" });
 }
