@@ -7,8 +7,6 @@ from functools import lru_cache
 from app._item_compare_helpers import (
     HIGHLIGHT_KEYS,
     RES_KEYS,
-    CharacterUnavailable,
-    EquippedItemEntry,
     VerdictInputs,
     append_stat_summary,
     as_dict_list,
@@ -22,15 +20,12 @@ from app._item_compare_helpers import (
     compute_resistance_impact,
     decide_verdict,
     extract_metrics_from_equipped,
-    is_equipped_entry,
     is_obj_dict,
     is_obj_list,
-    is_str_obj_dict,
     resolve_char_vitals,
 )
 from app.item_parser import (
     NOT_AN_ITEM_MESSAGE,
-    ParsedItem,
     looks_like_item_copy,
     parse_poe2_items,
     parse_single_item,
@@ -190,6 +185,15 @@ _SLOT_BY_NAME: dict[str, str] = {
     **_SLOT_ALIASES,
 }
 
+
+def normalise_slot(slot: str | None) -> str | None:
+    """The paperdoll slot key for any spelling of a slot: 'rightRing', 'Ring 2', 'Right Ring', 'right'.
+
+    None when the text names no equipment slot. Compare and equip both go through this.
+    """
+    return _SLOT_BY_NAME.get(" ".join((slot or "").split()).lower())
+
+
 _BASE_KEYWORD_SLOTS: tuple[tuple[tuple[str, ...], list[str]], ...] = (
     (("bow", "crossbow", "quarterstaff", "staff", "wand", "sceptre", "mace", "sword", "axe", "spear", "flail", "yay", "arbalet", "asa", "değnek", "kılıç", "balta", "gürz", "mızrak"), ["mainHand"]),
     (("quiver", "shield", "focus", "buckler", "okluk", "kalkan", "odak"), ["offHand"]),
@@ -203,94 +207,6 @@ _BASE_KEYWORD_SLOTS: tuple[tuple[tuple[str, ...], list[str]], ...] = (
     (("charm", "tılsım"), ["charm1", "charm2", "charm3"]),
     (("flask", "şişe"), ["flask1", "flask2"]),
 )
-
-_POB_TO_PAPERDOLL = {
-    "Weapon 1": "mainHand",
-    "Weapon 2": "offHand",
-    "Helmet": "helmet",
-    "Body Armour": "body",
-    "Gloves": "gloves",
-    "Boots": "boots",
-    "Amulet": "amulet",
-    "Belt": "belt",
-    "Ring 1": "leftRing",
-    "Ring 2": "rightRing",
-    "Ring 3": "extraRing",
-    "Flask 1": "flask1",
-    "Flask 2": "flask2",
-    "Charm 1": "charm1",
-    "Charm 2": "charm2",
-    "Charm 3": "charm3",
-}
-# For ratings and upgrade suggestions, which work on whichever weapon set is active in PoB2
-POB_TO_PAPERDOLL_ALL_SETS = {
-    **_POB_TO_PAPERDOLL,
-    "Weapon 1 Swap": "mainHandSwap",
-    "Weapon 2 Swap": "offHandSwap",
-    "Weapon 1 Set 3": "mainHandSet3",
-    "Weapon 2 Set 3": "offHandSet3",
-}
-
-# Why a comparison carries no PoB2 character result. The overlay card shows ``message`` under the
-# weapon block; ``code`` is the machine-readable part.
-CHARACTER_UNAVAILABLE_MESSAGES: dict[str, str] = {
-    "pob2_not_installed": "Path of Building 2 was not found on this PC, so character DPS cannot be calculated.",
-    "luajit_not_installed": (
-        "Path of Building 2 was found, but LuaJIT (libluajit-5.1) is not installed on this system. "
-        "Install libluajit-5.1 (e.g. apt install libluajit-5.1-2, pacman -S luajit, or dnf install luajit) "
-        "to calculate character DPS."
-    ),
-    "no_build": "No build is loaded in this session, so there is no character to calculate.",
-    "not_pob2_build": (
-        "This session's build is not a PoB2 build (for example a Mobalytics guide), so PoB2 cannot "
-        "calculate character DPS. Import your character from PoB2 to see it."
-    ),
-    "no_pob2_snapshot": (
-        "This session has no PoB2 snapshot. Import the build from PoB2 again or press Refresh PoB2 "
-        "to see character DPS."
-    ),
-    "pob2_build_unreadable": "PoB2 could not load this session's build.",
-    "pob2_item_unreadable": "PoB2 could not read this item.",
-    "pob2_slot_mismatch": "PoB2 found no matching slot for this item in this build.",
-    "engine_paused": "The PoB2 engine is paused after repeated failures.",
-    "translation_failed": "The item could not be translated to English for PoB2.",
-}
-
-# Weapon set -> (suffix of the build's slot ids, suffix of PoB2's slot names)
-_WEAPON_SET_SUFFIXES = {2: ("Swap", " Swap"), 3: ("Set3", " Set 3")}
-_WEAPON_SLOTS = ("mainHand", "offHand")
-# The attribute lines under "Requirements:" of a copied item, which PoB2 reports as unread mods
-_REQUIREMENT_LINE_RE = re.compile(r"^(?:Str|Dex|Int|Level): \d+\b")
-# A smaller gap than this between the DPS with and without Barrage is not worth a second number
-BARRAGE_MIN_SHARE = 0.02
-_DPS_LABELS = {"FullDPS": "Full DPS", "MinionDPS": "Minion DPS"}
-_VITAL_SPECS = (("Life", "life"), ("EnergyShield", "energy_shield"), ("TotalEHP", "ehp"))
-_RES_KEY_SPECS = (
-    ("FireResist", "fire"),
-    ("ColdResist", "cold"),
-    ("LightningResist", "lightning"),
-    ("ChaosResist", "chaos"),
-)
-_RES_TOTAL_SPECS = (
-    ("FireResistTotal", "fire"),
-    ("ColdResistTotal", "cold"),
-    ("LightningResistTotal", "lightning"),
-    ("ChaosResistTotal", "chaos"),
-)
-_ENGLISH_SCALAR_KEYS = ("item_class", "rarity", "base_type", "item_level", "quality", "sockets", "empty_sockets")
-_ENGLISH_DICT_KEYS = ("properties", "dps", "defences", "resistances", "highlights", "rune_mods")
-
-
-class SlotOverrideError(ValueError):
-    """The requested slot is one this item cannot go into."""
-
-
-def normalise_slot(slot: str | None) -> str | None:
-    """The paperdoll slot key for any spelling of a slot: 'rightRing', 'Ring 2', 'Right Ring', 'right'.
-
-    None when the text names no equipment slot. Compare and equip both go through this.
-    """
-    return _SLOT_BY_NAME.get(" ".join((slot or "").split()).lower())
 
 
 def _merge_item_classes(class_map: dict[str, str], target: dict[str, str]) -> None:
@@ -347,15 +263,97 @@ def _compute_resistance_impact(
     return compute_resistance_impact(res_deltas, pob_resistances)
 
 
+_POB_TO_PAPERDOLL = {
+    "Weapon 1": "mainHand",
+    "Weapon 2": "offHand",
+    "Helmet": "helmet",
+    "Body Armour": "body",
+    "Gloves": "gloves",
+    "Boots": "boots",
+    "Amulet": "amulet",
+    "Belt": "belt",
+    "Ring 1": "leftRing",
+    "Ring 2": "rightRing",
+    "Ring 3": "extraRing",
+    "Flask 1": "flask1",
+    "Flask 2": "flask2",
+    "Charm 1": "charm1",
+    "Charm 2": "charm2",
+    "Charm 3": "charm3",
+}
+# For ratings and upgrade suggestions, which work on whichever weapon set is active in PoB2
+POB_TO_PAPERDOLL_ALL_SETS = {
+    **_POB_TO_PAPERDOLL,
+    "Weapon 1 Swap": "mainHandSwap",
+    "Weapon 2 Swap": "offHandSwap",
+    "Weapon 1 Set 3": "mainHandSet3",
+    "Weapon 2 Set 3": "offHandSet3",
+}
+
+
+class SlotOverrideError(ValueError):
+    """The requested slot is one this item cannot go into."""
+
+
+# Why a comparison carries no PoB2 character result. The overlay card shows ``message`` under the
+# weapon block; ``code`` is the machine-readable part.
+CHARACTER_UNAVAILABLE_MESSAGES: dict[str, str] = {
+    "pob2_not_installed": "Path of Building 2 was not found on this PC, so character DPS cannot be calculated.",
+    "luajit_not_installed": (
+        "Path of Building 2 was found, but LuaJIT (libluajit-5.1) is not installed on this system. "
+        "Install libluajit-5.1 (e.g. apt install libluajit-5.1-2, pacman -S luajit, or dnf install luajit) "
+        "to calculate character DPS."
+    ),
+    "no_build": "No build is loaded in this session, so there is no character to calculate.",
+    "not_pob2_build": (
+        "This session's build is not a PoB2 build (for example a Mobalytics guide), so PoB2 cannot "
+        "calculate character DPS. Import your character from PoB2 to see it."
+    ),
+    "no_pob2_snapshot": (
+        "This session has no PoB2 snapshot. Import the build from PoB2 again or press Refresh PoB2 "
+        "to see character DPS."
+    ),
+    "pob2_build_unreadable": "PoB2 could not load this session's build.",
+    "pob2_item_unreadable": "PoB2 could not read this item.",
+    "pob2_slot_mismatch": "PoB2 found no matching slot for this item in this build.",
+    "engine_paused": "The PoB2 engine is paused after repeated failures.",
+    "translation_failed": "The item could not be translated to English for PoB2.",
+}
+
+# Weapon set -> (suffix of the build's slot ids, suffix of PoB2's slot names)
+_WEAPON_SET_SUFFIXES = {2: ("Swap", " Swap"), 3: ("Set3", " Set 3")}
+_WEAPON_SLOTS = ("mainHand", "offHand")
+# The attribute lines under "Requirements:" of a copied item, which PoB2 reports as unread mods
+_REQUIREMENT_LINE_RE = re.compile(r"^(?:Str|Dex|Int|Level): \d+\b")
+# A smaller gap than this between the DPS with and without Barrage is not worth a second number
+BARRAGE_MIN_SHARE = 0.02
+_DPS_LABELS = {"FullDPS": "Full DPS", "MinionDPS": "Minion DPS"}
+_VITAL_SPECS = (("Life", "life"), ("EnergyShield", "energy_shield"), ("TotalEHP", "ehp"))
+_RES_KEY_SPECS = (
+    ("FireResist", "fire"),
+    ("ColdResist", "cold"),
+    ("LightningResist", "lightning"),
+    ("ChaosResist", "chaos"),
+)
+_RES_TOTAL_SPECS = (
+    ("FireResistTotal", "fire"),
+    ("ColdResistTotal", "cold"),
+    ("LightningResistTotal", "lightning"),
+    ("ChaosResistTotal", "chaos"),
+)
+_ENGLISH_SCALAR_KEYS = ("item_class", "rarity", "base_type", "item_level", "quality", "sockets", "empty_sockets")
+_ENGLISH_DICT_KEYS = ("properties", "dps", "defences", "resistances", "highlights", "rune_mods")
+
+
 def character_unavailable(
     code: str,
     detail: str | None = None,
     retry_in_s: float | None = None,
     message: str | None = None,
-) -> CharacterUnavailable:
+) -> dict[str, object]:
     """Build the ``character_unavailable`` entry of a comparison (see CHARACTER_UNAVAILABLE_MESSAGES)."""
     text = message or CHARACTER_UNAVAILABLE_MESSAGES.get(code, "Character DPS is not available.")
-    out: CharacterUnavailable = {"code": code, "message": text}
+    out: dict[str, object] = {"code": code, "message": text}
     if retry_in_s is not None:
         minutes = max(1, int((float(retry_in_s) + 59) // 60))
         out["retry_in_s"] = int(retry_in_s)
@@ -380,21 +378,19 @@ def active_weapon_slot(variant: Mapping[str, object], slot: str, pob_slot: str) 
 
 def _swap_weapons_for_set(
     variant: Mapping[str, object], suffixes: tuple[str, str]
-) -> list[EquippedItemEntry]:
+) -> list[dict[str, object]]:
     hands = {slot + suffixes[0]: slot for slot in _WEAPON_SLOTS}
-    out: list[EquippedItemEntry] = []
+    out: list[dict[str, object]] = []
     for item in as_dict_list(variant.get("swap_items")):
         slot = item.get("slot")
         if isinstance(slot, str) and slot in hands:
-            swapped = {**item, "slot": hands[slot]}
-            if is_equipped_entry(swapped):
-                out.append(swapped)
+            out.append({**item, "slot": hands[slot]})
     return out
 
 
-def items_in_use(variant: Mapping[str, object]) -> list[EquippedItemEntry]:
+def items_in_use(variant: Mapping[str, object]) -> list[dict[str, object]]:
     """The equipped items with the weapons of the set PoB2 calculates with as mainHand / offHand."""
-    items = [it for it in as_dict_list(variant.get("items")) if is_equipped_entry(it)]
+    items = as_dict_list(variant.get("items"))
     raw_set = variant.get("weapon_set")
     set_id = raw_set if isinstance(raw_set, int) and not isinstance(raw_set, bool) else 1
     suffixes = _WEAPON_SET_SUFFIXES.get(set_id)
@@ -591,9 +587,9 @@ def _parse_candidate_item(raw_text: str) -> dict[str, object]:
         raise ValueError(NOT_AN_ITEM_MESSAGE)
     parsed_list = parse_poe2_items(raw_text)
     if parsed_list:
-        candidate = parsed_list[0]
+        candidate: dict[str, object] = dict(parsed_list[0])
     else:
-        candidate = parse_single_item(raw_text)
+        candidate = dict(parse_single_item(raw_text))
         if "error" in candidate:
             raise ValueError(NOT_AN_ITEM_MESSAGE)
     # A non-English copy: read life / resistance mods from its English text, so the same item

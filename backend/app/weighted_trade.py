@@ -213,7 +213,7 @@ async def build_trade_link(
     if error is not None:
         return error
     fallback = spec if any(spec.get(key) for key in _SEARCH_FILTERS) else None
-    return await slot_trade_link(build_xml, slot, spec, fallback, build_link)
+    return await slot_trade_link(build_xml, slot, spec, fallback, build_link=build_link)
 
 
 def _has_category_unresolved(link: Mapping[str, object]) -> bool:
@@ -240,6 +240,7 @@ async def slot_trade_link(
     slot: str,
     extra: Mapping[str, object],
     fallback: Mapping[str, object] | None,
+    *,
     build_link: BuildLink,
 ) -> dict[str, object]:
     """The trade link for a better item in ``slot``: PoB2-weighted when possible, else for ``fallback``.

@@ -127,17 +127,24 @@ def _find_base_class(items_data: object, wanted: str) -> str | None:
     return None
 
 
+def _category_item_class(cat: str) -> str:
+    head = cat.split(".", maxsplit=1)[0]
+    if head in _WEAPON_ARMOUR_CLASSES and cat != "armour.quiver":
+        return head
+    return "other"
+
+
+def _clean_lower(value: str | None) -> str:
+    return (value or "").strip().lower()
+
+
 def item_class(category: str | None, base_type: str | None, items_data: object) -> str | None:
     """'weapon', 'armour' or 'other' for the searched item; None when nothing identifies it."""
-    cat = str(category or "").lower()
+    cat = _clean_lower(category)
     if cat:
-        head = cat.split(".")[0]
-        is_eq = head in _WEAPON_ARMOUR_CLASSES and cat != "armour.quiver"
-        return head if is_eq else "other"
-    wanted = str(base_type or "").strip().lower()
-    if not wanted:
-        return None
-    return _find_base_class(items_data, wanted)
+        return _category_item_class(cat)
+    wanted = _clean_lower(base_type)
+    return _find_base_class(items_data, wanted) if wanted else None
 
 
 def _cat_key(text: str) -> str:
@@ -166,20 +173,36 @@ def _add_filter_options(options: dict[str, str], option_obj: object) -> None:
             options[_cat_key(str(opt.get("text", "")))] = sid
 
 
+def _add_category_aliases(options: dict[str, str]) -> None:
+    official = frozenset(options.values())
+    for alias, cat in CATEGORY_ALIASES.items():
+        if cat in official:
+            options.setdefault(_cat_key(alias), cat)
+
+
+def _lookup_category(options: dict[str, str], wanted: str) -> str | None:
+    for candidate in (wanted, wanted.rstrip("s")):
+        if candidate in options:
+            return options[candidate]
+    return None
+
+
 def resolve_category(category: str, filters_data: object) -> str | None:
     """Map 'Two Hand Sword', '2h sword' or 'weapon.twosword' to a trade category option."""
     wanted = _cat_key(category or "")
     if not wanted:
         return None
     options = _collect_category_options(filters_data)
-    official = frozenset(options.values())
-    for alias, cat in CATEGORY_ALIASES.items():
-        if cat in official:
-            options.setdefault(_cat_key(alias), cat)
-    for candidate in (wanted, wanted.rstrip("s")):
-        if candidate in options:
-            return options[candidate]
-    return None
+    _add_category_aliases(options)
+    return _lookup_category(options, wanted)
+
+
+def _format_item_match(uniques: list[dict[str, str]], bases: list[str]) -> dict[str, object]:
+    if uniques:
+        return {"kind": "unique", "name": uniques[0]["name"], "types": [u["type"] for u in uniques]}
+    if bases:
+        return {"kind": "base", "type": bases[0]}
+    return {"kind": "unknown"}
 
 
 def resolve_item_name(name: str, items_data: object) -> dict[str, object]:
@@ -189,11 +212,23 @@ def resolve_item_name(name: str, items_data: object) -> dict[str, object]:
     bases: list[str] = []
     for group in to_dict_list(items_data):
         _collect_item_matches(group, wanted, uniques, bases)
-    if uniques:
-        return {"kind": "unique", "name": uniques[0]["name"], "types": [u["type"] for u in uniques]}
-    if bases:
-        return {"kind": "base", "type": bases[0]}
-    return {"kind": "unknown"}
+    return _format_item_match(uniques, bases)
+
+
+def _match_item_entry(
+    entry: dict[str, object],
+    wanted: str,
+    uniques: list[dict[str, str]],
+    bases: list[str],
+) -> None:
+    raw_name = entry.get("name")
+    entry_type = str(entry.get("type", ""))
+    if raw_name:
+        if str(raw_name).lower() == wanted:
+            uniques.append({"name": str(raw_name), "type": entry_type})
+        return
+    if entry_type.lower() == wanted:
+        bases.append(entry_type)
 
 
 def _collect_item_matches(
@@ -203,24 +238,21 @@ def _collect_item_matches(
     bases: list[str],
 ) -> None:
     for entry in to_dict_list(group.get("entries")):
-        raw_name = entry.get("name")
-        entry_type = str(entry.get("type", ""))
-        if raw_name and str(raw_name).lower() == wanted:
-            uniques.append({"name": str(raw_name), "type": entry_type})
-        elif not raw_name and entry_type.lower() == wanted:
-            bases.append(entry_type)
+        _match_item_entry(entry, wanted, uniques, bases)
+
+
+def _is_excluded_league_name(lid: str) -> bool:
+    low = lid.lower()
+    if lid in _EXCLUDED_LEAGUES or low.startswith("hc "):
+        return True
+    return "hardcore" in low or "ssf" in low
 
 
 def _is_softcore_trade_league(league: dict[str, object]) -> str | None:
-    lid = str(league.get("id", ""))
     if league.get("realm", "poe2") != "poe2":
         return None
-    low = lid.lower()
-    if lid in _EXCLUDED_LEAGUES or low.startswith("hc "):
-        return None
-    if "hardcore" in low or "ssf" in low:
-        return None
-    return lid
+    lid = str(league.get("id", ""))
+    return None if _is_excluded_league_name(lid) else lid
 
 
 def pick_default_league(leagues_data: object) -> str:
@@ -232,20 +264,40 @@ def pick_default_league(leagues_data: object) -> str:
     return "Standard"
 
 
+def _valid_league_ids(leagues_data: list[dict[str, object]]) -> set[str]:
+    return {str(lg["id"]) for lg in leagues_data if lg.get("id")}
+
+
+def _record_league_warning(state: QueryState, league: str, message: str) -> None:
+    state.warnings.append(message)
+    state.unresolved.append(f"league: {league}")
+
+
+def _warn_league_issue(state: QueryState, league: str, valid_leagues: set[str], requested: str) -> None:
+    if valid_leagues:
+        if league not in valid_leagues:
+            _record_league_warning(
+                state,
+                league,
+                f"League '{league}' is not an active trade league; valid: {sorted(valid_leagues)}.",
+            )
+        return
+    if requested:
+        _record_league_warning(
+            state,
+            league,
+            f"League '{league}' could not be checked: the trade league list is not available.",
+        )
+
+
 def resolve_league(state: QueryState) -> str:
     leagues_data = to_dict_list(state.data.get("leagues"))
-    default_league = pick_default_league(leagues_data)
     requested = state.text_field("league")
-    league = requested or default_league
-    valid_leagues = {str(lg["id"]) for lg in leagues_data if lg.get("id")}
+    league = requested or pick_default_league(leagues_data)
+    valid_leagues = _valid_league_ids(leagues_data)
     lower_map = {lid.lower(): lid for lid in sorted(valid_leagues)}
     league = lower_map.get(league.lower(), league)
-    if valid_leagues and league not in valid_leagues:
-        state.warnings.append(f"League '{league}' is not an active trade league; valid: {sorted(valid_leagues)}.")
-        state.unresolved.append(f"league: {league}")
-    elif not valid_leagues and requested:
-        state.warnings.append(f"League '{league}' could not be checked: the trade league list is not available.")
-        state.unresolved.append(f"league: {league}")
+    _warn_league_issue(state, league, valid_leagues, requested)
     return league
 
 
@@ -264,6 +316,20 @@ def _find_item_with_translation(state: QueryState, name: str, translate_name: Tr
     return found
 
 
+def _requested_base_lower(base_type: str, translate_name: TranslateNameFn) -> str:
+    if not base_type:
+        return ""
+    return (translate_name(base_type, "item") or base_type).lower()
+
+
+def _pick_unique_base(state: QueryState, name: str, types: list[str], base_type: str, *, base_lower: str) -> None:
+    by_lower = {t.lower(): t for t in types}
+    if base_lower and base_lower in by_lower:
+        state.query["type"] = by_lower[base_lower]
+    else:
+        _pick_default_unique_base(state, name, types, base_type)
+
+
 def _apply_unique_item(
     state: QueryState,
     found: dict[str, object],
@@ -273,12 +339,8 @@ def _apply_unique_item(
     name = str(found["name"])
     types = [str(t) for t in to_obj_list(found.get("types"))]
     state.query["name"] = name
-    base = (translate_name(base_type, "item") or base_type).lower() if base_type else ""
-    by_lower = {t.lower(): t for t in types}
-    if base and base in by_lower:
-        state.query["type"] = by_lower[base]
-    else:
-        _pick_default_unique_base(state, name, types, base_type)
+    base_lower = _requested_base_lower(base_type, translate_name)
+    _pick_unique_base(state, name, types, base_type, base_lower=base_lower)
     _force_unique_rarity(state, name)
 
 
@@ -318,6 +380,14 @@ def apply_item_filters(state: QueryState, translate_name: TranslateNameFn) -> No
         _apply_base_only(state, base_type, translate_name)
 
 
+def _apply_named_base(state: QueryState, item_name: str, found: dict[str, object], base_type: str) -> None:
+    matched_type = str(found["type"])
+    state.query["type"] = matched_type
+    if base_type and base_type.lower() != matched_type.lower():
+        state.warnings.append(f"item_name '{item_name}' is itself a base type; base_type '{base_type}' ignored.")
+        state.unresolved.append(f"base_type: {base_type}")
+
+
 def _apply_named_item(
     state: QueryState,
     item_name: str,
@@ -330,28 +400,36 @@ def _apply_named_item(
         _apply_unique_item(state, found, base_type, translate_name)
         return True
     if kind == "base":
-        matched_type = str(found["type"])
-        state.query["type"] = matched_type
-        if base_type and base_type.lower() != matched_type.lower():
-            state.warnings.append(f"item_name '{item_name}' is itself a base type; base_type '{base_type}' ignored.")
-            state.unresolved.append(f"base_type: {base_type}")
+        _apply_named_base(state, item_name, found, base_type)
         return True
     state.warnings.append(f"Item '{item_name}' was not found in trade item data; ignored.")
     state.unresolved.append(f"item_name: {item_name}")
     return False
 
 
+def _resolve_category_with_translation(
+    state: QueryState,
+    category: str,
+    translate_name: TranslateNameFn,
+) -> str | None:
+    filters_data = state.data.get("filters")
+    cat = resolve_category(category, filters_data)
+    if cat:
+        return cat
+    english = translate_name(category, "category")
+    if not english:
+        return None
+    translated = resolve_category(english, filters_data)
+    if translated:
+        state.translations.append({"from": category, "to": english})
+    return translated
+
+
 def _apply_category_filter(state: QueryState, translate_name: TranslateNameFn) -> None:
     category = state.text_field("category")
     if not category:
         return
-    filters_data = state.data.get("filters")
-    cat = resolve_category(category, filters_data)
-    if not cat:
-        english = translate_name(category, "category")
-        cat = resolve_category(english, filters_data) if english else None
-        if cat and english:
-            state.translations.append({"from": category, "to": english})
+    cat = _resolve_category_with_translation(state, category, translate_name)
     if cat:
         state.put("type_filters", "category", {"option": cat})
     else:
@@ -373,21 +451,30 @@ def _apply_rarity_and_ilvl(state: QueryState) -> None:
         state.put("type_filters", "ilvl", {"min": min_ilvl})
 
 
-def _apply_corrupted_and_price(state: QueryState) -> None:
+def _apply_corrupted_filter(state: QueryState) -> None:
     corrupted = state.spec.get("corrupted")
-    if corrupted is not None:
-        flag = corrupted.strip().lower() not in _FALSE_STRINGS if isinstance(corrupted, str) else bool(corrupted)
-        state.put("misc_filters", "corrupted", {"option": "true" if flag else "false"})
+    if corrupted is None:
+        return
+    flag = corrupted.strip().lower() not in _FALSE_STRINGS if isinstance(corrupted, str) else bool(corrupted)
+    state.put("misc_filters", "corrupted", {"option": "true" if flag else "false"})
+
+
+def _normalize_price_currency(state: QueryState) -> str:
+    raw = str(state.spec.get("price_currency") or "exalted").lower()
+    currency = CURRENCY_ALIASES.get(raw, raw)
+    if currency in PRICE_CURRENCIES:
+        return currency
+    state.warnings.append(f"Unknown currency '{currency}'; using exalted.")
+    state.unresolved.append(f"price_currency: {currency}")
+    return "exalted"
+
+
+def _apply_corrupted_and_price(state: QueryState) -> None:
+    _apply_corrupted_filter(state)
     max_price = state.amount("max_price", "a price cannot be negative")
     if max_price is None:
         return
-    currency = str(state.spec.get("price_currency") or "exalted").lower()
-    currency = CURRENCY_ALIASES.get(currency, currency)
-    if currency not in PRICE_CURRENCIES:
-        state.warnings.append(f"Unknown currency '{currency}'; using exalted.")
-        state.unresolved.append(f"price_currency: {currency}")
-        currency = "exalted"
-    state.put("trade_filters", "price", {"max": max_price, "option": currency})
+    state.put("trade_filters", "price", {"max": max_price, "option": _normalize_price_currency(state)})
 
 
 def apply_type_and_misc_filters(state: QueryState, translate_name: TranslateNameFn) -> None:
@@ -403,45 +490,74 @@ def apply_type_and_misc_filters(state: QueryState, translate_name: TranslateName
     _apply_corrupted_and_price(state)
 
 
-def _searched_item_class(state: QueryState) -> str | None:
-    type_filters = state.filters.get("type_filters")
-    inner = as_str_dict(type_filters.get("filters")) if type_filters is not None else None
+def _nested_category_option(type_filters: dict[str, object] | None) -> str:
+    if type_filters is None:
+        return ""
+    inner = as_str_dict(type_filters.get("filters"))
     cat_obj = as_str_dict(inner.get("category")) if inner is not None else None
-    category_opt = str(cat_obj.get("option", "")) if cat_obj is not None else ""
+    return str(cat_obj.get("option", "")) if cat_obj is not None else ""
+
+
+def _searched_item_class(state: QueryState) -> str | None:
+    category_opt = _nested_category_option(state.filters.get("type_filters"))
     raw_type = state.query.get("type")
     base_type = str(raw_type) if raw_type is not None else None
     return item_class(category_opt, base_type, state.data.get("items"))
+
+
+def _wrap_raw_stats(raw_stats: object) -> list[object] | None:
+    if isinstance(raw_stats, (str, dict)):
+        return [raw_stats]
+    if is_obj_list(raw_stats) or is_obj_tuple(raw_stats):
+        return list(raw_stats)
+    return None
 
 
 def _extract_raw_stats(state: QueryState) -> list[object]:
     raw_stats = state.spec.get("stats")
     if raw_stats is None:
         return []
-    if isinstance(raw_stats, (str, dict)):
-        return [raw_stats]
-    if is_obj_list(raw_stats) or is_obj_tuple(raw_stats):
-        return list(raw_stats)
+    wrapped = _wrap_raw_stats(raw_stats)
+    if wrapped is not None:
+        return wrapped
     state.reject("stats", raw_stats, "expected a list of mod lines")
     return []
 
 
-def _parse_stat_entry(state: QueryState, raw: object) -> tuple[str, str | None, dict[str, object]] | None:
+def _coerce_stat_dict(state: QueryState, raw: object) -> dict[str, object] | None:
     if isinstance(raw, str):
-        item: dict[str, object] = {"text": raw}
-    else:
-        parsed = as_str_dict(raw)
-        if parsed is None:
-            state.reject("stat", raw, "expected mod text or an object")
-            return None
-        item = parsed
+        return {"text": raw}
+    parsed = as_str_dict(raw)
+    if parsed is None:
+        state.reject("stat", raw, "expected mod text or an object")
+    return parsed
+
+
+def _is_empty_stat_value(value: object) -> bool:
+    return value is None or value == ""
+
+
+def _strip_or_none(text: str) -> str | None:
+    stripped = text.strip()
+    return stripped if stripped else None
+
+
+def _read_stat_text(state: QueryState, item: dict[str, object]) -> str | None:
     raw_text = item.get("text") or item.get("id")
-    if raw_text is None or raw_text == "":
+    if _is_empty_stat_value(raw_text):
         return None
     if not isinstance(raw_text, str):
         state.reject("stat", raw_text, "expected mod text")
         return None
-    text = raw_text.strip()
-    if not text:
+    return _strip_or_none(raw_text)
+
+
+def _parse_stat_entry(state: QueryState, raw: object) -> tuple[str, str | None, dict[str, object]] | None:
+    item = _coerce_stat_dict(state, raw)
+    if item is None:
+        return None
+    text = _read_stat_text(state, item)
+    if text is None:
         return None
     return text, _read_stat_type(state, text, item), item
 
@@ -460,6 +576,10 @@ def _translated_beats_original(hit: dict[str, object], translated: dict[str, obj
     return bool(translated.get("candidates")) and "error" in hit
 
 
+def _is_exact_hit(hit: dict[str, object]) -> bool:
+    return "error" not in hit and bool(hit.get("exact"))
+
+
 def _resolve_with_translation(
     lookup: str,
     stats_data: object,
@@ -469,15 +589,13 @@ def _resolve_with_translation(
     translate_mod: TranslateModFn,
 ) -> tuple[dict[str, object], str | None]:
     hit = resolve_stat(lookup, stats_data, stat_type, item_class=searched_class)
-    if "error" not in hit and hit.get("exact"):
+    if _is_exact_hit(hit):
         return hit, None
     english = translate_mod(lookup)
     if not english:
         return hit, None
     translated = resolve_stat(english, stats_data, stat_type, item_class=searched_class)
-    if _translated_beats_original(hit, translated):
-        return translated, english
-    return hit, None
+    return (translated, english) if _translated_beats_original(hit, translated) else (hit, None)
 
 
 def _record_stat_error(
@@ -499,6 +617,18 @@ def _record_stat_error(
     state.warnings.append(f"Candidates for '{text}': {shown}.")
 
 
+def _inferred_stat_min(text: str, by_id: bool, mod_text: str, hit_text: str) -> Number | None:
+    if by_id:
+        return first_number(text.partition(" ")[2])
+    return first_number(mod_text, hit_text)
+
+
+def _scale_min_value(min_value: Number | None, roll_share: float) -> Number | None:
+    if roll_share != 1 and min_value is not None and min_value > 0:
+        return clean_num(round(min_value * roll_share, 1))
+    return min_value
+
+
 def _compute_stat_range(
     state: QueryState,
     text: str,
@@ -509,10 +639,20 @@ def _compute_stat_range(
     min_value = state.number(item.get("min"), f"stat min ({text})")
     max_value = state.number(item.get("max"), f"stat max ({text})")
     if min_value is None and "max" not in item:
-        min_value = first_number(text.partition(" ")[2]) if by_id else first_number(mod_text, hit_text)
-    if roll_share != 1 and min_value is not None and min_value > 0:
-        min_value = clean_num(round(min_value * roll_share, 1))
-    return to_range(min_value, max_value)
+        min_value = _inferred_stat_min(text, by_id, mod_text, hit_text)
+    return to_range(_scale_min_value(min_value, roll_share), max_value)
+
+
+def _extract_hit_ids(hit: dict[str, object]) -> list[str]:
+    raw_ids = to_obj_list(hit.get("ids"))
+    return [str(sid) for sid in raw_ids] if raw_ids else [str(hit["id"])]
+
+
+def _append_stat_members(state: QueryState, members: list[dict[str, object]]) -> None:
+    if len(members) == 1:
+        state.and_filters.append(members[0])
+    else:
+        state.either_groups.append({"type": "count", "value": {"min": 1}, "filters": members, "disabled": False})
 
 
 def _append_resolved_stat(
@@ -523,13 +663,8 @@ def _append_resolved_stat(
     *,
     english: str | None,
 ) -> None:
-    raw_ids = to_obj_list(hit.get("ids"))
-    ids = [str(sid) for sid in raw_ids] if raw_ids else [str(hit["id"])]
-    members = _build_stat_members(ids, value)
-    if len(members) == 1:
-        state.and_filters.append(members[0])
-    else:
-        state.either_groups.append({"type": "count", "value": {"min": 1}, "filters": members, "disabled": False})
+    ids = _extract_hit_ids(hit)
+    _append_stat_members(state, _build_stat_members(ids, value))
     state.resolved_stats.append(_format_resolved_entry(text, hit, ids, value, english=english))
     if not hit.get("exact"):
         state.warnings.append(
@@ -546,6 +681,19 @@ def _build_stat_members(ids: list[str], value: dict[str, Number] | None) -> list
             member["value"] = value
         members.append(member)
     return members
+
+
+def _attach_entry_extras(entry: dict[str, object], hit: dict[str, object], ids: list[str]) -> None:
+    alts = hit.get("alternatives")
+    if alts and not hit.get("exact"):
+        entry["alternatives"] = alts
+    if len(ids) > 1:
+        entry["ids"] = ids
+        entry["same_text_stats"] = len(ids)
+        entry["note"] = (
+            f"The trade site lists {len(ids)} stats with exactly this text; the filter "
+            "matches an item that has any one of them."
+        )
 
 
 def _format_resolved_entry(
@@ -567,17 +715,44 @@ def _format_resolved_entry(
         entry["translated"] = english
     if value:
         entry["value"] = value
-    alts = hit.get("alternatives")
-    if alts and not hit.get("exact"):
-        entry["alternatives"] = alts
-    if len(ids) > 1:
-        entry["ids"] = ids
-        entry["same_text_stats"] = len(ids)
-        entry["note"] = (
-            f"The trade site lists {len(ids)} stats with exactly this text; the filter "
-            "matches an item that has any one of them."
-        )
+    _attach_entry_extras(entry, hit, ids)
     return entry
+
+
+def _resolve_stat_hit(
+    lookup: str,
+    stats_data: object,
+    effective_type: str | None,
+    searched_class: str | None,
+    *,
+    by_id: bool,
+    translate_mod: TranslateModFn,
+) -> tuple[dict[str, object], str | None]:
+    if by_id:
+        return resolve_stat(lookup, stats_data, effective_type, item_class=searched_class), None
+    return _resolve_with_translation(
+        lookup, stats_data, effective_type, searched_class, translate_mod=translate_mod
+    )
+
+
+def _finalize_stat_hit(
+    state: QueryState,
+    text: str,
+    lookup_meta: tuple[bool, str, float],
+    hit: dict[str, object],
+    *,
+    item: dict[str, object],
+    english: str | None,
+) -> None:
+    by_id, lookup, roll_share = lookup_meta
+    if _is_untranslated_foreign(hit, english, lookup):
+        hit = {"error": f"'{text}' is not English mod text and has no known translation."}
+    if "error" in hit:
+        _record_stat_error(state, text, hit, english)
+        return
+    lookup_info = (by_id, english or lookup, str(hit["text"]), roll_share)
+    value = _compute_stat_range(state, text, item, lookup_info)
+    _append_resolved_stat(state, text, hit, value, english=english)
 
 
 def _process_one_stat(
@@ -594,24 +769,15 @@ def _process_one_stat(
     text, stat_type, item = parsed
     by_id = is_stat_id(text)
     lookup, suffix_type = (text, None) if by_id else split_mod_suffix(text)
-    effective_type = stat_type or suffix_type
-    stats_data = state.data.get("stats")
-    hit: dict[str, object]
-    if by_id:
-        hit = resolve_stat(lookup, stats_data, effective_type, item_class=searched_class)
-        english: str | None = None
-    else:
-        hit, english = _resolve_with_translation(
-            lookup, stats_data, effective_type, searched_class, translate_mod=translate_mod
-        )
-    if _is_untranslated_foreign(hit, english, lookup):
-        hit = {"error": f"'{text}' is not English mod text and has no known translation."}
-    if "error" in hit:
-        _record_stat_error(state, text, hit, english)
-        return
-    lookup_info = (by_id, english or lookup, str(hit["text"]), roll_share)
-    value = _compute_stat_range(state, text, item, lookup_info)
-    _append_resolved_stat(state, text, hit, value, english=english)
+    hit, english = _resolve_stat_hit(
+        lookup,
+        state.data.get("stats"),
+        stat_type or suffix_type,
+        searched_class,
+        by_id=by_id,
+        translate_mod=translate_mod,
+    )
+    _finalize_stat_hit(state, text, (by_id, lookup, roll_share), hit, item=item, english=english)
 
 
 def _is_untranslated_foreign(hit: dict[str, object], english: str | None, lookup: str) -> bool:
@@ -620,18 +786,27 @@ def _is_untranslated_foreign(hit: dict[str, object], english: str | None, lookup
     return has_non_ascii_letter(lookup)
 
 
-def apply_stat_filters(state: QueryState, translate_mod: TranslateModFn) -> None:
-    searched_class = _searched_item_class(state)
-    min_matches = state.amount("min_matches")
-    raw_share = state.spec.get("roll_share")
-    roll_share = float(raw_share) if is_finite_number(raw_share) and raw_share != 0 else 1.0
-    for raw in _extract_raw_stats(state):
-        _process_one_stat(state, raw, searched_class, roll_share, translate_mod=translate_mod)
+def _parse_roll_share(raw_share: object) -> float:
+    if is_finite_number(raw_share) and raw_share != 0:
+        return float(raw_share)
+    return 1.0
+
+
+def _collect_stat_groups(state: QueryState) -> list[dict[str, object]]:
     stat_groups: list[dict[str, object]] = []
     if state.and_filters:
         stat_groups.append({"type": "and", "filters": state.and_filters, "disabled": False})
     stat_groups.extend(state.either_groups)
-    state.query["stats"] = _apply_min_matches(stat_groups, min_matches, len(state.resolved_stats))
+    return stat_groups
+
+
+def apply_stat_filters(state: QueryState, translate_mod: TranslateModFn) -> None:
+    searched_class = _searched_item_class(state)
+    min_matches = state.amount("min_matches")
+    roll_share = _parse_roll_share(state.spec.get("roll_share"))
+    for raw in _extract_raw_stats(state):
+        _process_one_stat(state, raw, searched_class, roll_share, translate_mod=translate_mod)
+    state.query["stats"] = _apply_min_matches(_collect_stat_groups(state), min_matches, len(state.resolved_stats))
 
 
 def _apply_min_matches(
@@ -657,6 +832,16 @@ def _known_stat_ids(stats_data: object) -> frozenset[str]:
     return frozenset(ids)
 
 
+def _format_weight_entry(mod: dict[str, object], known: frozenset[str]) -> dict[str, object] | None:
+    mod_id = str(mod.get("id", ""))
+    mod_weight = mod.get("weight")
+    if known and mod_id not in known:
+        return None
+    if not is_finite_number(mod_weight):
+        return None
+    return {"id": mod_id, "text": str(mod.get("text", "")), "weight": float(f"{mod_weight:.3g}")}
+
+
 def _select_weights(
     weighted_sum: dict[str, object],
     stats_data: object,
@@ -668,10 +853,9 @@ def _select_weights(
     room = max(0, max_filters - used_filter_count)
     weights: list[dict[str, object]] = []
     for mod in to_dict_list(weighted_sum.get("mods")):
-        mod_id = str(mod.get("id", ""))
-        mod_weight = mod.get("weight")
-        if (not known or mod_id in known) and is_finite_number(mod_weight):
-            weights.append({"id": mod_id, "text": str(mod.get("text", "")), "weight": float(f"{mod_weight:.3g}")})
+        formatted = _format_weight_entry(mod, known)
+        if formatted is not None:
+            weights.append(formatted)
     return weights[:room]
 
 
@@ -681,27 +865,34 @@ def _weight_filter(weight_entry: dict[str, object]) -> dict[str, object]:
     return {"id": weight_entry["id"], "value": {"weight": val}}
 
 
+def _weight_min_value(weighted_sum: dict[str, object]) -> Number:
+    raw_min = weighted_sum.get("min")
+    return clean_num(round(float(raw_min), 1)) if is_finite_number(raw_min) else 0
+
+
+def _count_group_filters(stat_groups: list[dict[str, object]]) -> int:
+    total = 0
+    for group in stat_groups:
+        total += len(to_obj_list(group.get("filters")))
+    return total
+
+
 def apply_weighted_sum(state: QueryState) -> list[dict[str, object]]:
     weighted_sum = as_str_dict(state.spec.get("weighted_sum"))
     if weighted_sum is None:
         return []
     stat_groups = to_dict_list(state.query.get("stats"))
-    used = sum(len(to_obj_list(group.get("filters"))) for group in stat_groups)
-    weights = _select_weights(weighted_sum, state.data.get("stats"), used)
+    weights = _select_weights(weighted_sum, state.data.get("stats"), _count_group_filters(stat_groups))
     if not weights:
         return []
-    raw_min = weighted_sum.get("min")
-    min_val: Number = clean_num(round(float(raw_min), 1)) if is_finite_number(raw_min) else 0
     weight_filters = [_weight_filter(w) for w in weights]
-    stat_groups.insert(0, {"type": "weight", "value": {"min": min_val}, "filters": weight_filters})
+    stat_groups.insert(0, {"type": "weight", "value": {"min": _weight_min_value(weighted_sum)}, "filters": weight_filters})
     state.query["stats"] = stat_groups
     state.put("misc_filters", "mirrored", {"option": "false"})
     return weights
 
 
-def finalize_result(state: QueryState, league: str, weights: list[dict[str, object]]) -> dict[str, object]:
-    if not state.filters:
-        state.query.pop("filters", None)
+def _warn_if_stale(state: QueryState) -> dict[str, object] | None:
     stale = as_str_dict(state.data.get("stale_data"))
     if stale:
         age = stale.get("age_hours", "?")
@@ -709,6 +900,27 @@ def finalize_result(state: QueryState, league: str, weights: list[dict[str, obje
             "pathofexile.com could not be reached, so this link was built from saved trade data "
             f"about {age} h old; a mod or league added since then may be missing."
         )
+    return stale
+
+
+def _attach_optional_result_fields(
+    result: dict[str, object],
+    state: QueryState,
+    weights: list[dict[str, object]],
+    stale: dict[str, object] | None,
+) -> None:
+    if weights:
+        result["weights"] = weights
+    if state.stat_candidates:
+        result["stat_candidates"] = state.stat_candidates
+    if stale:
+        result["stale_data"] = stale
+
+
+def finalize_result(state: QueryState, league: str, weights: list[dict[str, object]]) -> dict[str, object]:
+    if not state.filters:
+        state.query.pop("filters", None)
+    stale = _warn_if_stale(state)
     sort_spec = {"statgroup.0": "desc"} if weights else {"price": "asc"}
     payload: dict[str, object] = {"query": state.query, "sort": sort_spec}
     encoded = quote(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
@@ -723,12 +935,7 @@ def finalize_result(state: QueryState, league: str, weights: list[dict[str, obje
         "warnings": state.warnings,
         "note": _result_note(bool(weights)),
     }
-    if weights:
-        result["weights"] = weights
-    if state.stat_candidates:
-        result["stat_candidates"] = state.stat_candidates
-    if stale:
-        result["stale_data"] = stale
+    _attach_optional_result_fields(result, state, weights, stale)
     return result
 
 

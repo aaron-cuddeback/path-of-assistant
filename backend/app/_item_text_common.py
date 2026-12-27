@@ -37,6 +37,10 @@ def is_obj_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+def _filter_str_keys(parsed: dict[object, object]) -> dict[str, object]:
+    return {k: v for k, v in parsed.items() if isinstance(k, str)}
+
+
 def read_json_object_dict(path: Path) -> dict[str, object]:
     """Read a JSON object file as ``dict[str, object]``; empty dict on missing or invalid JSON."""
     try:
@@ -45,14 +49,35 @@ def read_json_object_dict(path: Path) -> dict[str, object]:
         return {}
     if not is_obj_dict(parsed):
         return {}
-    return {k: v for k, v in parsed.items() if isinstance(k, str)}
+    return _filter_str_keys(parsed)
+
+
+def _put_if_str_pair(out: dict[str, str], key: object, val: object) -> None:
+    if isinstance(key, str) and isinstance(val, str):
+        out[key] = val
 
 
 def as_str_dict(value: object) -> dict[str, str]:
     """Extract string-to-string entries from an arbitrary JSON object."""
     if not is_obj_dict(value):
         return {}
-    return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        _put_if_str_pair(out, k, v)
+    return out
+
+
+def _is_str_pair_list(item: object) -> TypeGuard[list[object]]:
+    return is_obj_list(item) and len(item) >= 2
+
+
+def _as_str_pair(item: object) -> tuple[str, str] | None:
+    if not _is_str_pair_list(item):
+        return None
+    first, second = item[0], item[1]
+    if isinstance(first, str) and isinstance(second, str):
+        return (first, second)
+    return None
 
 
 def as_str_pairs(value: object) -> list[tuple[str, str]]:
@@ -61,8 +86,9 @@ def as_str_pairs(value: object) -> list[tuple[str, str]]:
         return []
     pairs: list[tuple[str, str]] = []
     for item in value:
-        if is_obj_list(item) and len(item) >= 2 and isinstance(item[0], str) and isinstance(item[1], str):
-            pairs.append((item[0], item[1]))
+        pair = _as_str_pair(item)
+        if pair is not None:
+            pairs.append(pair)
     return pairs
 
 
@@ -85,21 +111,22 @@ def split_trailing_tags(line: str) -> tuple[str, str]:
     return line[: m.start()], m.group(1).rstrip()
 
 
+def _normalise_property_line(line: str) -> str:
+    m = LABEL_LINE_RE.match(line.strip())
+    if not m or "," not in m.group(2):
+        return line
+    sep_char = ":" if ":" in line else "："
+    head, sep, value = line.partition(sep_char)
+    return head + sep + DECIMAL_COMMA_RE.sub(".", value)
+
+
 def normalise_decimal_commas(text: str) -> str:
     """Turn the decimal comma of a property value into a point ('1,29' -> '1.29').
 
     Only ``Label: value`` lines are touched, so numbers inside mod lines stay exactly as copied,
     and a comma followed by three digits ('1,234') is left alone as a thousands separator.
     """
-    out: list[str] = []
-    for line in text.split("\n"):
-        m = LABEL_LINE_RE.match(line.strip())
-        if m and "," in m.group(2):
-            sep_char = ":" if ":" in line else "："
-            head, sep, value = line.partition(sep_char)
-            line = head + sep + DECIMAL_COMMA_RE.sub(".", value)
-        out.append(line)
-    return "\n".join(out)
+    return "\n".join(_normalise_property_line(line) for line in text.split("\n"))
 
 
 def lower_same_length(text: str) -> str:
@@ -126,14 +153,22 @@ def _compile_template(source: str) -> re.Pattern[str]:
     return re.compile("^" + "".join(parts) + "$", re.IGNORECASE)
 
 
+def _placeholder_index(raw_index: str, auto: int) -> int:
+    return int(raw_index) if raw_index else auto
+
+
+def _maybe_add_plus(fmt: str, value: str) -> str:
+    if fmt.startswith("+") and value[:1] not in "+-":
+        return "+" + value
+    return value
+
+
 def _format_placeholder(pm: re.Match[str], values: dict[str, str], auto: int) -> tuple[str, int]:
-    idx = int(pm.group(1)) if pm.group(1) else auto
+    idx = _placeholder_index(pm.group(1), auto)
     value = values.get(f"p{idx}")
     if value is None:
         raise KeyError(idx)
-    if (pm.group(2) or "").startswith("+") and value[:1] not in "+-":
-        value = "+" + value
-    return value, auto + 1
+    return _maybe_add_plus(pm.group(2) or "", value), auto + 1
 
 
 class Template:
@@ -153,13 +188,16 @@ class Template:
             self._regex = _compile_template(self.source)
         return self._regex
 
-    def apply(self, line: str) -> str | None:
+    def _match_values(self, line: str) -> dict[str, str] | None:
         if self.needle and self.needle not in line.lower():
             return None
         m = self.regex.match(line)
-        if not m:
+        return m.groupdict() if m else None
+
+    def apply(self, line: str) -> str | None:
+        values = self._match_values(line)
+        if values is None:
             return None
-        values = m.groupdict()
         auto = 0
 
         def fill(pm: re.Match[str]) -> str:
@@ -173,11 +211,26 @@ class Template:
             return None
 
 
+def _valid_pair_entries(pair: Sequence[str]) -> tuple[str, str] | None:
+    if len(pair) < 2:
+        return None
+    en, local = pair[0], pair[1]
+    return (en, local) if en and local else None
+
+
+def _template_from_pair(pair: Sequence[str]) -> Template | None:
+    entry = _valid_pair_entries(pair)
+    if entry is None or entry[0] == entry[1]:
+        return None
+    return Template(entry[1], entry[0])
+
+
 def build_reverse_templates(stats: Sequence[Sequence[str]] | Sequence[tuple[str, str]]) -> list[Template]:
     templates: list[Template] = []
     for pair in stats:
-        if len(pair) >= 2 and pair[0] and pair[1] and pair[0] != pair[1]:
-            templates.append(Template(pair[1], pair[0]))
+        tpl = _template_from_pair(pair)
+        if tpl is not None:
+            templates.append(tpl)
     return templates
 
 
@@ -196,12 +249,16 @@ def _restore_roll_ranges(text: str, saved: Sequence[tuple[str, str]]) -> str:
     return out
 
 
+def _has_roll_range(body: str) -> bool:
+    return "(" in body and bool(_ROLL_RANGE_RE.search(body))
+
+
 def apply_templates_with_ranges(templates: list[Template], body: str) -> str | None:
     """Apply reverse stat templates, also when numbers are roll ranges like '+(9-11)% to all Elemental Resistances'."""
     direct = _first_template_match(templates, body)
     if direct:
         return direct
-    if "(" not in body or not _ROLL_RANGE_RE.search(body):
+    if not _has_roll_range(body):
         return None
     saved: list[tuple[str, str]] = []
 

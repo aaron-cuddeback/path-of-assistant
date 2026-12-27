@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import queue
-import socket
 import subprocess
 import sys
 import threading
@@ -28,16 +27,18 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Protocol, TypeGuard
+from typing import Protocol
 
 # Ensure `app.*` imports resolve when executed from repo root or backend/
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+_oh = importlib.import_module("app._overlay_helpers")
 
 IS_WINDOWS = sys.platform == "win32"
 wt: ModuleType | None = importlib.import_module("ctypes.wintypes") if IS_WINDOWS else None
@@ -76,7 +77,6 @@ def _configure_logging() -> None:
         ],
     )
 
-
 # Win32 constants
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -91,8 +91,6 @@ SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SWP_FRAMECHANGED = 0x0020
-SPI_GETWORKAREA = 0x0030
-PM_REMOVE = 0x0001
 
 SW_SHOWNOACTIVATE = 4
 
@@ -113,10 +111,8 @@ Hotkey = tuple[int, int, str]
 DEFAULT_HOTKEY: Hotkey = (VK_OEM_3, 0, '"')
 
 # Keys that can't be the toggle: mouse buttons, bare modifiers / Windows keys, and Esc (the HUD's "back to mini").
-_FORBIDDEN_HOTKEY_VKS = frozenset({
-    0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x14, 0x1B,
-    0x5B, 0x5C, 0x5D, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
-})
+_FORBIDDEN_HOTKEY_VKS = frozenset({0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x14, 0x1B, 0x5B, 0x5C, 0x5D,
+                                   0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5})
 _ANCHOR_SIDES = frozenset({"left", "right"})
 VK_C = 0x43
 
@@ -131,6 +127,8 @@ MODE_GEOMETRY: dict[str, tuple[int, int]] = {
 }
 
 # The hotkey is only held while the game or the overlay itself is in front, so the key types normally elsewhere.
+# The game is recognised by its program (PathOfExile.exe, PathOfExileSteam.exe, PathOfExile_x64*.exe, ...), not by
+# window title: a browser tab or video called "Path of Exile 2 ..." must not count as the game.
 GAME_EXE_PREFIX = "pathofexile"
 GAME_WINDOW_TITLE = "path of exile 2"
 OWN_PID = os.getpid()
@@ -139,7 +137,7 @@ OWN_PID = os.getpid()
 CLIP_DEBOUNCE_SECONDS = 1.5
 
 MONITOR_DEFAULTTONULL = 0
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
 
 Anchor = tuple[int, int, str]  # (edge x, top y, "left" | "right")
 
@@ -149,7 +147,11 @@ _WINDOW_ERRORS = (OSError, RuntimeError, AttributeError, ValueError, TypeError)
 
 
 def _anchor_from_rect(rect: tuple[int, int, int, int], work: tuple[int, int, int, int] | None) -> Anchor:
-    """One shared anchor for every mode: the window's top edge plus whichever side edge faces the screen edge."""
+    """One shared anchor for every mode: the window's top edge plus whichever side edge faces the screen edge.
+
+    On the right half of the monitor the right edge is kept, so a wider drawer grows leftwards under the
+    Mini HUD instead of jumping elsewhere; on the left half the left edge is kept.
+    """
     left, top, right, _bottom = rect
     if work is not None:
         mid = (work[0] + work[2]) // 2
@@ -174,41 +176,14 @@ def _resolve_position(
         return default
     left, top, right, bottom = work_rect
     w, h = size
-    return (max(left, min(saved[0], right - w)), max(top, min(saved[1], bottom - h)))
-
-
-def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(val, dict)
-
-
-def _is_obj_mapping(val: object) -> TypeGuard[Mapping[object, object]]:
-    return isinstance(val, Mapping)
-
-
-def _is_obj_seq(val: object) -> TypeGuard[list[object] | tuple[object, ...]]:
-    return isinstance(val, (list, tuple))
-
-
-def _as_str_dict(val: object) -> dict[str, object] | None:
-    if not _is_obj_mapping(val):
-        return None
-    return {str(k): v for k, v in val.items()}
+    x = max(left, min(saved[0], right - w))
+    y = max(top, min(saved[1], bottom - h))
+    return (x, y)
 
 
 def _load_anchor(path: Path) -> Anchor | None:
     try:
-        raw = _as_str_dict(json.loads(path.read_text(encoding="utf-8")))
-        if raw is None:
-            return None
-        pair = raw["anchor"]
-        if not _is_obj_seq(pair) or len(pair) != 3:
-            raise TypeError("anchor must have 3 items")
-        x_raw, y_raw, side = pair[0], pair[1], pair[2]
-        if side not in _ANCHOR_SIDES or isinstance(x_raw, bool) or isinstance(y_raw, bool):
-            return None
-        if not isinstance(x_raw, (int, float, str)) or not isinstance(y_raw, (int, float, str)):
-            raise TypeError("anchor coordinates must be numeric")
-        return (int(x_raw), int(y_raw), str(side))
+        return _oh.parse_anchor_payload(json.loads(path.read_text(encoding="utf-8")), _ANCHOR_SIDES)
     except _ANCHOR_ERRORS:
         return None
 
@@ -221,40 +196,23 @@ def _save_anchor(path: Path, anchor: Anchor) -> None:
         logger.debug("Could not save overlay position: %s", exc)
 
 
-def _parse_hotkey_ints(vk: object, mods: object) -> tuple[int, int]:
-    if isinstance(vk, bool) or isinstance(mods, bool):
-        raise ValueError("Unrecognised key.")
-    if not isinstance(vk, (int, float, str)) or not isinstance(mods, (int, float, str)):
-        raise ValueError("Unrecognised key.")
-    try:
-        return int(vk), int(mods)
-    except (TypeError, ValueError):
-        raise ValueError("Unrecognised key.") from None
-
-
-def _check_hotkey_rules(vk_i: int, mods_i: int) -> None:
+def _validate_hotkey(vk: object, mods: object, label: object) -> Hotkey:
+    """Normalise a hotkey chosen in the overlay settings; raises ValueError with a message the UI can show."""
+    vk_i, mods_i = _oh.parse_hotkey_ints(vk, mods)
     if not 0x01 <= vk_i <= 0xFE or vk_i in _FORBIDDEN_HOTKEY_VKS:
         raise ValueError("That key can't be used. Pick another one.")
     if mods_i & ~HOTKEY_MOD_MASK:
         raise ValueError("Only Ctrl, Alt and Shift can be combined with the key.")
     if vk_i == VK_C and mods_i == MOD_CONTROL:
         raise ValueError("Ctrl+C is how PoE 2 copies items. Pick another key.")
-
-
-def _validate_hotkey(vk: object, mods: object, label: object) -> Hotkey:
-    """Normalise a hotkey chosen in the overlay settings; raises ValueError with a message the UI can show."""
-    vk_i, mods_i = _parse_hotkey_ints(vk, mods)
-    _check_hotkey_rules(vk_i, mods_i)
     text = str(label or "").strip()[:24] or f"Key {vk_i}"
     return (vk_i, mods_i, text)
 
 
 def _load_hotkey(path: Path) -> Hotkey:
     try:
-        loaded = _as_str_dict(json.loads(path.read_text(encoding="utf-8")))
-        if loaded is None:
-            return DEFAULT_HOTKEY
-        raw = _as_str_dict(loaded["hotkey"])
+        loaded = _oh.as_str_dict(json.loads(path.read_text(encoding="utf-8")))
+        raw = _oh.as_str_dict(loaded["hotkey"]) if loaded is not None else None
         if raw is None:
             return DEFAULT_HOTKEY
         return _validate_hotkey(raw["vk"], raw.get("mods", 0), raw.get("label"))
@@ -262,18 +220,10 @@ def _load_hotkey(path: Path) -> Hotkey:
         return DEFAULT_HOTKEY
 
 
-def _read_json_dict(path: Path) -> dict[str, object]:
-    try:
-        parsed = _as_str_dict(json.loads(path.read_text(encoding="utf-8")))
-        return parsed if parsed is not None else {}
-    except (OSError, json.JSONDecodeError, ValueError):
-        return {}
-
-
 def _save_hotkey(path: Path, hotkey: Hotkey) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = _read_json_dict(path)
+        data = _oh.read_json_dict(path)
         vk, mods, label = hotkey
         data["hotkey"] = {"vk": vk, "mods": mods, "label": label}
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -290,6 +240,7 @@ def _is_game_window(title: str, exe: str) -> bool:
     """True when a window with this title and program is Path of Exile 2 itself."""
     if exe:
         return exe.lower().startswith(GAME_EXE_PREFIX)
+    # Program name unavailable (rare): fall back to the game's exact window title, never a substring.
     return title.strip().lower() == GAME_WINDOW_TITLE
 
 
@@ -301,7 +252,11 @@ def _hotkey_allowed(title: str, exe: str, pid: int, own_pid: int = OWN_PID) -> b
 
 
 def _clipboard_read_allowed(title: str, exe: str) -> bool:
-    """The automatic watcher reads the clipboard text only for a copy made in the game window."""
+    """The automatic watcher reads the clipboard text only for a copy made in the game window.
+
+    A copy made in any other program (a browser, a chat, a password manager) is never read; to compare
+    an item copied elsewhere the player uses the manual "Compare clipboard item" button or pastes it.
+    """
     return _is_game_window(title, exe)
 
 
@@ -309,116 +264,141 @@ def _is_new_clip(text: str, now: float, last_text: str, last_at: float) -> bool:
     return text != last_text or (now - last_at) >= CLIP_DEBOUNCE_SECONDS
 
 
-def _make_monitor_info_class(wintypes: ModuleType) -> type[ctypes.Structure]:
-    class _MonitorInfo(ctypes.Structure):
+_user32: object = None
+_kernel32: object = None
+MONITORINFO: type[ctypes.Structure] | None = None
+
+# Properly typed 64-bit Win32 prototypes (critical: untyped ctypes truncates 64-bit HWND & HWND_TOPMOST!)
+if IS_WINDOWS and wt is not None:
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    _user32.FindWindowW.restype = wt.HWND
+
+    _user32.IsWindow.argtypes = [wt.HWND]
+    _user32.IsWindow.restype = wt.BOOL
+
+    _user32.IsWindowVisible.argtypes = [wt.HWND]
+    _user32.IsWindowVisible.restype = wt.BOOL
+
+    _user32.IsIconic.argtypes = [wt.HWND]
+    _user32.IsIconic.restype = wt.BOOL
+
+    _user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = wt.LONG
+
+    _user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    _user32.GetWindowRect.restype = wt.BOOL
+
+    class MONITORINFO(ctypes.Structure):
         _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("rcMonitor", wintypes.RECT),
-            ("rcWork", wintypes.RECT),
-            ("dwFlags", wintypes.DWORD),
+            ("cbSize", wt.DWORD),
+            ("rcMonitor", wt.RECT),
+            ("rcWork", wt.RECT),
+            ("dwFlags", wt.DWORD),
         ]
 
-    return _MonitorInfo
+    _user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+    _user32.MonitorFromPoint.restype = wt.HMONITOR
 
+    _user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+    _user32.GetMonitorInfoW.restype = wt.BOOL
 
-def _setup_window_protos(user32: object, wintypes: ModuleType, monitor_info_cls: type[ctypes.Structure]) -> None:
-    specs: tuple[tuple[str, list[object], object], ...] = (
-        ("FindWindowW", [wintypes.LPCWSTR, wintypes.LPCWSTR], wintypes.HWND),
-        ("IsWindow", [wintypes.HWND], wintypes.BOOL),
-        ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
-        ("IsIconic", [wintypes.HWND], wintypes.BOOL),
-        ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], wintypes.LONG),
-        ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
-        ("MonitorFromPoint", [wintypes.POINT, wintypes.DWORD], wintypes.HMONITOR),
-        ("GetMonitorInfoW", [wintypes.HMONITOR, ctypes.POINTER(monitor_info_cls)], wintypes.BOOL),
-        ("SetWindowLongW", [wintypes.HWND, ctypes.c_int, wintypes.LONG], wintypes.LONG),
-        ("SetWindowPos", [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL),
-        ("SetLayeredWindowAttributes", [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD], wintypes.BOOL),
-        ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
-        ("SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
-        ("GetForegroundWindow", [], wintypes.HWND),
-        ("GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
-        ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
-        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
-    )
-    for name, argtypes, restype in specs:
-        fn = getattr(user32, name)
-        fn.argtypes = argtypes
-        fn.restype = restype
+    _user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, wt.LONG]
+    _user32.SetWindowLongW.restype = wt.LONG
 
+    _user32.SetWindowPos.argtypes = [
+        wt.HWND,
+        wt.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wt.UINT,
+    ]
+    _user32.SetWindowPos.restype = wt.BOOL
 
-def _setup_input_and_process_protos(user32: object, kernel32: object, wintypes: ModuleType) -> None:
-    user_specs: tuple[tuple[str, list[object], object], ...] = (
-        ("SystemParametersInfoW", [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT], wintypes.BOOL),
-        ("GetSystemMetrics", [ctypes.c_int], ctypes.c_int),
-        ("RegisterHotKey", [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT], wintypes.BOOL),
-        ("UnregisterHotKey", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
-        ("PeekMessageW", [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT], wintypes.BOOL),
-        ("GetClipboardSequenceNumber", [], wintypes.DWORD),
-        ("IsClipboardFormatAvailable", [wintypes.UINT], wintypes.BOOL),
-        ("OpenClipboard", [wintypes.HWND], wintypes.BOOL),
-        ("CloseClipboard", [], wintypes.BOOL),
-        ("GetClipboardData", [wintypes.UINT], wintypes.HANDLE),
-    )
-    for name, argtypes, restype in user_specs:
-        fn = getattr(user32, name)
-        fn.argtypes = argtypes
-        fn.restype = restype
-    for name, argtypes, restype in (
-        ("GetDpiForWindow", [wintypes.HWND], wintypes.UINT),
-    ):
-        if hasattr(user32, name):
-            fn = getattr(user32, name)
-            fn.argtypes = argtypes
-            fn.restype = restype
-    kern_specs: tuple[tuple[str, list[object], object], ...] = (
-        ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
-        ("QueryFullProcessImageNameW", [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
-        ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
-        ("GlobalLock", [wintypes.HGLOBAL], ctypes.c_void_p),
-        ("GlobalUnlock", [wintypes.HGLOBAL], wintypes.BOOL),
-    )
-    for name, argtypes, restype in kern_specs:
-        fn = getattr(kernel32, name)
-        fn.argtypes = argtypes
-        fn.restype = restype
+    _user32.SetLayeredWindowAttributes.argtypes = [
+        wt.HWND,
+        wt.COLORREF,
+        wt.BYTE,
+        wt.DWORD,
+    ]
+    _user32.SetLayeredWindowAttributes.restype = wt.BOOL
 
+    _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wt.BOOL
 
-def _as_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return default
-    return default
+    _user32.SetForegroundWindow.argtypes = [wt.HWND]
+    _user32.SetForegroundWindow.restype = wt.BOOL
 
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wt.HWND
 
-def _last_win32_error() -> int:
-    getter: object = getattr(ctypes, "get_last_error", None)
-    return _as_int(getter()) if callable(getter) else 0
+    _user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
 
+    _user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
 
-def _init_win32() -> tuple[object, object, type[ctypes.Structure] | None]:
-    if not (IS_WINDOWS and wt is not None):
-        return None, None, None
-    win_dll: object = getattr(ctypes, "WinDLL", None)
-    if not callable(win_dll):
-        return None, None, None
-    u32: object = win_dll("user32", use_last_error=True)
-    k32: object = win_dll("kernel32", use_last_error=True)
-    mon_cls = _make_monitor_info_class(wt)
-    _setup_window_protos(u32, wt, mon_cls)
-    _setup_input_and_process_protos(u32, k32, wt)
-    return u32, k32, mon_cls
+    _user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wt.DWORD
 
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
 
-_user32, _kernel32, MONITORINFO = _init_win32()
+    _kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
+
+    _user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+    _user32.SystemParametersInfoW.restype = wt.BOOL
+
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+
+    if hasattr(_user32, "GetDpiForWindow"):
+        _user32.GetDpiForWindow.argtypes = [wt.HWND]
+        _user32.GetDpiForWindow.restype = wt.UINT
+
+    _user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+    _user32.RegisterHotKey.restype = wt.BOOL
+
+    _user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+    _user32.UnregisterHotKey.restype = wt.BOOL
+
+    _user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wt.MSG),
+        wt.HWND,
+        wt.UINT,
+        wt.UINT,
+        wt.UINT,
+    ]
+    _user32.PeekMessageW.restype = wt.BOOL
+
+    _user32.GetClipboardSequenceNumber.argtypes = []
+    _user32.GetClipboardSequenceNumber.restype = wt.DWORD
+
+    _user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wt.BOOL
+
+    _user32.OpenClipboard.argtypes = [wt.HWND]
+    _user32.OpenClipboard.restype = wt.BOOL
+
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wt.BOOL
+
+    _user32.GetClipboardData.argtypes = [wt.UINT]
+    _user32.GetClipboardData.restype = wt.HANDLE
+
+    _kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+    _kernel32.GlobalLock.restype = ctypes.c_void_p
+
+    _kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+    _kernel32.GlobalUnlock.restype = wt.BOOL
 
 
 def _read_server_token() -> str:
@@ -433,71 +413,30 @@ def _read_server_token() -> str:
         return ""
 
 
-def _auth_headers(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    headers = dict(extra or {})
-    token = _read_server_token()
-    if token:
-        headers["X-POA-Token"] = token
-    return headers
-
-
-def _decode_json_dict(raw: bytes) -> dict[str, object] | None:
-    parsed: object = json.loads(raw.decode("utf-8"))
-    return _as_str_dict(parsed) if _is_obj_dict(parsed) else None
-
-
 def _http_get_json(url: str, timeout: float = 2.0) -> dict[str, object] | None:
-    req = urllib.request.Request(url, headers=_auth_headers(), method="GET")
+    req = urllib.request.Request(url, headers=_oh.auth_headers(_read_server_token()), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                return _decode_json_dict(resp.read())
+            return _oh.decode_json_dict(resp.read()) if resp.status == 200 else None
     except _HTTP_ERRORS:
         return None
-    return None
 
 
 def _http_post_json(url: str, payload: Mapping[str, object], timeout: float = 5.0) -> dict[str, object] | None:
     data = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
-    headers = _auth_headers({"Content-Type": "application/json", "Accept": "application/json"})
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    headers = _oh.auth_headers(_read_server_token(), {"Content-Type": "application/json", "Accept": "application/json"})
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return _decode_json_dict(resp.read())
+            return _oh.decode_json_dict(resp.read())
     except _HTTP_ERRORS as exc:
         logger.debug("POST %s failed: %s", url, exc)
         return None
-
-
-def _candidate_ports() -> list[int]:
-    port_file = BACKEND_DIR / "data" / "server_port.txt"
-    candidates: list[int] = []
-    try:
-        saved = port_file.read_text(encoding="utf-8").strip()
-        if saved.isdigit():
-            candidates.append(int(saved))
-    except OSError:
-        pass
-    candidates.extend(p for p in range(8765, 8776) if p not in candidates)
-    return candidates
-
-
-def _find_running_port(candidates: list[int]) -> int | None:
-    for port in candidates:
-        if _http_get_json(f"http://127.0.0.1:{port}/api/overlay/state", timeout=0.8):
-            return port
-    return None
-
-
-def _find_free_port() -> int:
-    for port in range(8765, 8776):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return 8765
 
 
 def _resolve_server_port(explicit_port: int | None = None) -> int:
@@ -507,37 +446,10 @@ def _resolve_server_port(explicit_port: int | None = None) -> int:
     env_port = os.environ.get("PORT", "").strip()
     if env_port.isdigit():
         return int(env_port)
-    running = _find_running_port(_candidate_ports())
-    return running if running is not None else _find_free_port()
-
-
-def _record_server_port(port: int) -> None:
-    try:
-        port_file = BACKEND_DIR / "data" / "server_port.txt"
-        port_file.parent.mkdir(parents=True, exist_ok=True)
-        port_file.write_text(str(port), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def _resolve_python_exe() -> str:
-    python_exe = sys.executable
-    if IS_WINDOWS and python_exe.lower().endswith("pythonw.exe"):
-        candidate = Path(python_exe).with_name("python.exe")
-        if candidate.is_file():
-            return str(candidate)
-    return python_exe
-
-
-def _wait_for_backend(proc: subprocess.Popen[bytes], overlay_state_url: str, port: int) -> subprocess.Popen[bytes]:
-    for _ in range(40):
-        time.sleep(0.35)
-        if _http_get_json(overlay_state_url, timeout=1.0):
-            logger.info("Backend server ready on http://127.0.0.1:%d", port)
-            return proc
-        if proc.poll() is not None:
-            raise RuntimeError(f"Backend server exited early with code {proc.returncode}.")
-    raise RuntimeError("Timed out waiting for local FastAPI server to start.")
+    for p in _oh.candidate_ports(BACKEND_DIR / "data" / "server_port.txt"):
+        if _http_get_json(f"http://127.0.0.1:{p}/api/overlay/state", timeout=0.8):
+            return p
+    return _oh.find_free_port()
 
 
 def _ensure_backend_running(port: int) -> subprocess.Popen[bytes] | None:
@@ -547,20 +459,19 @@ def _ensure_backend_running(port: int) -> subprocess.Popen[bytes] | None:
         logger.info("Reusing existing Path of Assistant server on port %d.", port)
         return None
     logger.info("Starting local Path of Assistant server on port %d...", port)
-    _record_server_port(port)
-    creation_flags = 0x08000000 if IS_WINDOWS else 0
+    _oh.record_server_port(BACKEND_DIR / "data" / "server_port.txt", port)
+    creation_flags = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
+    python_exe = _oh.resolve_python_exe(sys.executable, is_windows=IS_WINDOWS)
     proc = subprocess.Popen(
-        [_resolve_python_exe(), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        [python_exe, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(BACKEND_DIR),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
     )
-    return _wait_for_backend(proc, overlay_state_url, port)
-
-
-def _win32_call(lib: object, name: str, *args: object) -> object:
-    return getattr(lib, name)(*args)
+    _oh.wait_for_backend(proc.poll, time.sleep, lambda: _http_get_json(overlay_state_url, timeout=1.0), port)
+    logger.info("Backend server ready on http://127.0.0.1:%d", port)
+    return proc
 
 
 def _get_screen_work_area() -> tuple[int, int, int, int]:
@@ -568,23 +479,24 @@ def _get_screen_work_area() -> tuple[int, int, int, int]:
     if not IS_WINDOWS or wt is None:
         return (0, 0, 1920, 1080)
     rect = wt.RECT()
-    if _win32_call(_user32, "SystemParametersInfoW", SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+    SPI_GETWORKAREA = 0x0030
+    if _oh.win32_call(_user32, "SystemParametersInfoW", SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
         return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-    w = _as_int(_win32_call(_user32, "GetSystemMetrics", 0), 1920) or 1920
-    h = _as_int(_win32_call(_user32, "GetSystemMetrics", 1), 1080) or 1080
-    return (0, 0, w, h)
+    w = _oh.as_int(_oh.win32_call(_user32, "GetSystemMetrics", 0), 1920)
+    h = _oh.as_int(_oh.win32_call(_user32, "GetSystemMetrics", 1), 1080)
+    return (0, 0, w or 1920, h or 1080)
 
 
 def _monitor_work_area_at(x: int, y: int) -> tuple[int, int, int, int] | None:
-    """Work area of the monitor containing (x, y), or None if that point is on no monitor."""
+    """Work area of the monitor containing (x, y), or None if that point is on no monitor (e.g. unplugged)."""
     if not IS_WINDOWS or wt is None or MONITORINFO is None:
         return None
-    hmon = _win32_call(_user32, "MonitorFromPoint", wt.POINT(x, y), MONITOR_DEFAULTTONULL)
+    hmon = _oh.win32_call(_user32, "MonitorFromPoint", wt.POINT(x, y), MONITOR_DEFAULTTONULL)
     if not hmon:
         return None
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
-    if not _win32_call(_user32, "GetMonitorInfoW", hmon, ctypes.byref(info)):
+    if not _oh.win32_call(_user32, "GetMonitorInfoW", hmon, ctypes.byref(info)):
         return None
     r = info.rcWork
     return (int(r.left), int(r.top), int(r.right), int(r.bottom))
@@ -593,82 +505,52 @@ def _monitor_work_area_at(x: int, y: int) -> tuple[int, int, int, int] | None:
 def _find_window_hwnd(title: str) -> int:
     if not IS_WINDOWS:
         return 0
-    return _as_int(_win32_call(_user32, "FindWindowW", None, title))
+    return _oh.as_int(_oh.win32_call(_user32, "FindWindowW", None, title))
 
 
 def _get_foreground_title() -> str:
     if not IS_WINDOWS:
         return ""
-    hwnd = _win32_call(_user32, "GetForegroundWindow")
+    hwnd = _oh.win32_call(_user32, "GetForegroundWindow")
     if not hwnd:
         return ""
-    length = _as_int(_win32_call(_user32, "GetWindowTextLengthW", hwnd))
+    length = _oh.as_int(_oh.win32_call(_user32, "GetWindowTextLengthW", hwnd))
     if length <= 0:
         return ""
     buf = ctypes.create_unicode_buffer(length + 1)
-    _win32_call(_user32, "GetWindowTextW", hwnd, buf, length + 1)
+    _oh.win32_call(_user32, "GetWindowTextW", hwnd, buf, length + 1)
     return str(buf.value)
 
 
-def _query_process_exe(pid_value: int) -> str:
-    if not pid_value or wt is None:
-        return ""
-    handle = _win32_call(_kernel32, "OpenProcess", PROCESS_QUERY_LIMITED_INFORMATION, False, pid_value)
-    if not handle:
-        return ""
-    try:
-        buf = ctypes.create_unicode_buffer(1024)
-        size = wt.DWORD(len(buf))
-        if _win32_call(_kernel32, "QueryFullProcessImageNameW", handle, 0, buf, ctypes.byref(size)):
-            return Path(str(buf.value)).name
-        return ""
-    finally:
-        _win32_call(_kernel32, "CloseHandle", handle)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def _foreground_window_info() -> tuple[str, str, int]:
     """(title, program file name, pid) of the foreground window; empty values when unknown."""
     if not IS_WINDOWS or wt is None:
         return ("", "", 0)
-    hwnd = _win32_call(_user32, "GetForegroundWindow")
+    hwnd = _oh.win32_call(_user32, "GetForegroundWindow")
     if not hwnd:
         return ("", "", 0)
     title = _get_foreground_title()
     pid = wt.DWORD()
-    _win32_call(_user32, "GetWindowThreadProcessId", hwnd, ctypes.byref(pid))
+    _oh.win32_call(_user32, "GetWindowThreadProcessId", hwnd, ctypes.byref(pid))
     pid_val = int(pid.value)
-    return (title, _query_process_exe(pid_val), pid_val)
+    exe = _oh.query_process_exe(_kernel32, wt, pid_val, PROCESS_QUERY_LIMITED_INFORMATION)
+    return (title, exe, pid_val)
 
 
 def _foreground_is_game_or_overlay() -> bool:
     return _hotkey_allowed(*_foreground_window_info())
 
 
-def _read_hglobal_text(handle: object) -> str:
-    ptr = _win32_call(_kernel32, "GlobalLock", handle)
-    if not ptr:
-        return ""
-    try:
-        return ctypes.wstring_at(ptr) if isinstance(ptr, int) else ""
-    finally:
-        _win32_call(_kernel32, "GlobalUnlock", handle)
-
-
-def _read_open_clipboard() -> str:
-    try:
-        handle = _win32_call(_user32, "GetClipboardData", CF_UNICODETEXT)
-        return _read_hglobal_text(handle) if handle else ""
-    finally:
-        _win32_call(_user32, "CloseClipboard")
-
-
 def _read_clipboard_text() -> str:
     """Safely read Unicode text from the Windows clipboard without extra dependencies."""
-    if not IS_WINDOWS or not _win32_call(_user32, "IsClipboardFormatAvailable", CF_UNICODETEXT):
+    if not IS_WINDOWS or not _oh.win32_call(_user32, "IsClipboardFormatAvailable", CF_UNICODETEXT):
         return ""
     for _ in range(3):
-        if _win32_call(_user32, "OpenClipboard", None):
-            return _read_open_clipboard()
+        if _oh.win32_call(_user32, "OpenClipboard", None):
+            return _oh.read_open_clipboard(_user32, _kernel32, CF_UNICODETEXT)
         time.sleep(0.02)
     return ""
 
@@ -676,20 +558,7 @@ def _read_clipboard_text() -> str:
 def _get_clipboard_seq() -> int:
     if not IS_WINDOWS:
         return 0
-    return _as_int(_win32_call(_user32, "GetClipboardSequenceNumber"))
-
-
-def _compute_anchor_geometry(mode: str, scale: float = 1.0) -> tuple[int, int, int, int]:
-    left, top, right, bottom = _get_screen_work_area()
-    base_w, base_h = MODE_GEOMETRY.get(mode, MODE_GEOMETRY["mini"])
-    margin = int(round(12 * scale))
-    avail_w = max(320, right - left)
-    avail_h = max(200, bottom - top)
-    w = min(int(round(base_w * scale)), avail_w - margin * 2)
-    h = min(int(round(base_h * scale)), avail_h - margin * 2)
-    if mode == "mini":
-        return (left + (avail_w - w) // 2, top + int(round(8 * scale)), w, h)
-    return (right - w - margin, top + margin, w, h)
+    return _oh.as_int(_oh.win32_call(_user32, "GetClipboardSequenceNumber"))
 
 
 @dataclass
@@ -718,11 +587,18 @@ class OverlayController:
         self._last_clip_seq = _get_clipboard_seq()
         self._last_clip_text = ""
         self._last_clip_at = 0.0
+        # Items waiting for the compare request, sent by their own thread so a slow backend never
+        # stalls the clipboard / focus / topmost poll loop.
         self._clip_compare_queue: queue.Queue[str] = queue.Queue()
+        # Geometry changes come from the JS bridge, hotkey and clipboard threads: serialise them.
         self._geom_lock = threading.RLock()
+        # One remembered anchor shared by mini, compare and drawer, persisted so a restart reopens in the same spot.
         self._anchor: Anchor | None = _load_anchor(POSITIONS_PATH)
+        # Where we last put the window; if it is somewhere else now, the user dragged it.
         self._last_applied: tuple[int, int] | None = None
+        # The drawer toggle; the hotkey thread re-registers whenever this changes.
         self._hotkey: Hotkey = _load_hotkey(SETTINGS_PATH)
+        # While the settings panel is listening for a new key, release the old one so it can be picked again.
         self._hotkey_paused = False
 
     def attach_window(self, window: OverlayWindow) -> None:
@@ -731,17 +607,10 @@ class OverlayController:
     def _ensure_hwnd(self) -> int:
         if not IS_WINDOWS:
             return 0
-        if self._hwnd and _win32_call(_user32, "IsWindow", self._hwnd):
+        if self._hwnd and _oh.win32_call(_user32, "IsWindow", self._hwnd):
             return self._hwnd
         self._hwnd = _find_window_hwnd(OVERLAY_TITLE)
         return self._hwnd
-
-    def _desired_ex_style(self, hwnd: int) -> int:
-        ex_style = _as_int(_win32_call(_user32, "GetWindowLongW", hwnd, GWL_EXSTYLE))
-        ex_style |= WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-        if self._click_through and self._mode == "mini":
-            return ex_style | WS_EX_TRANSPARENT
-        return ex_style & ~WS_EX_TRANSPARENT
 
     def _apply_win32_styles(self, *, ensure_visible: bool = False) -> None:
         if not IS_WINDOWS:
@@ -749,14 +618,21 @@ class OverlayController:
         hwnd = self._ensure_hwnd()
         if not hwnd:
             return
-        _win32_call(_user32, "SetWindowLongW", hwnd, GWL_EXSTYLE, self._desired_ex_style(hwnd))
+        ex_style = _oh.as_int(_oh.win32_call(_user32, "GetWindowLongW", hwnd, GWL_EXSTYLE))
+        ex_style |= WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        if self._click_through and self._mode == "mini":
+            ex_style |= WS_EX_TRANSPARENT
+        else:
+            ex_style &= ~WS_EX_TRANSPARENT
+        _oh.win32_call(_user32, "SetWindowLongW", hwnd, GWL_EXSTYLE, ex_style)
         alpha = max(90, min(255, int(round(self._opacity * 255))))
-        _win32_call(_user32, "SetLayeredWindowAttributes", hwnd, 0, alpha, LWA_ALPHA)
+        _oh.win32_call(_user32, "SetLayeredWindowAttributes", hwnd, 0, alpha, LWA_ALPHA)
+
         flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
         if ensure_visible:
             flags |= SWP_SHOWWINDOW
-        if not _win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags):
-            logger.warning("SetWindowPos(HWND_TOPMOST) returned False (err=%s)", _last_win32_error())
+        if not _oh.win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags):
+            logger.warning("SetWindowPos(HWND_TOPMOST) returned False (err=%s)", _oh.last_win32_error())
 
     def _get_dpi_scale(self) -> float:
         if not IS_WINDOWS:
@@ -765,14 +641,15 @@ class OverlayController:
         if not hwnd or not hasattr(_user32, "GetDpiForWindow"):
             return 1.0
         try:
-            dpi = _as_int(_win32_call(_user32, "GetDpiForWindow", hwnd))
+            dpi = _oh.as_int(_oh.win32_call(_user32, "GetDpiForWindow", hwnd))
             return dpi / 96.0 if 72 <= dpi <= 384 else 1.0
         except (OSError, TypeError, ValueError, AttributeError):
             return 1.0
 
     def _anchor_geometry(self, mode: str, *, physical: bool = False) -> tuple[int, int, int, int]:
         scale = self._get_dpi_scale() if physical else 1.0
-        return _compute_anchor_geometry(mode, scale)
+        base = MODE_GEOMETRY.get(mode, MODE_GEOMETRY["mini"])
+        return _oh.compute_anchor_geometry(_get_screen_work_area(), base, mode, scale)
 
     def _dispatch_ui_command(self, command: str, payload: Mapping[str, object] | None = None) -> None:
         """Push overlay mode/tab commands directly to WebView2 JS (0ms) + SSE fallback."""
@@ -786,26 +663,24 @@ class OverlayController:
                 self.window.evaluate_js(js)
             except _WINDOW_ERRORS as exc:
                 logger.debug("evaluate_js command(%s) failed: %s", command, exc)
-        _http_post_json(f"{self.base_url}/api/overlay/command", {"command": command, "payload": data})
+        _http_post_json(
+            f"{self.base_url}/api/overlay/command",
+            {"command": command, "payload": data},
+        )
 
     def _get_current_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         if not IS_WINDOWS or not hwnd or wt is None:
             return None
         r = wt.RECT()
-        if _win32_call(_user32, "GetWindowRect", hwnd, ctypes.byref(r)):
+        if _oh.win32_call(_user32, "GetWindowRect", hwnd, ctypes.byref(r)):
             return (int(r.left), int(r.top), int(r.right), int(r.bottom))
         return None
-
-    def _has_moved_significantly(self, cur: tuple[int, int, int, int]) -> bool:
-        if self._last_applied is None:
-            return False
-        return abs(cur[0] - self._last_applied[0]) > 2 or abs(cur[1] - self._last_applied[1]) > 2
 
     def _draggable_hwnd(self) -> int:
         if self._last_applied is None or not self._visible or self._hidden_by_focus:
             return 0
         hwnd = self._ensure_hwnd()
-        if not hwnd or _win32_call(_user32, "IsIconic", hwnd) or not _win32_call(_user32, "IsWindowVisible", hwnd):
+        if not hwnd or _oh.win32_call(_user32, "IsIconic", hwnd) or not _oh.win32_call(_user32, "IsWindowVisible", hwnd):
             return 0
         return hwnd
 
@@ -814,7 +689,9 @@ class OverlayController:
         with self._geom_lock:
             hwnd = self._draggable_hwnd()
             cur = self._get_current_rect(hwnd) if hwnd else None
-            if cur is None or not self._has_moved_significantly(cur):
+            if cur is None or self._last_applied is None:
+                return
+            if abs(cur[0] - self._last_applied[0]) <= 2 and abs(cur[1] - self._last_applied[1]) <= 2:
                 return
             work = _monitor_work_area_at((cur[0] + cur[2]) // 2, cur[1] + 8)
             if work is None:
@@ -824,13 +701,6 @@ class OverlayController:
             _save_anchor(POSITIONS_PATH, self._anchor)
             logger.info("Remembered overlay anchor %s (dragged in %s mode)", self._anchor, self._mode)
 
-    def _geometry_target(self, mode: str) -> tuple[int, int, int, int]:
-        dx, dy, w, h = self._anchor_geometry(mode, physical=True)
-        saved = _origin_from_anchor(self._anchor, (w, h)) if self._anchor else None
-        work = _monitor_work_area_at(saved[0] + w // 2, saved[1] + 8) if saved else None
-        x, y = _resolve_position(saved, (w, h), work, (dx, dy))
-        return x, y, w, h
-
     def _apply_win32_geometry(self, mode: str, *, activate: bool = False) -> None:
         if not IS_WINDOWS:
             return
@@ -838,23 +708,25 @@ class OverlayController:
         if not hwnd:
             return
         with self._geom_lock:
-            x, y, w, h = self._geometry_target(mode)
+            dx, dy, w, h = self._anchor_geometry(mode, physical=True)
+            x, y = _oh.resolve_geometry_origin(self._anchor, (w, h), (dx, dy), _monitor_work_area_at)
             flags = SWP_SHOWWINDOW | SWP_FRAMECHANGED | (0 if activate else SWP_NOACTIVATE)
-            if not _win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, x, y, w, h, flags):
-                logger.warning("SetWindowPos geometry failed (err=%s)", _last_win32_error())
+            if not _oh.win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, x, y, w, h, flags):
+                logger.warning("SetWindowPos geometry failed (err=%s)", _oh.last_win32_error())
             self._last_applied = (x, y)
         if activate:
-            _win32_call(_user32, "SetForegroundWindow", hwnd)
+            _oh.win32_call(_user32, "SetForegroundWindow", hwnd)
 
-    def _place_window_for_mode(self, mode: str, *, activate: bool) -> None:
+    def _place_window_for_mode(self, mode: str, *, activate: bool, ensure_shown: bool = True) -> None:
         if self.window is None:
             return
-        if not self._visible or self._hidden_by_focus:
+        if ensure_shown and (not self._visible or self._hidden_by_focus):
             self._visible = True
             self._hidden_by_focus = False
             self.window.show()
         if IS_WINDOWS and self._ensure_hwnd():
-            self._apply_win32_styles(ensure_visible=True)
+            if ensure_shown:
+                self._apply_win32_styles(ensure_visible=True)
             self._apply_win32_geometry(mode, activate=activate)
             return
         x, y, w, h = self._anchor_geometry(mode, physical=False)
@@ -862,40 +734,36 @@ class OverlayController:
         self.window.move(x, y)
 
     def set_mode(self, mode: str, *, activate: bool = False) -> dict[str, object]:
-        target_mode = mode if mode in MODE_GEOMETRY else "mini"
+        if mode not in MODE_GEOMETRY:
+            mode = "mini"
+        # Save where the user left the current mode before it is resized/moved for the next one
         self._remember_user_position()
+        unlocked = False
         with self._lock:
-            self._mode = target_mode
-            unlocked = target_mode != "mini" and self._click_through
-            if unlocked:
+            self._mode = mode
+            # Automatically unlock click-through whenever expanding into compare or drawer
+            if mode != "mini" and self._click_through:
                 self._click_through = False
+                unlocked = True
         if unlocked:
+            # Otherwise the HUD keeps showing the lock badge after the drawer key unlocked the window
             self._publish_click_through(False)
         try:
-            self._place_window_for_mode(target_mode, activate=activate)
+            self._place_window_for_mode(mode, activate=activate)
         except _WINDOW_ERRORS as exc:
-            logger.warning("set_mode(%s) failed: %s", target_mode, exc)
+            logger.warning("set_mode(%s) failed: %s", mode, exc)
         return {"mode": self._mode, "click_through": self._click_through}
 
     def set_opacity(self, opacity: float) -> dict[str, object]:
         with self._lock:
             self._opacity = max(0.35, min(1.0, float(opacity)))
+        # Only update layered alpha directly — never trigger SWP_FRAMECHANGED (prevents vertical jitter!)
         if IS_WINDOWS:
             hwnd = self._ensure_hwnd()
             if hwnd:
                 alpha = max(90, min(255, int(round(self._opacity * 255))))
-                _win32_call(_user32, "SetLayeredWindowAttributes", hwnd, 0, alpha, LWA_ALPHA)
+                _oh.win32_call(_user32, "SetLayeredWindowAttributes", hwnd, 0, alpha, LWA_ALPHA)
         return {"opacity": self._opacity}
-
-    def _shrink_to_mini(self) -> None:
-        if self.window is None:
-            return
-        if IS_WINDOWS and self._ensure_hwnd():
-            self._apply_win32_geometry("mini", activate=False)
-            return
-        x, y, w, h = self._anchor_geometry("mini", physical=False)
-        self.window.resize(w, h)
-        self.window.move(x, y)
 
     def set_click_through(self, enabled: bool) -> dict[str, object]:
         self._remember_user_position()
@@ -905,7 +773,7 @@ class OverlayController:
                 self._mode = "mini"
         if self._click_through:
             try:
-                self._shrink_to_mini()
+                self._place_window_for_mode("mini", activate=False, ensure_shown=False)
             except _WINDOW_ERRORS as exc:
                 logger.debug("shrink_to_mini failed: %s", exc)
         self._apply_win32_styles(ensure_visible=True)
@@ -916,19 +784,14 @@ class OverlayController:
             self._auto_compare_clipboard = bool(enabled)
         return {"auto_compare_clipboard": self._auto_compare_clipboard}
 
-    def _reveal_if_hidden_by_focus(self) -> None:
-        if not self._hidden_by_focus:
-            return
-        self._hidden_by_focus = False
-        if self.window is not None and self._visible:
-            self.window.show()
-            self._apply_win32_styles(ensure_visible=True)
-
     def set_auto_hide(self, enabled: bool) -> dict[str, object]:
         with self._lock:
             self._auto_hide_outside_poe2 = bool(enabled)
-            if not self._auto_hide_outside_poe2:
-                self._reveal_if_hidden_by_focus()
+            if not self._auto_hide_outside_poe2 and self._hidden_by_focus:
+                self._hidden_by_focus = False
+                if self.window is not None and self._visible:
+                    self.window.show()
+                    self._apply_win32_styles(ensure_visible=True)
         return {"auto_hide_outside_poe2": self._auto_hide_outside_poe2}
 
     def compare_clipboard_now(self, source: str = "hotkey") -> dict[str, object]:
@@ -970,19 +833,17 @@ class OverlayController:
         webbrowser.open("https://buymeacoffee.com/ariftahab")
         return {"ok": True}
 
-    def _destroy_window_safe(self) -> None:
-        if self.window is None:
-            return
-        try:
-            self.window.destroy()
-        except _WINDOW_ERRORS as exc:
-            logger.debug("destroy failed: %s", exc)
-
     def close_overlay(self) -> dict[str, object]:
         self._remember_user_position()
         self._stop_event.set()
-        if self.window is not None:
-            threading.Timer(0.05, self._destroy_window_safe).start()
+        window = self.window
+        if window is not None:
+            def _destroy_later() -> None:
+                try:
+                    window.destroy()
+                except _WINDOW_ERRORS as exc:
+                    logger.debug("destroy failed: %s", exc)
+            threading.Timer(0.05, _destroy_later).start()
         return {"ok": True}
 
     def get_hotkey(self) -> dict[str, object]:
@@ -1006,26 +867,28 @@ class OverlayController:
         self._hotkey_paused = bool(paused)
         return {"ok": True}
 
-    def _apply_pref_entry(self, prefs: Mapping[str, object], key: str, setter: Callable[[bool], object]) -> None:
-        if key in prefs:
-            setter(bool(prefs[key]))
-
     def _sync_preferences_from_server(self) -> None:
-        """Adopt saved HUD preferences so the native window matches what the settings panel shows."""
+        """Adopt the saved HUD preferences so the native window matches what the settings panel shows.
+
+        Click-through always starts unlocked: a fresh overlay must be clickable, so the server is told too.
+        """
         state = _http_get_json(f"{self.base_url}/api/overlay/state", timeout=3.0) or {}
-        prefs = _as_str_dict(state.get("preferences"))
+        prefs = _oh.as_str_dict(state.get("preferences"))
         if not prefs:
             return
-        self._apply_pref_entry(prefs, "auto_compare_clipboard", self.set_auto_compare)
-        self._apply_pref_entry(prefs, "auto_hide_outside_poe2", self.set_auto_hide)
-        opacity = prefs.get("opacity")
-        if isinstance(opacity, (int, float)) and not isinstance(opacity, bool):
-            self.set_opacity(float(opacity))
+        if "auto_compare_clipboard" in prefs:
+            self.set_auto_compare(bool(prefs["auto_compare_clipboard"]))
+        if "auto_hide_outside_poe2" in prefs:
+            self.set_auto_hide(bool(prefs["auto_hide_outside_poe2"]))
+        opacity = _oh.opt_float_pref(prefs, "opacity")
+        if opacity is not None:
+            self.set_opacity(opacity)
         if prefs.get("click_through"):
             self._publish_click_through(False)
         logger.info("Applied saved overlay preferences: %s", {k: prefs.get(k) for k in sorted(prefs)})
 
     def _publish_click_through(self, enabled: bool) -> None:
+        """Tell the server (and through it the HUD) about a click-through change made on the native side."""
         threading.Thread(
             target=_http_post_json,
             args=(f"{self.base_url}/api/overlay/config", {"click_through": bool(enabled)}),
@@ -1057,26 +920,23 @@ class OverlayController:
 
     def _release_hotkey(self, state: _HotkeyState) -> None:
         if state.registered is not None:
-            _win32_call(_user32, "UnregisterHotKey", None, HOTKEY_TOGGLE_DRAWER)
+            _oh.win32_call(_user32, "UnregisterHotKey", None, HOTKEY_TOGGLE_DRAWER)
             state.registered = None
-
-    def _register_hotkey(self, state: _HotkeyState, hotkey: Hotkey) -> None:
-        vk, mods, label = hotkey
-        if _win32_call(_user32, "RegisterHotKey", None, HOTKEY_TOGGLE_DRAWER, mods | MOD_NOREPEAT, vk):
-            state.registered = hotkey
-            state.warned = None
-            logger.info("Registered drawer hotkey %s while PoE 2 / overlay is focused", label)
-        elif state.warned != hotkey:
-            state.warned = hotkey
-            logger.warning("Could not register drawer hotkey %s (already in use by another app).", label)
 
     def _sync_hotkey_registration(self, state: _HotkeyState) -> None:
         hotkey = self._hotkey
         want = not self._hotkey_paused and _foreground_is_game_or_overlay()
-        if state.registered is not None and (not want or state.registered != hotkey):
+        if _oh.should_release_hotkey(state.registered, hotkey, want=want):
             self._release_hotkey(state)
         if want and state.registered is None:
-            self._register_hotkey(state, hotkey)
+            vk, mods, label = hotkey
+            if _oh.win32_call(_user32, "RegisterHotKey", None, HOTKEY_TOGGLE_DRAWER, mods | MOD_NOREPEAT, vk):
+                state.registered = hotkey
+                state.warned = None
+                logger.info("Registered drawer hotkey %s while PoE 2 / overlay is focused", label)
+            elif state.warned != hotkey:
+                state.warned = hotkey
+                logger.warning("Could not register drawer hotkey %s (already in use by another app).", label)
 
     def _handle_hotkey_message(self, msg: object) -> None:
         hk_id = int(getattr(msg, "wParam", 0))
@@ -1086,35 +946,25 @@ class OverlayController:
             self.set_mode(next_mode, activate=(next_mode == "drawer"))
             self._dispatch_ui_command("toggle_drawer", {"mode": next_mode})
 
-    def _poll_hotkey_tick(self, state: _HotkeyState, msg: ctypes.Structure, tick: int) -> None:
-        if tick % 4 == 0:
-            self._sync_hotkey_registration(state)
-        if _win32_call(_user32, "PeekMessageW", ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-            self._handle_hotkey_message(msg)
-        else:
-            time.sleep(0.05)
-
     def _hotkey_loop(self) -> None:
-        """Own the single drawer-toggle hotkey while PoE 2 or the overlay is focused."""
+        """Own the single drawer-toggle hotkey (default `"`, rebindable in the overlay settings)."""
         if wt is None:
             return
         state = _HotkeyState()
         msg = wt.MSG()
+        PM_REMOVE = 0x0001
         tick = 0
         try:
             while not self._stop_event.is_set():
-                self._poll_hotkey_tick(state, msg, tick)
+                if tick % 4 == 0:
+                    self._sync_hotkey_registration(state)
                 tick += 1
+                if _oh.win32_call(_user32, "PeekMessageW", ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+                    self._handle_hotkey_message(msg)
+                else:
+                    time.sleep(0.05)
         finally:
             self._release_hotkey(state)
-
-    def _drain_latest_clip(self, text: str) -> str:
-        latest = text
-        while True:
-            try:
-                latest = self._clip_compare_queue.get_nowait()
-            except queue.Empty:
-                return latest
 
     def _submit_queued_clip(self, text: str) -> None:
         try:
@@ -1135,7 +985,7 @@ class OverlayController:
                 text = self._clip_compare_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            self._submit_queued_clip(self._drain_latest_clip(text))
+            self._submit_queued_clip(_oh.drain_queue_latest(self._clip_compare_queue, text))
 
     def _poll_clipboard(self) -> None:
         seq = _get_clipboard_seq()
@@ -1156,12 +1006,15 @@ class OverlayController:
     def _poll_auto_hide(self) -> None:
         if not self._auto_hide_outside_poe2 or not self._visible or self.window is None:
             return
-        is_poe_or_self = _foreground_is_game_or_overlay()
-        if is_poe_or_self and self._hidden_by_focus:
+        action = _oh.auto_hide_transition(
+            is_poe_or_self=_foreground_is_game_or_overlay(),
+            hidden_by_focus=self._hidden_by_focus,
+        )
+        if action == "show":
             self._hidden_by_focus = False
             self.window.show()
             self._apply_win32_styles(ensure_visible=True)
-        elif not is_poe_or_self and not self._hidden_by_focus:
+        elif action == "hide":
             self._hidden_by_focus = True
             self.window.hide()
 
@@ -1171,7 +1024,7 @@ class OverlayController:
         self._remember_user_position()
         hwnd = self._ensure_hwnd()
         if hwnd:
-            _win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            _oh.win32_call(_user32, "SetWindowPos", hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
     def _clipboard_and_focus_loop(self) -> None:
         """Poll clipboard sequence number (250ms), keep topmost over borderless game, and handle optional auto-hide."""
@@ -1236,40 +1089,30 @@ class OverlayBridge:
         return self._c.close_overlay()
 
 
-def _parse_args() -> argparse.Namespace:
+def main() -> None:
     parser = argparse.ArgumentParser(description="Path of Assistant — ToS-Safe PoE 2 In-Game Overlay")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--mode", choices=tuple(MODE_GEOMETRY.keys()), default="mini")
     parser.add_argument("--debug", action="store_true", help="Enable WebView2 developer tools")
-    return parser.parse_args()
+    args = parser.parse_args()
+    _configure_logging()
 
-
-def _build_overlay_url(port: int) -> str:
-    overlay_url = f"http://127.0.0.1:{port}/overlay?native=1"
-    overlay_tok = _read_server_token()
-    return f"{overlay_url}#token={overlay_tok}" if overlay_tok else overlay_url
-
-
-def _import_webview() -> ModuleType:
     try:
-        return importlib.import_module("webview")
+        webview = importlib.import_module("webview")
     except ImportError:
         logger.error("pywebview is not installed. Run: pip install pywebview")
         sys.exit(1)
 
-
-def main() -> None:
-    args = _parse_args()
-    _configure_logging()
-    webview = _import_webview()
     port = _resolve_server_port(args.port)
     server_proc = _ensure_backend_running(port)
     controller = OverlayController(port=port)
-    x, y, w, h = _compute_anchor_geometry(args.mode)
+    bridge = OverlayBridge(controller)
+
+    x, y, w, h = controller._anchor_geometry(args.mode)
     window: OverlayWindow = webview.create_window(
         title=OVERLAY_TITLE,
-        url=_build_overlay_url(port),
-        js_api=OverlayBridge(controller),
+        url=_oh.build_overlay_url(port, _read_server_token()),
+        js_api=bridge,
         x=x,
         y=y,
         width=w,
@@ -1287,7 +1130,8 @@ def main() -> None:
         controller.start_background_services()
 
     try:
-        webview.start(_on_started, gui="edgechromium" if IS_WINDOWS else None, debug=args.debug)
+        gui_backend = "edgechromium" if IS_WINDOWS else None
+        webview.start(_on_started, gui=gui_backend, debug=args.debug)
     finally:
         controller.stop()
         if server_proc is not None and server_proc.poll() is None:

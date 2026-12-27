@@ -167,17 +167,20 @@ def to_dict_list(val: object) -> list[dict[str, object]]:
     return out
 
 
+def _parse_float_str(value: str) -> Number | None:
+    try:
+        candidate = float(value.strip().replace(",", "."))
+    except ValueError:
+        return None
+    return candidate if math.isfinite(candidate) else None
+
+
 def parse_finite_float(value: object) -> Number | None:
-    parsed: Number | None = None
     if is_finite_number(value):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            candidate = float(value.strip().replace(",", "."))
-        except ValueError:
-            return None
-        parsed = candidate if math.isfinite(candidate) else None
-    return parsed
+        return value
+    if isinstance(value, str):
+        return _parse_float_str(value)
+    return None
 
 
 def clean_num(value: Number) -> Number:
@@ -201,3 +204,152 @@ def to_range(
 
 def has_non_ascii_letter(text: str) -> bool:
     return any(ord(ch) > 127 and ch.isalpha() for ch in text)
+
+
+def _is_nonempty_obj_list(val: object) -> TypeGuard[list[object]]:
+    return is_obj_list(val) and bool(val)
+
+
+def parse_cache_entry(entry: object) -> CacheEntry | None:
+    parsed = as_str_dict(entry)
+    if parsed is None:
+        return None
+    stamp, result = parsed.get("fetched_at"), parsed.get("result")
+    if is_finite_number(stamp) and _is_nonempty_obj_list(result):
+        return (float(stamp), result)
+    return None
+
+
+def _extract_cache_entries(kinds: dict[str, object]) -> CacheMap:
+    entries: CacheMap = {}
+    for kind, entry in kinds.items():
+        parsed = parse_cache_entry(entry)
+        if parsed is not None:
+            entries[kind] = parsed
+    return entries
+
+
+def _parse_failed_at(raw: dict[str, object]) -> float:
+    failed_at = raw.get("failed_at")
+    return float(failed_at) if is_finite_number(failed_at) else 0.0
+
+
+def parse_disk_cache(raw_obj: object) -> tuple[CacheMap, float]:
+    raw = as_str_dict(raw_obj)
+    if raw is None:
+        return {}, 0.0
+    kinds = as_str_dict(raw.get("kinds"))
+    if kinds is None:
+        return {}, 0.0
+    return _extract_cache_entries(kinds), _parse_failed_at(raw)
+
+
+def is_cache_fresh(stamp: float, now: float, ttl_seconds: float) -> bool:
+    return 0 <= now - stamp <= ttl_seconds
+
+
+def missing_cache_kinds(cache: CacheMap, kinds: tuple[str, ...], now: float, ttl_seconds: float) -> list[str]:
+    missing: list[str] = []
+    for kind in kinds:
+        entry = cache.get(kind)
+        if entry is None or not is_cache_fresh(entry[0], now, ttl_seconds):
+            missing.append(kind)
+    return missing
+
+
+def hydrate_cache_from_disk(
+    cache: CacheMap,
+    missing: list[str],
+    disk: CacheMap,
+    *,
+    now: float,
+    ttl_seconds: float,
+) -> list[str]:
+    still_missing: list[str] = []
+    for kind in missing:
+        cached = disk.get(kind)
+        if cached is not None and is_cache_fresh(cached[0], now, ttl_seconds):
+            cache[kind] = cached
+        else:
+            still_missing.append(kind)
+    return still_missing
+
+
+def collect_cache_fallbacks(cache: CacheMap, missing: list[str], disk: CacheMap) -> CacheMap:
+    fallback: CacheMap = {}
+    for kind in missing:
+        entry = disk.get(kind) or cache.get(kind)
+        if entry is not None:
+            fallback[kind] = entry
+    return fallback
+
+
+def stale_cache_summary(stale: CacheMap, now: float, reason: str) -> dict[str, object]:
+    oldest = min(stamp for stamp, _ in stale.values())
+    return {"kinds": sorted(stale), "age_hours": round(max(0.0, now - oldest) / 3600, 1), "reason": reason}
+
+
+def select_loaded_cache(cache: CacheMap, kinds: tuple[str, ...], stale: CacheMap) -> dict[str, object]:
+    return {k: (stale[k][1] if k in stale else cache[k][1]) for k in kinds}
+
+
+def is_retry_blocked(now: float, failed_at: float, missing: list[str], *, fallback: CacheMap, retry_seconds: float) -> bool:
+    return 0 <= now - failed_at < retry_seconds and len(fallback) == len(missing)
+
+
+def raise_if_unrecovered(still_missing: list[str], fallback: CacheMap, error: Exception | None) -> None:
+    if error is not None and any(k not in fallback for k in still_missing):
+        raise error
+
+
+def _resolve_status_option(spec: dict[str, object], status_options: frozenset[str] | set[str]) -> str:
+    status = spec.get("status")
+    if isinstance(status, str) and status in status_options:
+        return status
+    return "available"
+
+
+def build_initial_state(
+    spec: Mapping[str, object],
+    data: Mapping[str, object],
+    status_options: frozenset[str] | set[str],
+) -> QueryState:
+    spec_dict = as_str_dict(spec)
+    valid_spec = spec_dict if spec_dict is not None else {}
+    valid_data = to_str_dict(data)
+    filters: dict[str, dict[str, object]] = {}
+    query: dict[str, object] = {"status": {"option": _resolve_status_option(valid_spec, status_options)}, "stats": [], "filters": filters}
+    state = QueryState(spec=valid_spec, data=valid_data, query=query, filters=filters)
+    if spec_dict is None:
+        state.reject("spec", spec, "expected an object of filters")
+    return state
+
+
+def dedupe_strs(items: tuple[str, ...] | list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def select_fallback_entries(missing: list[str], fallback: CacheMap) -> CacheMap:
+    return {k: fallback[k] for k in missing}
+
+
+def unfetched_kinds(missing: list[str], fetched: CacheMap) -> list[str]:
+    return [k for k in missing if k not in fetched]
+
+
+def finish_missing_kinds(
+    missing: list[str],
+    fetched: CacheMap,
+    fallback: CacheMap,
+    error: Exception | None,
+) -> tuple[CacheMap, str]:
+    still_missing = unfetched_kinds(missing, fetched)
+    raise_if_unrecovered(still_missing, fallback, error)
+    reason = f"{type(error).__name__}: {error}" if error is not None else ""
+    return select_fallback_entries(still_missing, fallback), reason

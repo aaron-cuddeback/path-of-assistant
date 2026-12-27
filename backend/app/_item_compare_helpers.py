@@ -36,14 +36,14 @@ class EquippedItemEntry(TypedDict, total=False):
 
 
 def is_str_obj_dict(val: object) -> TypeGuard[dict[str, object]]:
-    return isinstance(val, dict) and all(isinstance(k, str) for k in val)
+    return is_obj_dict(val) and all(isinstance(k, str) for k in val)
 
 
 def is_equipped_entry(val: object) -> TypeGuard[EquippedItemEntry]:
-    if not isinstance(val, dict):
+    if not is_obj_dict(val):
         return False
     mods = val.get("modifiers")
-    return mods is None or isinstance(mods, list)
+    return mods is None or is_obj_list(mods)
 
 POB_STAT_DPS_RE = re.compile(
     r"Total DPS:\s*([\d.]+)\s*\(pDPS\s*([\d.]+)\s*/\s*eDPS\s*([\d.]+)\)",
@@ -157,16 +157,17 @@ def _apply_stat_dps_line(low: str, line: str, acc: StatAccumulator) -> bool:
     return False
 
 
+def _maybe_float(line: str, current: float | None) -> float | None:
+    num = _first_stat_number(line)
+    return current if num is None else num
+
+
 def _apply_stat_speed_or_crit(low: str, line: str, acc: StatAccumulator) -> bool:
     if low.startswith("attacks per second:"):
-        num = _first_stat_number(line)
-        if num is not None:
-            acc.aps = num
+        acc.aps = _maybe_float(line, acc.aps)
         return True
     if low.startswith(("critical hit chance:", "critical strike chance:")):
-        num = _first_stat_number(line)
-        if num is not None:
-            acc.crit = num
+        acc.crit = _maybe_float(line, acc.crit)
         return True
     return False
 
@@ -226,22 +227,32 @@ def _weapon_dps_fallback(equipped: Mapping[str, object], mods: Sequence[str]) ->
     return {}
 
 
+def _accumulate_single_mod(
+    mod: str, res_totals: dict[str, int], highlights: dict[str, int]
+) -> None:
+    if mod.startswith(UNCOUNTED_MOD_PREFIXES):
+        return  # a rune's Bonded stat (only PoB2 knows whether it works) or a minion's stat
+    add_mod_resistances(mod, res_totals)
+    _add_mod_highlights(mod, highlights)
+
+
+def _finalize_res_totals(res_totals: dict[str, int]) -> dict[str, int]:
+    non_zero_res = {k: v for k, v in res_totals.items() if v}
+    if non_zero_res:
+        non_zero_res["total_elemental_res"] = (
+            res_totals["fire"] + res_totals["cold"] + res_totals["lightning"]
+        )
+    return non_zero_res
+
+
 def _collect_mod_resistances_and_highlights(
     mods: Sequence[str],
 ) -> tuple[dict[str, int], dict[str, int]]:
     res_totals = {"fire": 0, "cold": 0, "lightning": 0, "chaos": 0}
     highlights: dict[str, int] = {}
     for mod in mods:
-        if mod.startswith(UNCOUNTED_MOD_PREFIXES):
-            continue  # a rune's Bonded stat (only PoB2 knows whether it works) or a minion's stat
-        add_mod_resistances(mod, res_totals)
-        _add_mod_highlights(mod, highlights)
-    non_zero_res = {k: v for k, v in res_totals.items() if v}
-    if non_zero_res:
-        non_zero_res["total_elemental_res"] = (
-            res_totals["fire"] + res_totals["cold"] + res_totals["lightning"]
-        )
-    return non_zero_res, highlights
+        _accumulate_single_mod(mod, res_totals, highlights)
+    return _finalize_res_totals(res_totals), highlights
 
 
 def _add_mod_highlights(mod: str, highlights: dict[str, int]) -> None:
@@ -251,22 +262,32 @@ def _add_mod_highlights(mod: str, highlights: dict[str, int]) -> None:
             highlights[stat_key] = highlights.get(stat_key, 0) + int(match.group(1))
 
 
-def extract_metrics_from_equipped(equipped: Mapping[str, object]) -> dict[str, object]:
-    """Normalize an equipped PoB2 / Mobalytics item into comparable dps/defences/resistances/highlights."""
-    parsed_full = equipped.get("parsed_full")
-    if is_obj_dict(parsed_full) and "error" not in parsed_full:
-        pf = as_str_dict(parsed_full)
-        return {
-            "dps": as_str_dict(pf.get("dps")),
-            "defences": as_str_dict(pf.get("defences")),
-            "resistances": as_str_dict(pf.get("resistances")),
-            "highlights": as_str_dict(pf.get("highlights")),
-        }
-    stats_lines = as_str_list(equipped.get("stats"))
-    mods = as_str_list(equipped.get("modifiers"))
+def _metrics_from_parsed_full(parsed_full: object) -> dict[str, object] | None:
+    if not is_obj_dict(parsed_full) or "error" in parsed_full:
+        return None
+    pf = as_str_dict(parsed_full)
+    return {
+        "dps": as_str_dict(pf.get("dps")),
+        "defences": as_str_dict(pf.get("defences")),
+        "resistances": as_str_dict(pf.get("resistances")),
+        "highlights": as_str_dict(pf.get("highlights")),
+    }
+
+
+def _consume_all_stat_lines(stats_lines: Sequence[str]) -> StatAccumulator:
     acc = StatAccumulator()
     for line in stats_lines:
         _consume_stat_line(line, acc)
+    return acc
+
+
+def extract_metrics_from_equipped(equipped: Mapping[str, object]) -> dict[str, object]:
+    """Normalize an equipped PoB2 / Mobalytics item into comparable dps/defences/resistances/highlights."""
+    from_full = _metrics_from_parsed_full(equipped.get("parsed_full"))
+    if from_full is not None:
+        return from_full
+    mods = as_str_list(equipped.get("modifiers"))
+    acc = _consume_all_stat_lines(as_str_list(equipped.get("stats")))
     dps = acc.dps or _dps_from_stat_avgs(acc) or _weapon_dps_fallback(equipped, mods)
     non_zero_res, highlights = _collect_mod_resistances_and_highlights(mods)
     return {
@@ -277,15 +298,23 @@ def extract_metrics_from_equipped(equipped: Mapping[str, object]) -> dict[str, o
     }
 
 
-def _elem_res_status(current: int, projected: int, delta: int) -> str:
+def _cap_transition_status(current: int, projected: int) -> str | None:
     cap = 75
-    if current >= cap and projected < cap:
+    if current >= cap > projected:
         return "drops_below_cap"
-    if current < cap and projected >= cap:
+    if current < cap <= projected:
         return "reaches_cap"
+    return None
+
+
+def _delta_res_status(delta: int) -> str:
     if delta > 0:
         return "gain"
     return "loss" if delta < 0 else "neutral"
+
+
+def _elem_res_status(current: int, projected: int, delta: int) -> str:
+    return _cap_transition_status(current, projected) or _delta_res_status(delta)
 
 
 def _res_status(elem: str, current: int, projected: int, delta: int) -> str:
@@ -378,18 +407,33 @@ def compute_dps_delta(
     }
 
 
+def _opt_float_val(val: float | None) -> float:
+    return 0.0 if val is None else val
+
+
+def _single_defence_delta(
+    cand_def: Mapping[str, object], eq_def: Mapping[str, object], key: str
+) -> float | None:
+    c_val, e_val = as_float(cand_def.get(key)), as_float(eq_def.get(key))
+    if c_val is None and e_val is None:
+        return None
+    diff = round(_opt_float_val(c_val) - _opt_float_val(e_val), 1)
+    return diff if diff != 0 else None
+
+
 def compute_defences_delta(
     cand_def: Mapping[str, object], eq_def: Mapping[str, object]
 ) -> dict[str, float]:
     def_deltas: dict[str, float] = {}
     for key in DEFENCE_KEYS:
-        c_val, e_val = as_float(cand_def.get(key)), as_float(eq_def.get(key))
-        if c_val is None and e_val is None:
-            continue
-        diff = round((c_val or 0.0) - (e_val or 0.0), 1)
-        if diff != 0:
+        diff = _single_defence_delta(cand_def, eq_def, key)
+        if diff is not None:
             def_deltas[key] = diff
     return def_deltas
+
+
+def _int_or_zero(mapping: Mapping[str, object], key: str) -> int:
+    return as_int(mapping.get(key)) or 0
 
 
 def compute_int_deltas(
@@ -399,9 +443,7 @@ def compute_int_deltas(
 ) -> dict[str, int]:
     out: dict[str, int] = {}
     for key in keys:
-        c_val = as_int(cand_map.get(key)) or 0
-        e_val = as_int(eq_map.get(key)) or 0
-        diff = c_val - e_val
+        diff = _int_or_zero(cand_map, key) - _int_or_zero(eq_map, key)
         if diff != 0:
             out[key] = diff
     return out
@@ -417,6 +459,14 @@ def _dps_disagrees(pct: float, char_pct: float, dps_after: float | None) -> bool
     return min(abs(pct), abs(char_pct)) >= DPS_DISAGREE_MIN_PCT and abs(pct - char_pct) >= DPS_DISAGREE_GAP_PCT
 
 
+def _maybe_warn_zero_dps(
+    character: Mapping[str, object], dps_after: float | None, warnings: list[str]
+) -> None:
+    dps_before = as_float(character.get("dps_before")) or 0.0
+    if dps_after == 0 and dps_before > 0:
+        warnings.insert(0, "Your main skill cannot use this item (PoB2: 0 DPS).")
+
+
 def _append_char_dps_note(
     parts: list[str], character: Mapping[str, object] | None, warnings: list[str]
 ) -> tuple[float | None, float | None]:
@@ -426,10 +476,19 @@ def _append_char_dps_note(
     dps_after = as_float(character.get("dps_after"))
     if char_pct is not None:
         parts.append(f"{_signed_pct(char_pct)} Character DPS (PoB2)")
-        dps_before = as_float(character.get("dps_before")) or 0.0
-        if dps_after == 0 and dps_before > 0:
-            warnings.insert(0, "Your main skill cannot use this item (PoB2: 0 DPS).")
+        _maybe_warn_zero_dps(character, dps_after, warnings)
     return char_pct, dps_after
+
+
+def _maybe_warn_dps_disagreement(
+    pct: float, char_pct: float | None, dps_after: float | None, warnings: list[str]
+) -> None:
+    if char_pct is not None and _dps_disagrees(pct, char_pct, dps_after):
+        warnings.append(
+            f"Weapon DPS ({_signed_pct(pct)}) and character DPS "
+            f"({_signed_pct(char_pct)}) disagree: PoB2 recalculates the weapon from its "
+            "base type and mods, not from the damage in the item's header."
+        )
 
 
 def collect_dps_summary(
@@ -443,12 +502,7 @@ def collect_dps_summary(
         return parts
     pct = as_float(dps_delta.get("pct")) or 0.0
     parts.append(f"{_signed_pct(pct)} Weapon DPS")
-    if char_pct is not None and _dps_disagrees(pct, char_pct, dps_after):
-        warnings.append(
-            f"Weapon DPS ({_signed_pct(pct)}) and character DPS "
-            f"({_signed_pct(char_pct)}) disagree: PoB2 recalculates the weapon from its "
-            "base type and mods, not from the damage in the item's header."
-        )
+    _maybe_warn_dps_disagreement(pct, char_pct, dps_after, warnings)
     return parts
 
 
@@ -475,17 +529,30 @@ def _weapon_verdict(pct: float) -> str:
     return "downgrade" if pct <= -3.0 else "sidegrade"
 
 
+def _non_upgrade_verdict(score: int, has_warnings: bool) -> str:
+    if score <= -1:
+        return "downgrade"
+    if score <= 0 and has_warnings:
+        return "downgrade"
+    return "sidegrade"
+
+
 def _score_verdict(score: int, has_warnings: bool) -> str:
     if score >= 1 and not has_warnings:
         return "upgrade"
-    if score <= -1:
-        return "downgrade"
-    return "downgrade" if (has_warnings and score <= 0) else "sidegrade"
+    return _non_upgrade_verdict(score, has_warnings)
+
+
+def _char_dps_verdict(char_pct: float | None) -> str | None:
+    if char_pct is None or abs(char_pct) < CHARACTER_DPS_THRESHOLD_PCT:
+        return None
+    return "upgrade" if char_pct > 0 else "downgrade"
 
 
 def decide_verdict(ctx: VerdictInputs) -> str:
-    if ctx.char_pct is not None and abs(ctx.char_pct) >= CHARACTER_DPS_THRESHOLD_PCT:
-        return "upgrade" if ctx.char_pct > 0 else "downgrade"
+    char_verdict = _char_dps_verdict(ctx.char_pct)
+    if char_verdict is not None:
+        return char_verdict
     if ctx.weapon_dps_pct is not None and ctx.char_pct is None:
         return _weapon_verdict(ctx.weapon_dps_pct)
     score = (
@@ -497,19 +564,31 @@ def decide_verdict(ctx: VerdictInputs) -> str:
     return _score_verdict(score, ctx.has_warnings)
 
 
+def _fmt_signed(value: int, suffix: str) -> str:
+    return f"{'+' if value > 0 else ''}{value}{suffix}"
+
+
+def _append_vital_summary(parts: list[str], ctx: VerdictInputs) -> None:
+    if ctx.life_delta:
+        parts.append(_fmt_signed(ctx.life_delta, " Life"))
+    if ctx.ele_res_delta:
+        parts.append(_fmt_signed(ctx.ele_res_delta, "% Ele Res"))
+
+
 def append_stat_summary(
     parts: list[str],
     ctx: VerdictInputs,
     warnings: Sequence[str],
 ) -> None:
-    if ctx.life_delta:
-        parts.append(f"{'+' if ctx.life_delta > 0 else ''}{ctx.life_delta} Life")
-    if ctx.ele_res_delta:
-        parts.append(f"{'+' if ctx.ele_res_delta > 0 else ''}{ctx.ele_res_delta}% Ele Res")
+    _append_vital_summary(parts, ctx)
     if ctx.move_delta:
-        parts.append(f"{'+' if ctx.move_delta > 0 else ''}{ctx.move_delta}% Move Speed")
+        parts.append(_fmt_signed(ctx.move_delta, "% Move Speed"))
     if warnings:
         parts.append(warnings[0])
+
+
+def _list_or_empty(value: object) -> object:
+    return value if value else []
 
 
 def build_equipped_summary(
@@ -523,11 +602,11 @@ def build_equipped_summary(
         "rarity": equipped.get("rarity"),
         "item_class": equipped.get("item_class"),
         "icon_url": equipped.get("icon_url") or "",
-        "stats": equipped.get("stats") or [],
-        "modifiers": equipped.get("modifiers") or [],
+        "stats": _list_or_empty(equipped.get("stats")),
+        "modifiers": _list_or_empty(equipped.get("modifiers")),
         "sockets": equipped.get("sockets"),
-        "runes": equipped.get("runes") or [],
-        "rune_mods": equipped.get("rune_mods") or [],
+        "runes": _list_or_empty(equipped.get("runes")),
+        "rune_mods": _list_or_empty(equipped.get("rune_mods")),
         "metrics": eq_metrics,
     }
 

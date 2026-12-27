@@ -110,7 +110,7 @@ ENV_FILE = BACKEND_DIR / ".env"
 # Written by the app's Settings dialog (app/app_settings.py); shared by every process that runs a check.
 SETTINGS_FILE = BACKEND_DIR / "data" / "app_settings.json"
 SETTING_KEY = "trade_price_check_enabled"
-_TRUE_VALUES = {"1", "true", "yes", "on", "y", "t"}
+_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on", "y", "t"})
 
 DISCLOSURE = (
     "This price check uses the trade site's undocumented API (api/trade2). It is not approved by "
@@ -127,7 +127,7 @@ DISABLED_MESSAGE = (
 
 # Limits the API reported on 2026-12-18 ("max:period:penalty", seconds). Used until the
 # first response tells us the live values, so the very first check is guarded too.
-DEFAULT_RULES = {
+DEFAULT_RULES: dict[str, str] = {
     "search": "5:10:60,15:60:300,30:300:1800,600:21600:3600",
     "fetch": "12:4:10,16:12:300,50:300:300,1000:21600:1800",
 }
@@ -248,9 +248,9 @@ class RateGuard:
         self.clock = clock
         self.state_path = state_path
         self.rules: dict[str, list[RuleTriple]] = {p: _parse_triples(r) for p, r in DEFAULT_RULES.items()}
-        self.sent: dict[str, deque[float]] = {p: deque() for p in DEFAULT_RULES}
+        self.sent: dict[str, deque[float]] = {p: deque[float]() for p in DEFAULT_RULES}
         # start times of price checks that sent requests (own per-minute cap)
-        self.checks: deque[float] = deque()
+        self.checks: deque[float] = deque[float]()
         # (time of response, [(hits, period, restricted_seconds)]) as last reported by the server
         self.server_state: dict[str, ServerStateEntry] = {}
         self.blocked_until: dict[str, float] = {}
@@ -340,7 +340,7 @@ class RateGuard:
 
     def _rule_wait(self, policy: str, rule: RuleTriple, *, now: float, count: int) -> float:
         limit, period, _penalty = rule
-        sent = self.sent.setdefault(policy, deque())
+        sent = self.sent.setdefault(policy, deque[float]())
         ours = [t for t in sent if now - t < period]
         # The server's count also includes requests made elsewhere from this IP (the trade site
         # in a browser, other tools): trust it for as long as its window can still hold them.
@@ -384,7 +384,7 @@ class RateGuard:
 
     def record_sent(self, policy: str) -> None:
         now = self.clock()
-        sent = self.sent.setdefault(policy, deque())
+        sent = self.sent.setdefault(policy, deque[float]())
         sent.append(now)
         longest = max((p for _, p, _ in self.rules.get(policy, [])), default=0)
         while sent and now - sent[0] >= longest:
@@ -471,7 +471,7 @@ def _try_acquire_lock(lock: Path, token: bytes) -> bool:
 
 
 @contextlib.asynccontextmanager
-async def _process_lock(guard: RateGuard) -> AsyncGenerator[None]:
+async def _process_lock(guard: RateGuard) -> AsyncGenerator[None, None]:
     """Cross-process lock next to the state file (no-op for an in-memory guard)."""
     state_path = guard.state_path
     if state_path is None:
@@ -518,7 +518,9 @@ def _memory_trade_data() -> dict[str, object] | None:
     """Trade data this process already holds in memory, or None. Never touches the network."""
     try:
         cache_raw: object = getattr(_trade, "_data_cache", None)
-        cache = as_str_dict(cache_raw) or {}
+        cache = as_str_dict(cache_raw)
+        if cache is None:
+            return None
         out: dict[str, object] = {}
         for kind in _trade.DATA_KINDS:
             entry: object = cache[kind]
@@ -619,7 +621,8 @@ async def _execute_checked(
     client: httpx.AsyncClient | None,
     guard: RateGuard,
 ) -> dict[str, object]:
-    keys = [spec_key, json.dumps([link.get("league"), link.get("query")], sort_keys=True)]
+    key_payload: list[object] = [link.get("league"), link.get("query")]
+    keys = [spec_key, json.dumps(key_payload, sort_keys=True)]
     async with _lock, _process_lock(guard):
         guard.load()
         try:
@@ -728,7 +731,11 @@ async def _fetch_one_batch(
     if wait > 0:
         return [], _limited(wait, ctx.link)
     fetch_url = FETCH_URL.format(ids=",".join(batch_ids), query_id=quote(ctx.query_id))
-    got, error = await _request(ctx.guard, "fetch", lambda: ctx.client.get(fetch_url), ctx.link)
+
+    async def _send_fetch() -> httpx.Response:
+        return await ctx.client.get(fetch_url)
+
+    got, error = await _request(ctx.guard, "fetch", _send_fetch, ctx.link)
     if error is not None or got is None:
         return [], error or {"error": "unexpected_response", "message": "Trade fetch returned no data."}
     batch = got.get("result")
@@ -768,7 +775,11 @@ async def _run_search_and_fetch(
     guard.record_check()
     league = str(link.get("league") or "")
     url = SEARCH_URL.format(league=quote(league))
-    found, error = await _request(guard, "search", lambda: active_client.post(url, json=link.get("query")), link)
+
+    async def _send_search() -> httpx.Response:
+        return await active_client.post(url, json=link.get("query"))
+
+    found, error = await _request(guard, "search", _send_search, link)
     if error is not None or found is None:
         return {**base, **(error or {})}
     ids, total = extract_search_ids(found)

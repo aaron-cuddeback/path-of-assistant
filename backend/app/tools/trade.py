@@ -39,88 +39,17 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from app.tools._trade_query import (
-    CATEGORY_ALIASES,
-    CURRENCY_ALIASES,
-    EQUIPMENT_FILTERS,
-    PRICE_CURRENCIES,
-    STATUS_OPTIONS,
-    TRADE_SEARCH_URL,
-    TRADE_SITE,
-    apply_item_filters,
-    apply_stat_filters,
-    apply_type_and_misc_filters,
-    apply_weighted_sum,
-    finalize_result,
-    item_class,
-    pick_default_league,
-    resolve_category,
-    resolve_item_name,
-    resolve_league,
-)
-from app.tools._trade_stats import (
-    MAX_CANDIDATES,
-    STAT_TYPE_ALIASES,
-    STAT_TYPES,
-    canonical_stat_type,
-    first_number,
-    is_stat_id,
-    normalize_mod_text,
-    resolve_stat,
-    split_mod_suffix,
-)
-from app.tools._trade_types import (
-    CacheEntry,
-    CacheMap,
-    QueryState,
-    as_str_dict,
-    is_finite_number,
-    is_obj_list,
-    to_dict_list,
-)
+from app.tools import _trade_query as _tq
+from app.tools import _trade_stats as _ts
+from app.tools import _trade_types as _tt
+from app.tools._trade_types import CacheMap, Number
 
 if TYPE_CHECKING:
     from app.item_text_table import ItemTextTable
 
-__all__ = [
-    "APP_VERSION",
-    "CATEGORY_ALIASES",
-    "CURRENCY_ALIASES",
-    "DATA_CACHE_PATH",
-    "DATA_KINDS",
-    "DATA_RETRY_SECONDS",
-    "DATA_TTL_SECONDS",
-    "EQUIPMENT_FILTERS",
-    "HEADERS",
-    "MAX_CANDIDATES",
-    "PRICE_CURRENCIES",
-    "STAT_TYPES",
-    "STAT_TYPE_ALIASES",
-    "STATUS_OPTIONS",
-    "TRADE_DATA_URL",
-    "TRADE_SEARCH_URL",
-    "TRADE_SITE",
-    "build_trade_query",
-    "build_trade_search_link",
-    "cached_league",
-    "canonical_stat_type",
-    "first_number",
-    "is_stat_id",
-    "item_class",
-    "last_load_stale",
-    "load_trade_data",
-    "normalize_mod_text",
-    "pick_default_league",
-    "resolve_category",
-    "resolve_item_name",
-    "resolve_stat",
-    "split_mod_suffix",
-    "translate_game_mod",
-    "translate_game_name",
-    "withhold_unknown_league",
-]
-
+TRADE_SITE = "https://www.pathofexile.com"
 TRADE_DATA_URL = TRADE_SITE + "/api/trade2/data/{kind}"
+TRADE_SEARCH_URL = TRADE_SITE + "/trade2/search/poe2/{league}"
 # Keep in step with the FastAPI app version in app/main.py (importing it here would be
 # circular); tests/test_trade.py fails when the two drift apart.
 APP_VERSION = "1.10.3"
@@ -137,10 +66,112 @@ DATA_TTL_SECONDS = 6 * 60 * 60
 DATA_RETRY_SECONDS = 5 * 60
 DATA_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "trade_data_cache.json"
 
+# Friendly aliases on top of the official category labels from /data/filters.
+CATEGORY_ALIASES = {
+    "2h sword": "weapon.twosword",
+    "two handed sword": "weapon.twosword",
+    "two-handed sword": "weapon.twosword",
+    "greatsword": "weapon.twosword",
+    "1h sword": "weapon.onesword",
+    "one handed sword": "weapon.onesword",
+    "one-handed sword": "weapon.onesword",
+    "2h axe": "weapon.twoaxe",
+    "2h mace": "weapon.twomace",
+    "1h axe": "weapon.oneaxe",
+    "1h mace": "weapon.onemace",
+    "staves": "weapon.staff",
+    "quarterstaves": "weapon.warstaff",
+    "foci": "armour.focus",
+    "helm": "armour.helmet",
+    "helmet": "armour.helmet",
+    "body armour": "armour.chest",
+    "body armor": "armour.chest",
+    "chest": "armour.chest",
+    "gloves": "armour.gloves",
+    "boots": "armour.boots",
+    "shield": "armour.shield",
+    "amulet": "accessory.amulet",
+    "ring": "accessory.ring",
+    "belt": "accessory.belt",
+    "charm": "flask.charm",
+    "life flask": "flask.life",
+    "mana flask": "flask.mana",
+    "jewel": "jewel",
+    "waystone": "map.waystone",
+}
+
+# Item properties the trade site exposes as numeric equipment filters.
+EQUIPMENT_FILTERS = {
+    "pdps": "pdps",
+    "edps": "edps",
+    "dps": "dps",
+    "aps": "aps",
+    "crit": "crit",
+    "armour": "ar",
+    "evasion": "ev",
+    "energy_shield": "es",
+    "spirit": "spirit",
+    "block": "block",
+    "rune_sockets": "rune_sockets",
+}
+
+STATUS_OPTIONS = {"available", "securable", "onlineleague", "online", "any"}
+PRICE_CURRENCIES = {
+    "exalted_divine", "aug", "transmute", "exalted", "regal", "chaos",
+    "vaal", "alch", "divine", "annul", "mirror",
+}
+CURRENCY_ALIASES = {
+    "ex": "exalted", "exalt": "exalted", "exalts": "exalted", "exalted orb": "exalted",
+    "div": "divine", "divines": "divine", "divine orb": "divine",
+    "c": "chaos", "chaos orb": "chaos",
+}
+# The `type` the trade site gives the entries of each stat group, in order of preference.
+STAT_TYPES = (
+    "explicit", "implicit", "pseudo", "fractured", "crafted", "enchant", "augment", "desecrated", "sanctum", "skill",
+)
+# Rune and soul core mods: the group id and the stat IDs say 'rune' ('rune.stat_...'), the site labels
+# the group "Augment" and types its entries 'augment'. Both names mean the same stats here.
+STAT_TYPE_ALIASES = {"rune": "augment", "runes": "augment", "augments": "augment", "soul core": "augment"}
+_STAT_ID_PREFIXES = STAT_TYPES + ("rune",)
+
+_NUMBER_RE = re.compile(r"[+-]?\(?\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?\)?")
+# A sign only counts at the start of a number: the hyphen in '5-8' is a range, not a minus.
+_FIRST_NUMBER_RE = re.compile(r"(?:(?<![\w.)])[+-])?\d+(?:\.\d+)?")
+_RANGE = r"\(\s*([+-]?\d+(?:\.\d+)?)\s*[-–—]\s*[+-]?\d+(?:\.\d+)?\s*\)"
+# Advanced copy: '10(8-12)' is a rolled 10 followed by its possible range.
+_ROLLED_RANGE_RE = re.compile(r"(?<=\d)" + _RANGE)
+_BARE_RANGE_RE = re.compile(_RANGE)
+# Ctrl+C marks where a mod comes from: '+30 to maximum Life (implicit)'.
+_MOD_SUFFIX_RE = re.compile(
+    r"\s*\((implicit|rune|augment|enchant|fractured|desecrated|crafted)\)\s*$", re.IGNORECASE
+)
+_STAT_ID_RE = re.compile(rf"^(?:{'|'.join(_STAT_ID_PREFIXES)})\.\S+")
+# One match per '#' of a normalised mod line, or a '#' of a stat template.
+_SLOT_RE = re.compile("#|" + _NUMBER_RE.pattern)
+_WORD_RE = re.compile(r"\w+")
+# "(Local)" stats that belong to armour pieces; every other local stat is a weapon stat.
+_ARMOUR_LOCAL_RE = re.compile(r"\b(armour|evasion|energy shield|block|ward)\b", re.IGNORECASE)
+_SPACES_RE = re.compile(r"\s+")
+
+# Loose shorthand ('fire res 30', 'movement speed'). A stat is "close" to it when it holds every
+# word of the query and nothing else but these grammar words.
+# Words are compared folded (see _fold_word): 'adds' is 'add'.
+_FILLER_WORDS = frozenset({"to", "of", "increased", "maximum", "total", "add", "all", "rating", "local"})
+# 'maximum' is grammar in '# to maximum Life' but the point of '#% to Maximum Fire Resistance'.
+_CAP_WORDS = frozenset({"resistance", "block"})
+# Never implied: '#% less Movement Speed' is not what 'movement speed' means.
+_DIRECTION_WORDS = frozenset({"increased", "reduced", "more", "less"})
+_ABBREVIATIONS = {
+    "res": "resistance", "resist": "resistance", "resists": "resistance",
+    "ms": "movement speed", "movespeed": "movement speed",
+    "crit": "critical", "es": "energy shield", "hp": "life",
+    "str": "strength", "dex": "dexterity", "int": "intelligence",
+    "phys": "physical", "ele": "elemental", "dmg": "damage", "max": "maximum", "inc": "increased",
+    "proj": "projectile", "atk": "attack", "acc": "accuracy", "regen": "regeneration", "aoe": "area of effect",
+}
+MAX_CANDIDATES = 6
+_LOOSE_TYPES = ("explicit", "pseudo")
 _FETCH_ERRORS = (httpx.HTTPError, OSError, ValueError, RuntimeError, TypeError)
-_TURKISH_PLURAL_RE = re.compile(r"(ler|lar)$")
-_MOD_SIGN_TABLE = str.maketrans("％＋－", "%+-")
-_ACCENT_TABLE = str.maketrans("áéíóú", "aeiou")
 
 # kind -> (fetched_at as time.time(), result)
 _data_cache: CacheMap = {}
@@ -152,41 +183,19 @@ last_load_stale = False
 # --------------------------------------------------------------------------- #
 # Official trade data (cached in memory and on disk)
 # --------------------------------------------------------------------------- #
-def _parse_cache_entry(entry: object) -> CacheEntry | None:
-    parsed = as_str_dict(entry)
-    if parsed is None:
-        return None
-    stamp = parsed.get("fetched_at")
-    result = parsed.get("result")
-    if is_finite_number(stamp) and is_obj_list(result) and result:
-        return (float(stamp), result)
-    return None
-
-
 def _read_disk_cache(path: Path) -> tuple[CacheMap, float]:
     """Usable entries of the disk cache plus the time of the last failed fetch (0 if none)."""
     try:
         raw_obj: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}, 0.0
-    raw = as_str_dict(raw_obj)
-    kinds = as_str_dict(raw.get("kinds")) if raw is not None else None
-    if raw is None or kinds is None:
-        return {}, 0.0
-    entries: CacheMap = {}
-    for kind, raw_entry in kinds.items():
-        parsed = _parse_cache_entry(raw_entry)
-        if parsed is not None:
-            entries[kind] = parsed
-    raw_failed = raw.get("failed_at")
-    failed_at = float(raw_failed) if is_finite_number(raw_failed) else 0.0
-    return entries, failed_at
+    return _tt.parse_disk_cache(raw_obj)
 
 
 def _write_disk_cache(path: Path, entries: CacheMap, failed_at: float) -> None:
     """Atomic write (temp file + rename); a cache that cannot be written is not an error."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    body = {
+    body: dict[str, object] = {
         "failed_at": failed_at,
         "kinds": {k: {"fetched_at": stamp, "result": result} for k, (stamp, result) in entries.items()},
     }
@@ -195,39 +204,21 @@ def _write_disk_cache(path: Path, entries: CacheMap, failed_at: float) -> None:
         tmp.write_text(json.dumps(body, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
-        _remove_quietly(tmp)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
-def _remove_quietly(path: Path) -> None:
-    try:
-        path.unlink()
-    except OSError:
-        pass
-
-
-def _is_fresh(stamp: float, now: float) -> bool:
-    return 0 <= now - stamp <= DATA_TTL_SECONDS
-
-
-def _hydrate_from_disk(missing: list[str], path: Path, now: float) -> tuple[list[str], CacheMap, float]:
-    disk, failed_at = _read_disk_cache(path)
-    still_missing: list[str] = []
-    for kind in missing:
-        cached = disk.get(kind)
-        if cached is not None and _is_fresh(cached[0], now):
-            _data_cache[kind] = cached
-        else:
-            still_missing.append(kind)
-    return still_missing, disk, failed_at
-
-
-def _collect_fallbacks(missing: list[str], disk: CacheMap) -> CacheMap:
-    fallback: CacheMap = {}
-    for kind in missing:
-        entry = disk.get(kind) or _data_cache.get(kind)
-        if entry is not None:
-            fallback[kind] = entry
-    return fallback
+async def _fetch_one_kind(client: httpx.AsyncClient, kind: str) -> list[object]:
+    resp = await client.get(TRADE_DATA_URL.format(kind=kind))
+    resp.raise_for_status()
+    raw_body: object = resp.json()
+    body = _tt.as_str_dict(raw_body)
+    result = body.get("result") if body is not None else None
+    if not _tt.is_obj_list(result) or not result:
+        raise ValueError(f"pathofexile.com returned no '{kind}' trade data")
+    return result
 
 
 async def _fetch_kinds(missing: list[str], now: float) -> tuple[CacheMap, Exception | None]:
@@ -243,80 +234,23 @@ async def _fetch_kinds(missing: list[str], now: float) -> tuple[CacheMap, Except
     return fetched, None
 
 
-async def _fetch_one_kind(client: httpx.AsyncClient, kind: str) -> list[object]:
-    resp = await client.get(TRADE_DATA_URL.format(kind=kind))
-    resp.raise_for_status()
-    body = as_str_dict(resp.json())
-    result = body.get("result") if body is not None else None
-    if not is_obj_list(result) or not result:
-        # An empty or malformed answer must never replace good data.
-        raise ValueError(f"pathofexile.com returned no '{kind}' trade data")
-    return result
-
-
-def _stale_slice(keys: list[str], fallback: CacheMap) -> CacheMap:
-    return {k: fallback[k] for k in keys}
-
-
-def _stale_summary(stale: CacheMap, now: float, reason: str) -> dict[str, object]:
-    oldest = min(stamp for stamp, _ in stale.values())
-    return {
-        "kinds": sorted(stale),
-        "age_hours": round(max(0.0, now - oldest) / 3600, 1),
-        "reason": reason,
-    }
-
-
-def _select_loaded_data(kinds: tuple[str, ...], stale: CacheMap) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for kind in kinds:
-        entry = stale.get(kind) or _data_cache[kind]
-        out[kind] = entry[1]
-    return out
-
-
-def _recent_failure_blocked(now: float, failed_at: float, missing: list[str], fallback: CacheMap) -> bool:
-    if not (0 <= now - failed_at < DATA_RETRY_SECONDS):
-        return False
-    return len(fallback) == len(missing)
-
-
-def _check_missing_fallback(still_missing: list[str], fallback: CacheMap, error: Exception | None) -> None:
-    if error is None:
-        return
-    if any(k not in fallback for k in still_missing):
-        raise error
-
-
 async def _resolve_missing_kinds(missing: list[str], path: Path, now: float) -> tuple[CacheMap, str]:
-    missing, disk, failed_at = _hydrate_from_disk(missing, path, now)
+    disk, failed_at = _read_disk_cache(path)
+    missing = _tt.hydrate_cache_from_disk(_data_cache, missing, disk, now=now, ttl_seconds=DATA_TTL_SECONDS)
     if not missing:
         return {}, ""
-    fallback = _collect_fallbacks(missing, disk)
-    if _recent_failure_blocked(now, failed_at, missing, fallback):
-        return _stale_slice(missing, fallback), "the last fetch from pathofexile.com failed a moment ago"
+    fallback = _tt.collect_cache_fallbacks(_data_cache, missing, disk)
+    if _tt.is_retry_blocked(now, failed_at, missing, fallback=fallback, retry_seconds=DATA_RETRY_SECONDS):
+        return _tt.select_fallback_entries(missing, fallback), "the last fetch from pathofexile.com failed a moment ago"
     fetched, error = await _fetch_kinds(missing, now)
     merged = {**disk, **fetched}
     if merged:
         _write_disk_cache(path, merged, now if error else 0.0)
-    still_missing = [k for k in missing if k not in fetched]
-    _check_missing_fallback(still_missing, fallback, error)
-    reason = f"{type(error).__name__}: {error}" if error is not None else ""
-    return _stale_slice(still_missing, fallback), reason
-
-
-def _find_missing_kinds(kinds: tuple[str, ...], now: float) -> list[str]:
-    missing: list[str] = []
-    for kind in kinds:
-        cached = _data_cache.get(kind)
-        if cached is None or not _is_fresh(cached[0], now):
-            missing.append(kind)
-    return missing
+    return _tt.finish_missing_kinds(missing, fetched, fallback, error)
 
 
 async def load_trade_data(
-    kinds: tuple[str, ...] = DATA_KINDS,
-    cache_path: str | Path | None = None,
+    kinds: tuple[str, ...] = DATA_KINDS, cache_path: str | Path | None = None
 ) -> dict[str, object]:
     """Fetch (and cache) the public trade2 data endpoints needed to build queries.
 
@@ -328,18 +262,21 @@ async def load_trade_data(
     path = Path(cache_path) if cache_path else DATA_CACHE_PATH
     async with _data_lock:
         now = time.time()
-        missing = _find_missing_kinds(kinds, now)
+        missing = _tt.missing_cache_kinds(_data_cache, kinds, now, DATA_TTL_SECONDS)
         stale, reason = await _resolve_missing_kinds(missing, path, now) if missing else ({}, "")
-        out = _select_loaded_data(kinds, stale)
+        out = _tt.select_loaded_cache(_data_cache, kinds, stale)
         last_load_stale = bool(stale)
         if stale:
-            out["stale_data"] = _stale_summary(stale, now, reason)
+            out["stale_data"] = _tt.stale_cache_summary(stale, now, reason)
     return out
 
 
 # --------------------------------------------------------------------------- #
-# Game-client text (Turkish / Spanish / etc.) -> English
+# Game-client text (Turkish) -> English
 # --------------------------------------------------------------------------- #
+_TURKISH_PLURAL_RE = re.compile(r"(ler|lar)$")
+
+
 def _game_tables() -> list[ItemTextTable]:
     """Every client-language game text table, so a Spanish or Turkish query both translate."""
     from app.item_text_table import available_languages, load_table
@@ -353,7 +290,11 @@ def _game_tables() -> list[ItemTextTable]:
 
 
 def _tr_key(text: str) -> str:
-    """Case-fold Turkish text so 'İşlenmemiş', 'işlenmemiş' and 'IŞLENMEMIŞ' compare equal."""
+    """Case-fold Turkish text so 'İşlenmemiş', 'işlenmemiş' and 'IŞLENMEMIŞ' compare equal.
+
+    Python lowercases 'İ' to 'i' + U+0307 and 'I' to 'i' (not 'ı'), so dotted and
+    dotless i are folded to one letter on both sides of the comparison.
+    """
     return (text or "").strip().lower().replace("\u0307", "").replace("ı", "i")
 
 
@@ -379,24 +320,14 @@ def _match_mod_variant(variant: str, tables: list[ItemTextTable]) -> str | None:
 
 def translate_game_mod(text: str) -> str | None:
     """'Maksimum cana +60' -> '+60 to maximum Life', using the client language's own templates."""
-    norm = (text or "").translate(_MOD_SIGN_TABLE)
+    norm = (text or "").translate(str.maketrans("％＋－", "%+-"))
     tables = _game_tables()
     # The client writes signed percentages as '%+30'; people often type '+%30'.
-    for variant in dict.fromkeys((norm, norm.replace("+%", "%+"), norm.replace("-%", "%-"))):
+    for variant in _tt.dedupe_strs((norm, norm.replace("+%", "%+"), norm.replace("-%", "%-"))):
         hit = _match_mod_variant(variant, tables)
         if hit is not None:
             return hit
     return None
-
-
-def _name_candidates(key: str, kind: str) -> list[str]:
-    candidates = [key, _TURKISH_PLURAL_RE.sub("", key)]
-    if kind == "category":
-        plain = key.translate(_ACCENT_TABLE)
-        candidates.extend((f"{key}s", f"{key}es", f"{plain}s", f"{plain}es"))
-        if key.endswith("el"):
-            candidates.append(f"{key[:-2]}éis")
-    return list(dict.fromkeys(candidates))
 
 
 def translate_game_name(text: str, kind: str) -> str | None:
@@ -404,11 +335,144 @@ def translate_game_name(text: str, kind: str) -> str | None:
     tables = _game_tables()
     if not tables:
         return None
-    mapping = _name_maps(tuple(id(t) for t in tables))["category" if kind == "category" else "item"]
-    for candidate in _name_candidates(_tr_key(text), kind):
+    mapping: dict[str, str] = _name_maps(tuple(id(t) for t in tables))["category" if kind == "category" else "item"]
+    key = _tr_key(text)
+    candidates = [key, _TURKISH_PLURAL_RE.sub("", key)]
+    if kind == "category":
+        plain = key.translate(str.maketrans("áéíóú", "aeiou"))
+        candidates.extend((f"{key}s", f"{key}es", f"{plain}s", f"{plain}es"))
+        if key.endswith("el"):
+            candidates.append(f"{key[:-2]}éis")
+    for candidate in _tt.dedupe_strs(candidates):
         if candidate in mapping:
             return mapping[candidate]
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers (unit-tested without network)
+# --------------------------------------------------------------------------- #
+def normalize_mod_text(text: str) -> str:
+    """Turn '+85 to maximum Life' / '# to maximum Life' into one comparable template."""
+    t = _plain_numbers(text or "").strip().lower()
+    t = _NUMBER_RE.sub("#", t)
+    t = t.replace("+#", "#").replace("-#", "#")
+    t = t.replace("+", "")
+    t = _SPACES_RE.sub(" ", t)
+    return t.strip(" .")
+
+
+def _plain_numbers(text: str) -> str:
+    """'10(8-12)' -> '10' (the rolled value) and a bare '(5-8)' -> '5' (its lower bound)."""
+    return _BARE_RANGE_RE.sub(r"\1", _ROLLED_RANGE_RE.sub("", text))
+
+
+def first_number(text: str, template: str | None = None) -> Number | None:
+    """Minimum value implied by mod text; 'Adds 10 to 20 ...' uses the average (how trade compares it).
+
+    With the matched stat's ``template`` the value is read at its '#': a number the stat text
+    itself holds is not a value ('Every 3 seconds, ... Recover 20% of maximum Life' against
+    'Every 3 seconds, ... Recover #% of maximum Life' is 20), and a template without '#' has none.
+    """
+    return _ts.first_number(text, template)
+
+
+def canonical_stat_type(stat_type: str | None) -> str | None:
+    """'Rune' -> 'augment' (the type the trade site gives rune mods); unknown names pass through."""
+    key = (stat_type or "").strip().lower()
+    return STAT_TYPE_ALIASES.get(key, key) or None
+
+
+def split_mod_suffix(text: str) -> tuple[str, str | None]:
+    """'+30 to maximum Life (implicit)' -> ('+30 to maximum Life', 'implicit')."""
+    match = _MOD_SUFFIX_RE.search(text or "")
+    if not match:
+        return text, None
+    return text[: match.start()].rstrip(), canonical_stat_type(match.group(1))
+
+
+def is_stat_id(text: str) -> bool:
+    """True for 'explicit.stat_3299347043' / 'pseudo.pseudo_total_life' style input."""
+    return bool(_STAT_ID_RE.match(text or ""))
+
+
+def item_class(category: str | None, base_type: str | None, items_data: object) -> str | None:
+    """'weapon', 'armour' or 'other' for the searched item; None when nothing identifies it.
+
+    The trade category decides when there is one; otherwise the group the base type
+    belongs to in the official item data does. Quivers sit with armour on the trade
+    site but have no local defences.
+    """
+    return _tq.item_class(category, base_type, items_data)
+
+
+def resolve_stat(
+    text: str,
+    stats_data: object,
+    stat_type: str | None = None,
+    *,
+    prefer_local: bool = False,
+    item_class: str | None = None,
+) -> dict[str, object]:
+    """Resolve human mod text to an official trade stat ID.
+
+    Returns ``{"id", "ids", "text", "type", "exact", "alternatives"}`` or ``{"error", ...}``.
+
+    * Exact template matches win (``exact`` True). Explicit mods are preferred unless
+      ``stat_type`` says otherwise ('rune' is accepted for the site's 'augment' type).
+    * ``ids`` holds every stat of that type with the very same text: the trade site lists a few
+      mods twice ('# to Spirit') and nothing in its data tells the twins apart, so a search
+      has to accept either one.
+    * Loose shorthand ('fire res 30') is matched only when it is unambiguous (``exact`` False),
+      among explicit and pseudo stats unless ``stat_type`` names another type:
+      every word of the query (abbreviations expanded, plurals folded) must be a whole word of
+      the stat, the stat may add nothing but grammar words (to, of, increased, maximum, total,
+      adds, all, rating; 'maximum' too, except on resistance and block stats, where it names
+      the cap), a query with '%' needs a '%' stat, a query with a plain number takes
+      the flat stat when there is one, a query without a number must not have both kinds to
+      choose from, and exactly one stat text may be left with the fewest words. A single stat
+      that holds every query word also counts when the query is at least half of it.
+      Anything else returns ``{"error", "ambiguous": True, "candidates": [{id, text, type}]}``
+      so the caller can ask again with the exact text of the one that is meant.
+
+    ``item_class`` ('weapon' / 'armour') picks the "(Local)" twin of a stat where that
+    twin can exist: '12% increased Attack Speed' on a bow is the local mod, while on
+    gloves it is the global one; '+50 to Armour' is local on armour only. Which stats
+    have a twin comes from the trade data; a twin naming a defence belongs to armour,
+    any other twin to weapons. ``prefer_local`` (older callers) takes any twin.
+    """
+    return _ts.resolve_stat(text, stats_data, stat_type, prefer_local=prefer_local, item_class=item_class)
+
+
+def _fold_word(word: str) -> str:
+    """'resistances' -> 'resistance', so singular and plural compare equal ('less' stays)."""
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def _stat_words(norm: str) -> frozenset[str]:
+    return frozenset(_fold_word(w) for w in _WORD_RE.findall(norm))
+
+
+def _query_words(norm: str) -> frozenset[str]:
+    words: list[str] = []
+    for word in _WORD_RE.findall(norm):
+        words.extend(_ABBREVIATIONS.get(word, word).split())
+    return frozenset(_fold_word(w) for w in words)
+
+
+def resolve_category(category: str, filters_data: object) -> str | None:
+    """Map 'Two Hand Sword', '2h sword' or 'weapon.twosword' to a trade category option."""
+    return _tq.resolve_category(category, filters_data)
+
+
+def resolve_item_name(name: str, items_data: object) -> dict[str, object]:
+    """Look up a unique name ('Greentusk') or base type ('Corroded Blade') in trade item data."""
+    return _tq.resolve_item_name(name, items_data)
+
+
+def pick_default_league(leagues_data: object) -> str:
+    """Current softcore trade league (e.g. 'Conquerors of Wraeclast'), else Standard."""
+    return _tq.pick_default_league(leagues_data)
 
 
 def cached_league() -> str:
@@ -418,22 +482,24 @@ def cached_league() -> str:
     return "" if league == "Standard" else league
 
 
-# --------------------------------------------------------------------------- #
-# Public query & link builders
-# --------------------------------------------------------------------------- #
-def _initial_state(spec: Mapping[str, object], data: Mapping[str, object]) -> QueryState:
-    spec_dict = as_str_dict(spec)
-    data_dict = as_str_dict(data)
-    valid_spec = spec_dict if spec_dict is not None else {}
-    valid_data = data_dict if data_dict is not None else {}
-    status = valid_spec.get("status")
-    option = status if isinstance(status, str) and status in STATUS_OPTIONS else "available"
-    filters: dict[str, dict[str, object]] = {}
-    query: dict[str, object] = {"status": {"option": option}, "stats": [], "filters": filters}
-    state = QueryState(spec=valid_spec, data=valid_data, query=query, filters=filters)
-    if spec_dict is None:
-        state.reject("spec", spec, "expected an object of filters")
-    return state
+def _num(value: Number) -> Number:
+    """Keep URLs tidy: 12.0 -> 12."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _range(min_value: Number | None = None, max_value: Number | None = None) -> dict[str, Number] | None:
+    value: dict[str, Number] = {}
+    if min_value is not None:
+        value["min"] = _num(min_value)
+    if max_value is not None:
+        value["max"] = _num(max_value)
+    return value or None
+
+
+def _has_non_ascii_letter(text: str) -> bool:
+    return any(ord(ch) > 127 and ch.isalpha() for ch in text)
 
 
 def build_trade_query(spec: Mapping[str, object], data: Mapping[str, object]) -> dict[str, object]:
@@ -443,14 +509,24 @@ def build_trade_query(spec: Mapping[str, object], data: Mapping[str, object]) ->
     ``unresolved`` (and explained in ``warnings``). A mod that does not name one trade stat
     is left out the same way, and ``stat_candidates`` lists the stats it could mean
     ({requested, candidates: [{id, text, type}]}) for a second call with exact text.
+
+    ``spec["weighted_sum"]`` ({min, mods: [{id, text, weight}], max_filters}, best mod first; made by
+    ``app.weighted_trade``) puts a "weight" group in front of the others and sorts by it; ``weights``
+    in the result lists the mods it uses.
+
+    ``spec["min_matches"]`` asks for at least that many of the ``stats`` instead of all of them, and
+    ``spec["roll_share"]`` (made by ``app.item_upgrades``) lowers their minimums, e.g. 0.8 for 80%.
+
+    ``query.stats`` is a list of groups: one "and" group with the ordinary mod filters, then
+    one "count" group (at least 1) for each mod the trade site lists under several stat IDs.
     """
-    state = _initial_state(spec, data)
-    league = resolve_league(state)
-    apply_item_filters(state, translate_game_name)
-    apply_type_and_misc_filters(state, translate_game_name)
-    apply_stat_filters(state, translate_game_mod)
-    weights = apply_weighted_sum(state)
-    return finalize_result(state, league, weights)
+    state = _tt.build_initial_state(spec, data, STATUS_OPTIONS)
+    league = _tq.resolve_league(state)
+    _tq.apply_item_filters(state, translate_game_name)
+    _tq.apply_type_and_misc_filters(state, translate_game_name)
+    _tq.apply_stat_filters(state, translate_game_mod)
+    weights = _tq.apply_weighted_sum(state)
+    return _tq.finalize_result(state, league, weights)
 
 
 async def build_trade_search_link(spec: Mapping[str, object]) -> dict[str, object]:
@@ -463,9 +539,13 @@ async def build_trade_search_link(spec: Mapping[str, object]) -> dict[str, objec
 
 
 def withhold_unknown_league(result: dict[str, object], data: Mapping[str, object]) -> dict[str, object]:
-    """An error result without a link when the league is not one the trade site lists."""
-    data_dict = as_str_dict(data)
-    leagues = to_dict_list(data_dict.get("leagues")) if data_dict is not None else []
+    """An error result without a link when the league is not one the trade site lists.
+
+    A link to an unknown league opens the site's own error page. When no league list could be
+    read the result is returned as it is (it carries a warning and ``unresolved``).
+    """
+    data_dict = _tt.as_str_dict(data)
+    leagues = _tt.to_dict_list(data_dict.get("leagues")) if data_dict is not None else []
     valid = sorted(str(lg["id"]) for lg in leagues if lg.get("id"))
     league = result.get("league")
     if not valid or league in valid:

@@ -260,13 +260,17 @@ def _apply_weapon_mod(acc: _WeaponMods, raw: str) -> None:
         pair = acc.added[m.group(3).lower()]
         pair[0] += float(m.group(1))
         pair[1] += float(m.group(2))
-    elif m := _INC_PHYS_RE.match(mod):
+        return
+    if m := _INC_PHYS_RE.match(mod):
         acc.inc_phys += _signed(m.group(1), m.group(2))
-    elif m := _INC_SPEED_RE.match(mod):
+        return
+    if m := _INC_SPEED_RE.match(mod):
         acc.inc_speed += _signed(m.group(1), m.group(2))
-    elif m := _FLAT_CRIT_RE.match(mod):
+        return
+    if m := _FLAT_CRIT_RE.match(mod):
         acc.flat_crit += float(m.group(1))
-    elif m := _INC_CRIT_RE.match(mod):
+        return
+    if m := _INC_CRIT_RE.match(mod):
         acc.inc_crit += _signed(m.group(1), m.group(2))
 
 
@@ -307,21 +311,30 @@ def _range_dps(ranges: dict[str, tuple[int, int]], dtype: str, aps: float) -> fl
     return round((lo + hi) / 2.0 * aps, 2)
 
 
+def _set_elemental_range(
+    result: WeaponDps, dtype: str, bounds: tuple[int, int], dps: float
+) -> None:
+    lo, hi = bounds
+    if dtype == "fire":
+        result["fire_min"], result["fire_max"], result["fire_dps"] = lo, hi, dps
+        return
+    if dtype == "cold":
+        result["cold_min"], result["cold_max"], result["cold_dps"] = lo, hi, dps
+        return
+    result["lightning_min"], result["lightning_max"], result["lightning_dps"] = lo, hi, dps
+
+
 def _set_range_entry(
     result: WeaponDps, dtype: str, bounds: tuple[int, int], aps: float
 ) -> None:
     lo, hi = bounds
-    dps = round((lo + hi) / 2.0 * aps, 2)
     if dtype == "physical":
         result["physical_min"], result["physical_max"] = lo, hi
-    elif dtype == "fire":
-        result["fire_min"], result["fire_max"], result["fire_dps"] = lo, hi, dps
-    elif dtype == "cold":
-        result["cold_min"], result["cold_max"], result["cold_dps"] = lo, hi, dps
-    elif dtype == "lightning":
-        result["lightning_min"], result["lightning_max"], result["lightning_dps"] = lo, hi, dps
-    else:
+        return
+    if dtype == "chaos":
         result["chaos_min"], result["chaos_max"] = lo, hi
+        return
+    _set_elemental_range(result, dtype, bounds, round((lo + hi) / 2.0 * aps, 2))
 
 
 def _build_dps_result(

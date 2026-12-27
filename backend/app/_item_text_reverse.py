@@ -38,21 +38,23 @@ _NAME_VARIANT_RE = re.compile(r"<(?:el)?if:(\w+)>\{([^}]*)\}|<else>\{([^}]*)\}")
 _STAT_CACHE_LIMIT = 8192
 
 
+def _insert_reverse_entries(target: dict[str, str], entries: Mapping[str, str]) -> None:
+    for local, en in entries.items():
+        if local and en:
+            target[en.lower()] = local
+
+
 def _build_reverse_names(data: Mapping[str, object]) -> dict[str, str]:
     # Priority: base_types > item_classes > labels > words
     names: dict[str, str] = {}
     for section in ("words", "labels", "item_classes", "base_types"):
-        for local, en in as_str_dict(data.get(section)).items():
-            if local and en:
-                names[en.lower()] = local
+        _insert_reverse_entries(names, as_str_dict(data.get(section)))
     return names
 
 
 def _build_reverse_labels(data: Mapping[str, object]) -> dict[str, str]:
     labels: dict[str, str] = {}
-    for local, en in as_str_dict(data.get("labels")).items():
-        if local and en:
-            labels[en.lower()] = local
+    _insert_reverse_entries(labels, as_str_dict(data.get("labels")))
     # PoB2 writes "Evasion: 223" where the game client writes "Evasion Rating: 223"
     if "evasion rating" in labels and "evasion" not in labels:
         labels["evasion"] = labels["evasion rating"]
@@ -78,19 +80,24 @@ class ReverseItemTextTable:
             return None
         return lookup_with_roman_tier(clean, self.names)
 
+    def _localize_name_suffix(self, clean: str) -> str | None:
+        if ", " not in clean:
+            return None
+        head, tail = clean.rsplit(", ", 1)
+        tail_hit = self.names.get(tail.strip().lower())
+        return f"{head}, {tail_hit}" if tail_hit else None
+
+    def _lookup_name_or_suffix(self, clean: str) -> str | None:
+        return self.localize_exact_name(clean) or self._localize_name_suffix(clean)
+
     def localize_name(self, name: str) -> str:
         clean = (name or "").strip()
         if not clean:
             return name
-        exact = self.localize_exact_name(clean)
-        if exact:
-            return exact
-        if ", " in clean:
-            head, tail = clean.rsplit(", ", 1)
-            tail_hit = self.names.get(tail.strip().lower())
-            if tail_hit:
-                return f"{head}, {tail_hit}"
-        return name
+        return self._lookup_name_or_suffix(clean) or name
+
+    def _localize_label_value(self, val: str) -> str:
+        return self.localize_stat(val) if any(ch.isalpha() for ch in val) else val
 
     def _localize_label_line(self, body: str) -> str | None:
         lm = LABEL_LINE_RE.match(body)
@@ -99,26 +106,25 @@ class ReverseItemTextTable:
         lbl_local = self.labels.get(lm.group(1).strip().lower())
         if not lbl_local:
             return None
-        val = lm.group(2)
-        val_local = self.localize_stat(val) if any(ch.isalpha() for ch in val) else val
-        return f"{lbl_local}: {val_local}"
+        return f"{lbl_local}: {self._localize_label_value(lm.group(2))}"
+
+    def _resolve_stat_body(self, body: str) -> str | None:
+        return self._localize_label_line(body) or apply_templates_with_ranges(self.templates, body)
+
+    def _resolve_and_cache_stat(self, clean: str, line: str) -> str:
+        body, tags = split_trailing_tags(clean)
+        result = self._resolve_stat_body(body.strip())
+        final = (result + tags) if result else line
+        if len(self._stat_cache) < _STAT_CACHE_LIMIT:
+            self._stat_cache[clean] = final
+        return final
 
     def localize_stat(self, line: str) -> str:
         clean = (line or "").strip()
         if not clean:
             return line
         cached = self._stat_cache.get(clean)
-        if cached is not None:
-            return cached
-        body, tags = split_trailing_tags(clean)
-        body = body.strip()
-        result = self._localize_label_line(body)
-        if result is None:
-            result = apply_templates_with_ranges(self.templates, body)
-        final = (result + tags) if result else line
-        if len(self._stat_cache) < _STAT_CACHE_LIMIT:
-            self._stat_cache[clean] = final
-        return final
+        return cached if cached is not None else self._resolve_and_cache_stat(clean, line)
 
 
 @cache
@@ -151,17 +157,18 @@ class _FallbackLocalizationTable:
             return self.fallback.localize_stat(clean)
         return result
 
+    def _resolve_and_cache_stat(self, clean: str, line: str) -> str:
+        final = self._resolve_stat(clean) or line
+        if len(self._stat_cache) < _STAT_CACHE_LIMIT:
+            self._stat_cache[clean] = final
+        return final
+
     def localize_stat(self, line: str) -> str:
         clean = (line or "").strip()
         if not clean:
             return line
         cached = self._stat_cache.get(clean)
-        if cached is not None:
-            return cached
-        final = self._resolve_stat(clean) or line
-        if len(self._stat_cache) < _STAT_CACHE_LIMIT:
-            self._stat_cache[clean] = final
-        return final
+        return cached if cached is not None else self._resolve_and_cache_stat(clean, line)
 
 
 class PassiveLocalizationTable(_FallbackLocalizationTable):
@@ -194,24 +201,26 @@ class GemLocalizationTable(_FallbackLocalizationTable):
             return None
         return lookup_with_roman_tier(clean, self.names, self.names_lower)
 
+    def _fallback_name(self, clean: str) -> str | None:
+        if self.fallback is None:
+            return None
+        fb = self.fallback.localize_name(clean)
+        return fb if fb and fb != clean else None
+
     def localize_name(self, name: str) -> str | None:
         clean = (name or "").strip()
         if not clean:
             return None
-        exact = self.localize_exact_name(clean)
-        if exact:
-            return exact
-        if self.fallback is not None:
-            fb = self.fallback.localize_name(clean)
-            if fb and fb != clean:
-                return fb
-        return None
+        return self.localize_exact_name(clean) or self._fallback_name(clean)
+
+    def _lookup_description(self, clean: str) -> str | None:
+        return self.descriptions.get(clean) or self.descriptions_lower.get(clean.lower())
 
     def localize_description(self, desc: str) -> str:
         clean = (desc or "").strip()
         if not clean:
             return desc
-        return self.descriptions.get(clean) or self.descriptions_lower.get(clean.lower()) or desc
+        return self._lookup_description(clean) or desc
 
 
 @cache
@@ -230,18 +239,28 @@ def _string_keyed_dict(value: object) -> dict[str, object]:
     return {k: v for k, v in value.items() if isinstance(k, str)}
 
 
+def _normalise_non_en_lang(ui_lang: str) -> str | None:
+    code = (ui_lang or "").strip()
+    if not code or code.lower() == "en":
+        return None
+    return code
+
+
+def _lookup_lang_entry(raw: Mapping[str, object], code: str) -> dict[str, object]:
+    candidate = raw.get(code)
+    if candidate is None:
+        candidate = raw.get(code.lower())
+    return _string_keyed_dict(candidate)
+
+
 def _entry_for_lang(
     loader: Callable[[], dict[str, object]],
     ui_lang: str,
 ) -> tuple[dict[str, object], ReverseItemTextTable | None] | None:
-    code = (ui_lang or "").strip()
-    if not code or code.lower() == "en":
+    code = _normalise_non_en_lang(ui_lang)
+    if code is None:
         return None
-    raw = loader()
-    candidate = raw.get(code)
-    if candidate is None:
-        candidate = raw.get(code.lower())
-    entry = _string_keyed_dict(candidate)
+    entry = _lookup_lang_entry(loader(), code)
     fallback = load_reverse_table(code)
     if not entry and fallback is None:
         return None
@@ -300,13 +319,32 @@ class _NameTable:
     formats: dict[str, str]
 
 
+def _pair_strings(first: object, second: object) -> tuple[str, str] | None:
+    if isinstance(first, str) and isinstance(second, str):
+        return (first, second)
+    return None
+
+
+def _as_pair_tuple(val: object) -> tuple[str, str] | None:
+    if not is_obj_list(val) or len(val) < 2:
+        return None
+    return _pair_strings(val[0], val[1])
+
+
+def _put_name_pair(out: dict[str, tuple[str, str]], key: object, val: object) -> None:
+    if not isinstance(key, str):
+        return
+    pair = _as_pair_tuple(val)
+    if pair is not None:
+        out[key] = pair
+
+
 def _as_name_pairs(value: object) -> dict[str, tuple[str, str]]:
     if not is_obj_dict(value):
         return {}
     out: dict[str, tuple[str, str]] = {}
     for k, v in value.items():
-        if isinstance(k, str) and is_obj_list(v) and len(v) >= 2 and isinstance(v[0], str) and isinstance(v[1], str):
-            out[k] = (v[0], v[1])
+        _put_name_pair(out, k, v)
     return out
 
 
@@ -335,18 +373,39 @@ def _load_name_text_file() -> dict[str, _NameTable]:
     return tables
 
 
+def _normalise_variant_form(form: str) -> str:
+    if form and len(form) != 1:
+        return form
+    return f"{form or 'M'}S"
+
+
+def _usable_variant(variants: Mapping[str, str], key: str) -> str | None:
+    choice = variants.get(key)
+    if choice is not None and choice != "NONEXISTENT":
+        return choice
+    return None
+
+
 def _pick_variant(variants: Mapping[str, str], form: str) -> str:
-    full = form if form and len(form) != 1 else f"{form or 'M'}S"
+    full = _normalise_variant_form(form)
     for key in (full, "else", f"M{full[-1]}", "MS"):
-        choice = variants.get(key)
-        if choice is not None and choice != "NONEXISTENT":
+        choice = _usable_variant(variants, key)
+        if choice is not None:
             return choice
     return ""
 
 
+def _parse_variants(text: str) -> dict[str, str]:
+    variants: dict[str, str] = {}
+    for m in _NAME_VARIANT_RE.finditer(text):
+        key = m[1] or "else"
+        variants[key] = m[2] if m[1] else m[3]
+    return variants
+
+
 def _name_variant(text: str, form: str) -> str:
     """The variant of '<if:MS>{Sonniger}<elif:FS>{Sonnige}' for a grammatical form ('M', 'FS', 'MP', ...)."""
-    variants = {m[1] or "else": m[2] if m[1] else m[3] for m in _NAME_VARIANT_RE.finditer(text)}
+    variants = _parse_variants(text)
     if not variants:
         return text
     return _pick_variant(variants, form)
@@ -376,33 +435,49 @@ class _MagicMatch:
     suffix: str | None
 
 
+def _resolve_affix(table_map: Mapping[str, str], raw: str) -> tuple[bool, str | None]:
+    if not raw:
+        return True, None
+    hit = table_map.get(raw)
+    return (hit is not None), hit
+
+
+def _match_magic_at(
+    table: _NameTable, words: Sequence[str], start: int, size: int
+) -> _MagicMatch | None:
+    base = table.bases.get(" ".join(words[start : start + size]))
+    if not base:
+        return None
+    ok_pre, prefix = _resolve_affix(table.prefixes, " ".join(words[:start]))
+    ok_suf, suffix = _resolve_affix(table.suffixes, " ".join(words[start + size :]))
+    return _MagicMatch(base=base, prefix=prefix, suffix=suffix) if (ok_pre and ok_suf) else None
+
+
 def _find_magic_match(table: _NameTable, words: Sequence[str], size: int) -> _MagicMatch | None:
     for start in range(len(words) - size + 1):
-        base = table.bases.get(" ".join(words[start : start + size]))
-        if not base:
-            continue
-        before = " ".join(words[:start])
-        after = " ".join(words[start + size :])
-        prefix = table.prefixes.get(before)
-        suffix = table.suffixes.get(after)
-        if before and not prefix:
-            continue
-        if after and not suffix:
-            continue
-        return _MagicMatch(base=base, prefix=prefix, suffix=suffix)
+        match = _match_magic_at(table, words, start, size)
+        if match is not None:
+            return match
     return None
 
 
-def _format_magic_match(table: _NameTable, match: _MagicMatch) -> str | None:
+def _base_variant_text(match: _MagicMatch) -> str:
     text, form = match.base
     use_possessive = bool(match.suffix) and "<if:possessive>" in text
-    form_text = _name_variant(text, "possessive" if use_possessive else form)
-    affixes = [_name_variant(part, form) for part in (match.prefix, match.suffix) if part]
+    return _name_variant(text, "possessive" if use_possessive else form)
+
+
+def _magic_format_key(match: _MagicMatch) -> str:
     if match.prefix and match.suffix:
-        fmt = "both"
-    else:
-        fmt = "prefix" if match.prefix else "suffix"
-    return _join_name_parts(table.formats, fmt, [form_text, *affixes])
+        return "both"
+    return "prefix" if match.prefix else "suffix"
+
+
+def _format_magic_match(table: _NameTable, match: _MagicMatch) -> str | None:
+    form = match.base[1]
+    form_text = _base_variant_text(match)
+    affixes = [_name_variant(part, form) for part in (match.prefix, match.suffix) if part]
+    return _join_name_parts(table.formats, _magic_format_key(match), [form_text, *affixes])
 
 
 def _match_magic_name(table: _NameTable, words: Sequence[str]) -> str | None:
@@ -413,14 +488,32 @@ def _match_magic_name(table: _NameTable, words: Sequence[str]) -> str | None:
     return None
 
 
+def _lookup_name_table(ui_lang: str) -> _NameTable | None:
+    return _load_name_text_file().get((ui_lang or "").strip())
+
+
+def _valid_name_words(name: str) -> list[str] | None:
+    words = (name or "").split()
+    if len(words) < 2 or len(words) > 12:
+        return None
+    return words
+
+
 def localize_generated_name(ui_lang: str, name: str) -> str | None:
     """A rare ('Honour Brow') or magic ('Sunny Topaz Charm of the Continuous') item name, put together
     from the game's own words and name formats. None when any part of it is not in the game's tables."""
-    table = _load_name_text_file().get((ui_lang or "").strip())
-    words = (name or "").split()
-    if table is None or len(words) < 2 or len(words) > 12:
+    table = _lookup_name_table(ui_lang)
+    words = _valid_name_words(name)
+    if table is None or words is None:
         return None
     return _match_rare_name(table, words) or _match_magic_name(table, words)
+
+
+def _format_rare_with_base(ui_lang: str, head: str, tail: str) -> str | None:
+    table = _lookup_name_table(ui_lang)
+    base = table.bases.get(tail) if table is not None else None
+    rare = localize_generated_name(ui_lang, head)
+    return f"{rare}, {_name_variant(*base)}" if base and rare else None
 
 
 def localize_item_name(ui_lang: str, name: str) -> str | None:
@@ -428,7 +521,4 @@ def localize_item_name(ui_lang: str, name: str) -> str | None:
     head, comma, tail = (name or "").rpartition(", ")
     if not comma:
         return localize_generated_name(ui_lang, name)
-    table = _load_name_text_file().get((ui_lang or "").strip())
-    base = table.bases.get(tail) if table is not None else None
-    rare = localize_generated_name(ui_lang, head)
-    return f"{rare}, {_name_variant(*base)}" if base and rare else None
+    return _format_rare_with_base(ui_lang, head, tail)

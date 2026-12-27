@@ -118,12 +118,17 @@ def _extract_slot_values(plain: str) -> list[float]:
     return values
 
 
-def _drop_literal_numbers(values: list[float], literals: list[str]) -> list[float]:
+def _count_literal_numbers(literals: list[str]) -> Counter[float]:
     to_drop: Counter[float] = Counter()
     for literal in literals:
         number = _FIRST_NUMBER_RE.search(literal)
         if number:
             to_drop[float(number.group())] += 1
+    return to_drop
+
+
+def _drop_literal_numbers(values: list[float], literals: list[str]) -> list[float]:
+    to_drop = _count_literal_numbers(literals)
     kept: list[float] = []
     for val in values:
         if to_drop[val] > 0:
@@ -133,13 +138,18 @@ def _drop_literal_numbers(values: list[float], literals: list[str]) -> list[floa
     return kept
 
 
-def _pick_template_values(plain: str, template: str) -> list[float] | None:
-    values = _extract_slot_values(plain)
-    slots = _SLOT_RE.findall(template)
-    holes = [i for i, slot in enumerate(slots) if slot == "#"]
-    if not holes:
-        return None
-    literals = [slot for slot in slots if slot != "#"]
+def _split_slots(slots: list[str]) -> tuple[list[int], list[str]]:
+    holes: list[int] = []
+    literals: list[str] = []
+    for idx, slot in enumerate(slots):
+        if slot == "#":
+            holes.append(idx)
+        else:
+            literals.append(slot)
+    return holes, literals
+
+
+def _select_hole_values(values: list[float], slots: list[str], holes: list[int], literals: list[str]) -> list[float]:
     if len(values) == len(slots):
         return [values[i] for i in holes]
     if not literals:
@@ -147,20 +157,34 @@ def _pick_template_values(plain: str, template: str) -> list[float] | None:
     return _drop_literal_numbers(values, literals)
 
 
+def _pick_template_values(plain: str, template: str) -> list[float] | None:
+    values = _extract_slot_values(plain)
+    slots = _SLOT_RE.findall(template)
+    holes, literals = _split_slots(slots)
+    if not holes:
+        return None
+    return _select_hole_values(values, slots, holes, literals)
+
+
+def _extract_candidates(plain: str, template: str | None) -> tuple[list[float] | None, bool]:
+    if template is None:
+        return [float(n) for n in _FIRST_NUMBER_RE.findall(plain)], "# to #" in normalize_mod_text(plain)
+    return _pick_template_values(plain, template), "# to #" in normalize_mod_text(template)
+
+
+def _combine_first_number(picked: list[float], average: bool) -> float:
+    if average and len(picked) >= 2:
+        return (picked[0] + picked[1]) / 2
+    return picked[0]
+
+
 def first_number(text: str, template: str | None = None) -> Number | None:
     """Minimum value implied by mod text; 'Adds 10 to 20 ...' uses the average (how trade compares it)."""
     plain = _plain_numbers(text or "")
-    picked: list[float] | None
-    if template is None:
-        picked = [float(n) for n in _FIRST_NUMBER_RE.findall(plain)]
-        average = "# to #" in normalize_mod_text(plain)
-    else:
-        picked = _pick_template_values(plain, template)
-        average = "# to #" in normalize_mod_text(template)
+    picked, average = _extract_candidates(plain, template)
     if not picked:
         return None
-    value = (picked[0] + picked[1]) / 2 if len(picked) >= 2 and average else picked[0]
-    return clean_num(round(value, 2))
+    return clean_num(round(_combine_first_number(picked, average), 2))
 
 
 def canonical_stat_type(stat_type: str | None) -> str | None:
@@ -217,15 +241,23 @@ def _build_stat_entry(raw_entry: dict[str, object], group_id: str) -> StatEntry:
     }
 
 
+def _build_group_entries(group: dict[str, object]) -> list[StatEntry]:
+    group_id = str(group.get("id", ""))
+    return [_build_stat_entry(entry, group_id) for entry in to_dict_list(group.get("entries"))]
+
+
+def _index_stat_groups(stats_data: object) -> list[StatEntry]:
+    entries: list[StatEntry] = []
+    for group in to_dict_list(stats_data):
+        entries.extend(_build_group_entries(group))
+    return entries
+
+
 def _stat_entries(stats_data: object) -> list[StatEntry]:
     global _entries_cache
     if _entries_cache is not None and _entries_cache[0] is stats_data:
         return _entries_cache[1]
-    entries: list[StatEntry] = []
-    for group in to_dict_list(stats_data):
-        group_id = str(group.get("id", ""))
-        for entry in to_dict_list(group.get("entries")):
-            entries.append(_build_stat_entry(entry, group_id))
+    entries = _index_stat_groups(stats_data)
     if is_obj_list(stats_data):
         _entries_cache = (stats_data, entries)
     return entries
@@ -248,22 +280,41 @@ def _entry_key(entry: StatEntry) -> tuple[str, str, str]:
     return (entry["id"], entry["text"], entry["type"])
 
 
-def _format_found(best: StatEntry, pool: list[StatEntry], exact: bool) -> dict[str, object]:
-    same = [e for e in pool if e["text"] == best["text"] and e["type"] == best["type"]]
-    same_keys = frozenset(_entry_key(e) for e in same)
+def _same_entries(best: StatEntry, pool: list[StatEntry]) -> list[StatEntry]:
+    return [e for e in pool if e["text"] == best["text"] and e["type"] == best["type"]]
+
+
+def _other_briefs(pool: list[StatEntry], same_keys: frozenset[tuple[str, str, str]]) -> list[StatBrief]:
     others = [e for e in pool if _entry_key(e) not in same_keys]
+    return [_stat_brief(e) for e in others[:4]]
+
+
+def _unique_ids(entries: list[StatEntry]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for entry in entries:
+        sid = entry["id"]
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def _format_found(best: StatEntry, pool: list[StatEntry], exact: bool) -> dict[str, object]:
+    same = _same_entries(best, pool)
+    same_keys = frozenset(_entry_key(e) for e in same)
     return {
         "id": best["id"],
-        "ids": list(dict.fromkeys(e["id"] for e in same)),
+        "ids": _unique_ids(same),
         "text": best["text"],
         "type": best["type"],
         "exact": exact,
-        "alternatives": [_stat_brief(e) for e in others[:4]],
+        "alternatives": _other_briefs(pool, same_keys),
     }
 
 
 def _resolve_by_id(text: str, entries: list[StatEntry]) -> dict[str, object]:
-    sid = text.split()[0]
+    sid = text.split(maxsplit=1)[0]
     for entry in entries:
         if entry["id"] == sid:
             return {
@@ -277,11 +328,17 @@ def _resolve_by_id(text: str, entries: list[StatEntry]) -> dict[str, object]:
     return {"error": f"Unknown stat ID '{sid}'."}
 
 
+def _match_by_norm(query: str, entries: list[StatEntry]) -> list[StatEntry]:
+    return sorted((e for e in entries if e["norm"] == query), key=_stat_rank)
+
+
+def _match_by_wording(query: str, entries: list[StatEntry]) -> list[StatEntry]:
+    target = _stat_wording(query)
+    return sorted((e for e in entries if _stat_wording(e["norm"]) == target), key=_stat_rank)
+
+
 def _resolve_exact(query: str, entries: list[StatEntry]) -> dict[str, object] | None:
-    exact = sorted((e for e in entries if e["norm"] == query), key=_stat_rank)
-    if not exact:
-        target = _stat_wording(query)
-        exact = sorted((e for e in entries if _stat_wording(e["norm"]) == target), key=_stat_rank)
+    exact = _match_by_norm(query, entries) or _match_by_wording(query, entries)
     if exact:
         return _format_found(exact[0], exact, True)
     return None
@@ -319,51 +376,69 @@ def _ambiguous(pool: list[StatEntry], ctx: StatSearchCtx, why: str) -> dict[str,
     }
 
 
+def _matching_words(pool: list[StatEntry], words: frozenset[str]) -> list[StatEntry]:
+    return [e for e in pool if words <= e["words"]]
+
+
+def _near_matches(pool: list[StatEntry], words: frozenset[str]) -> list[StatEntry]:
+    loose = words - _DIRECTION_WORDS
+    if not loose or loose == words:
+        return []
+    return _matching_words(pool, loose)
+
+
 def _no_candidate_result(
     entries: list[StatEntry],
     pool: list[StatEntry],
     ctx: StatSearchCtx,
 ) -> dict[str, object]:
-    elsewhere = [e for e in entries if ctx.words <= e["words"]]
+    elsewhere = _matching_words(entries, ctx.words)
     if elsewhere:
         return _ambiguous(elsewhere, ctx, "only stats of another type (give the type or exact text) match it")
-    loose = ctx.words - _DIRECTION_WORDS
-    near = [e for e in pool if loose <= e["words"]] if loose and loose != ctx.words else []
+    near = _near_matches(pool, ctx.words)
     if near:
         return _ambiguous(near, ctx, "no trade stat has exactly these words")
     return {"error": f"No trade stat matches '{ctx.raw_text}'."}
 
 
 def _has_both_pct_and_flat(entries: list[StatEntry]) -> bool:
-    has_pct = False
-    has_flat = False
-    for entry in entries:
-        if "%" in entry["norm"]:
-            has_pct = True
-        else:
-            has_flat = True
-        if has_pct and has_flat:
-            return True
-    return False
+    has_pct = any("%" in e["norm"] for e in entries)
+    has_flat = any("%" not in e["norm"] for e in entries)
+    return has_pct and has_flat
 
 
-def _narrow_close_by_pct(close: list[StatEntry], ctx: StatSearchCtx) -> tuple[list[StatEntry], str]:
-    if ctx.percent:
-        pct_only = [e for e in close if "%" in e["norm"]]
-        if not pct_only:
-            return [], "it has a '%' but the closest trade stats are flat values"
+def _filter_by_percent(close: list[StatEntry], want_pct: bool) -> list[StatEntry]:
+    return [e for e in close if ("%" in e["norm"]) == want_pct]
+
+
+def _narrow_pct_only(close: list[StatEntry]) -> tuple[list[StatEntry], str]:
+    pct_only = _filter_by_percent(close, True)
+    if pct_only:
         return pct_only, ""
-    if ctx.has_number:
-        flat_only = [e for e in close if "%" not in e["norm"]]
-        return flat_only or close, ""
+    return [], "it has a '%' but the closest trade stats are flat values"
+
+
+def _narrow_no_percent(close: list[StatEntry], has_number: bool) -> tuple[list[StatEntry], str]:
+    if has_number:
+        return _filter_by_percent(close, False) or close, ""
     if _has_both_pct_and_flat(close):
         return [], "it could be the flat or the percentage stat"
     return close, ""
 
 
+def _narrow_close_by_pct(close: list[StatEntry], ctx: StatSearchCtx) -> tuple[list[StatEntry], str]:
+    if ctx.percent:
+        return _narrow_pct_only(close)
+    return _narrow_no_percent(close, ctx.has_number)
+
+
+def _filter_best_type(entries: list[StatEntry]) -> list[StatEntry]:
+    best_type = min(_TYPE_RANK.get(e["type"], 99) for e in entries)
+    return [e for e in entries if _TYPE_RANK.get(e["type"], 99) == best_type]
+
+
 def _top_close_entries(narrowed: list[StatEntry]) -> list[StatEntry]:
-    best_type = min(_TYPE_RANK.get(e["type"], 99) for e in narrowed)
-    same_type = [e for e in narrowed if _TYPE_RANK.get(e["type"], 99) == best_type]
+    same_type = _filter_best_type(narrowed)
     fewest = min(len(e["words"]) for e in same_type)
     return [e for e in same_type if len(e["words"]) == fewest]
 
@@ -393,16 +468,26 @@ def _is_unique_majority_match(candidates: list[StatEntry], words: frozenset[str]
     return 2 * len(words) >= len(candidates[0]["words"])
 
 
+def _loose_pool(entries: list[StatEntry], wanted_type: str | None) -> list[StatEntry]:
+    if wanted_type:
+        return entries
+    return [e for e in entries if e["type"] in _LOOSE_TYPES]
+
+
+def _close_matches(candidates: list[StatEntry], words: frozenset[str]) -> list[StatEntry]:
+    return [e for e in candidates if not _extras(e, words)]
+
+
 def _resolve_loose(
     entries: list[StatEntry],
     wanted_type: str | None,
     ctx: StatSearchCtx,
 ) -> dict[str, object]:
-    pool = entries if wanted_type else [e for e in entries if e["type"] in _LOOSE_TYPES]
-    candidates = [e for e in pool if ctx.words <= e["words"]]
+    pool = _loose_pool(entries, wanted_type)
+    candidates = _matching_words(pool, ctx.words)
     if not candidates:
         return _no_candidate_result(entries, pool, ctx)
-    close = [e for e in candidates if not _extras(e, ctx.words)]
+    close = _close_matches(candidates, ctx.words)
     if close:
         return _resolve_close(close, candidates, ctx)
     if _is_unique_majority_match(candidates, ctx.words):
@@ -411,16 +496,31 @@ def _resolve_loose(
     return _ambiguous(candidates, ctx, "it is only part of longer trade stats")
 
 
+def _filter_by_type(entries: list[StatEntry], wanted_type: str | None) -> list[StatEntry]:
+    if not wanted_type:
+        return entries
+    return [e for e in entries if e["type"] == wanted_type]
+
+
 def _resolve_stat_core(text: str, stats_data: object, stat_type: str | None = None) -> dict[str, object]:
     all_entries = _stat_entries(stats_data)
     if is_stat_id(text):
         return _resolve_by_id(text, all_entries)
     query = normalize_mod_text(text)
     wanted_type = canonical_stat_type(stat_type)
-    entries = [e for e in all_entries if e["type"] == wanted_type] if wanted_type else all_entries
+    entries = _filter_by_type(all_entries, wanted_type)
     exact = _resolve_exact(query, entries)
     if exact is not None:
         return exact
+    return _resolve_text_loose(text, query, entries, wanted_type)
+
+
+def _resolve_text_loose(
+    text: str,
+    query: str,
+    entries: list[StatEntry],
+    wanted_type: str | None,
+) -> dict[str, object]:
     words = _query_words(query)
     if not words:
         return {"error": f"Could not understand stat text '{text}'."}
@@ -428,16 +528,24 @@ def _resolve_stat_core(text: str, stats_data: object, stat_type: str | None = No
     return _resolve_loose(entries, wanted_type, ctx)
 
 
+def _twin_class_mismatch(hit_text: str, target_class: str | None) -> bool:
+    if target_class not in _WEAPON_ARMOUR_CLASSES:
+        return False
+    twin_class = "armour" if _ARMOUR_LOCAL_RE.search(hit_text) else "weapon"
+    return twin_class != target_class
+
+
+def _has_error_or_local(hit: dict[str, object], hit_text: str) -> bool:
+    return "error" in hit or hit_text.endswith("(Local)")
+
+
 def _should_skip_local_twin(hit: dict[str, object], target_class: str | None, prefer_local: bool) -> bool:
     hit_text = str(hit.get("text", ""))
-    if "error" in hit or hit_text.endswith("(Local)"):
+    if _has_error_or_local(hit, hit_text):
         return True
     if not prefer_local and target_class not in _WEAPON_ARMOUR_CLASSES:
         return True
-    if target_class in _WEAPON_ARMOUR_CLASSES:
-        twin_class = "armour" if _ARMOUR_LOCAL_RE.search(hit_text) else "weapon"
-        return twin_class != target_class
-    return False
+    return _twin_class_mismatch(hit_text, target_class)
 
 
 def _find_local_twins(stats_data: object, twin: str, hit_type: object) -> list[StatEntry]:
@@ -456,7 +564,7 @@ def _apply_local_twin(
     twins = _find_local_twins(stats_data, twin, hit.get("type"))
     if not twins:
         return hit
-    return {**hit, "id": twins[0]["id"], "ids": list(dict.fromkeys(e["id"] for e in twins)), "text": twin}
+    return {**hit, "id": twins[0]["id"], "ids": _unique_ids(twins), "text": twin}
 
 
 def resolve_stat(

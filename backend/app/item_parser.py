@@ -19,7 +19,7 @@ class ParsedItem(TypedDict, total=False):
     sockets: int
     empty_sockets: int
     properties: dict[str, str | float | bool]
-    dps: Required[dict[str, float]]
+    dps: Required[dict[str, float | None]]
     defences: dict[str, float]
     resistances: dict[str, int]
     highlights: dict[str, int]
@@ -460,23 +460,30 @@ def _apply_damage_line(line: str, state: _ItemParseState) -> bool:
     return False
 
 
+def _apply_aps_line(line: str, state: _ItemParseState) -> None:
+    aps = _extract_first_float(line.split(":", 1)[1])
+    if aps is not None:
+        state.aps = aps
+        state.properties["attacks_per_second"] = aps
+
+
+def _apply_crit_line(line: str, state: _ItemParseState) -> None:
+    crit = _extract_first_float(line.split(":", 1)[1])
+    if crit is not None:
+        state.crit_chance = crit
+        state.properties["critical_hit_chance_pct"] = crit
+
+
 def _apply_weapon_stat_line(line: str, state: _ItemParseState) -> bool:
     if line.startswith(("Quality:", "Kalite:")):
         val = _extract_first_float(line)
-        if val is not None:
-            state.quality = int(val)
+        state.quality = int(val) if val is not None else state.quality
         return True
     if line.startswith(("Attacks per Second:", "Saniye Başına Saldırı:")):
-        aps = _extract_first_float(line.split(":", 1)[1])
-        if aps is not None:
-            state.aps = aps
-            state.properties["attacks_per_second"] = aps
+        _apply_aps_line(line, state)
         return True
     if line.startswith(_CRIT_PREFIXES):
-        crit = _extract_first_float(line.split(":", 1)[1])
-        if crit is not None:
-            state.crit_chance = crit
-            state.properties["critical_hit_chance_pct"] = crit
+        _apply_crit_line(line, state)
         return True
     return False
 

@@ -79,6 +79,13 @@ def as_str_list(val: object) -> list[str]:
     return [item for item in val if isinstance(item, str)]
 
 
+def _parse_float_str(value: str) -> float | None:
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
 def to_float(value: object) -> float | None:
     """Convert numeric scalars or numeric strings to ``float``; reject booleans."""
     if isinstance(value, bool):
@@ -86,10 +93,24 @@ def to_float(value: object) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
+        return _parse_float_str(value)
+    return None
+
+
+def _parse_int_str(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _numeric_to_int(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        return _parse_int_str(value)
     return None
 
 
@@ -97,16 +118,7 @@ def to_int(value: object) -> int | None:
     """Convert numeric scalars or integer strings to ``int``; reject booleans."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None
+    return _numeric_to_int(value)
 
 
 def parse_env_flag(text: str, env_name: str) -> str | None:
@@ -119,11 +131,18 @@ def parse_env_flag(text: str, env_name: str) -> str | None:
     return None
 
 
+def _digits_to_triple(bits: list[str]) -> RuleTriple | None:
+    for bit in bits:
+        if not bit.isdigit():
+            return None
+    return (int(bits[0]), int(bits[1]), int(bits[2]))
+
+
 def _parse_one_triple(part: str) -> RuleTriple | None:
     bits = [b.strip() for b in part.strip().split(":")]
-    if len(bits) != 3 or not all(b.isdigit() for b in bits):
+    if len(bits) != 3:
         return None
-    return (int(bits[0]), int(bits[1]), int(bits[2]))
+    return _digits_to_triple(bits)
 
 
 def parse_triples(header: str | None) -> list[RuleTriple]:
@@ -136,16 +155,20 @@ def parse_triples(header: str | None) -> list[RuleTriple]:
     return out
 
 
+def _int_triple_from_items(items: Sequence[object]) -> RuleTriple | None:
+    a = to_int(items[0])
+    b = to_int(items[1])
+    c = to_int(items[2])
+    if a is None or b is None or c is None:
+        return None
+    return (a, b, c)
+
+
 def parse_rule_triple(raw: object) -> RuleTriple | None:
     """Parse a JSON-deserialized 3-element rule triple."""
     if not is_obj_list(raw) or len(raw) != 3:
         return None
-    a = to_int(raw[0])
-    b = to_int(raw[1])
-    c = to_int(raw[2])
-    if a is None or b is None or c is None:
-        return None
-    return (a, b, c)
+    return _int_triple_from_items(raw)
 
 
 def format_wait(seconds: float) -> str:
@@ -186,12 +209,29 @@ def _as_float_list(raw: object) -> list[float]:
     return out
 
 
+def _pair_from_seq(seq: Sequence[object]) -> tuple[object, object] | None:
+    if len(seq) != 2:
+        return None
+    return (seq[0], seq[1])
+
+
 def _as_pair(raw: object) -> tuple[object, object] | None:
-    if is_obj_list(raw) and len(raw) == 2:
-        return (raw[0], raw[1])
-    if is_obj_tuple(raw) and len(raw) == 2:
-        return (raw[0], raw[1])
+    if is_obj_list(raw):
+        return _pair_from_seq(raw)
+    if is_obj_tuple(raw):
+        return _pair_from_seq(raw)
     return None
+
+
+def _parse_rule_list(entries: object) -> list[RuleTriple]:
+    if not is_obj_list(entries):
+        return []
+    out: list[RuleTriple] = []
+    for entry in entries:
+        triple = parse_rule_triple(entry)
+        if triple is not None:
+            out.append(triple)
+    return out
 
 
 def merge_rules(target: dict[str, list[RuleTriple]], raw_rules: object) -> None:
@@ -200,9 +240,7 @@ def merge_rules(target: dict[str, list[RuleTriple]], raw_rules: object) -> None:
     if rules_map is None:
         return
     for policy, entries in rules_map.items():
-        if not is_obj_list(entries):
-            continue
-        parsed = [t for entry in entries if (t := parse_rule_triple(entry)) is not None]
+        parsed = _parse_rule_list(entries)
         if parsed:
             target[policy] = parsed
 
@@ -230,8 +268,16 @@ def _parse_server_state_entry(entry: object) -> ServerStateEntry | None:
     at = to_float(pair[0])
     if at is None or not is_obj_list(pair[1]):
         return None
-    triples = [t for item in pair[1] if (t := parse_rule_triple(item)) is not None]
-    return (at, triples)
+    return (at, _parse_rule_list(pair[1]))
+
+
+def _merge_one_server_state(target: dict[str, ServerStateEntry], policy: str, entry: object) -> None:
+    parsed = _parse_server_state_entry(entry)
+    if parsed is None:
+        return
+    current = target.get(policy)
+    if current is None or parsed[0] >= current[0]:
+        target[policy] = parsed
 
 
 def merge_server_state(target: dict[str, ServerStateEntry], raw_state: object) -> None:
@@ -240,12 +286,7 @@ def merge_server_state(target: dict[str, ServerStateEntry], raw_state: object) -
     if state_map is None:
         return
     for policy, entry in state_map.items():
-        parsed = _parse_server_state_entry(entry)
-        if parsed is None:
-            continue
-        current = target.get(policy)
-        if current is None or parsed[0] >= current[0]:
-            target[policy] = parsed
+        _merge_one_server_state(target, policy, entry)
 
 
 def merge_blocked_until(target: dict[str, float], raw_blocked: object) -> None:
@@ -259,22 +300,33 @@ def merge_blocked_until(target: dict[str, float], raw_blocked: object) -> None:
             target[policy] = max(target.get(policy, 0.0), until)
 
 
+def _parse_cache_entry(entry: object) -> CacheEntry | None:
+    pair = _as_pair(entry)
+    if pair is None:
+        return None
+    at = to_float(pair[0])
+    result = as_str_dict(pair[1])
+    if at is None or result is None:
+        return None
+    return (at, result)
+
+
+def _merge_one_cache_entry(target: dict[str, CacheEntry], key: str, entry: object) -> None:
+    parsed = _parse_cache_entry(entry)
+    if parsed is None:
+        return
+    current = target.get(key)
+    if current is None or parsed[0] > current[0]:
+        target[key] = parsed
+
+
 def merge_cache(target: dict[str, CacheEntry], raw_cache: object) -> None:
     """Merge persisted result cache entries, keeping the newest per key."""
     cache_map = as_str_dict(raw_cache)
     if cache_map is None:
         return
     for key, entry in cache_map.items():
-        pair = _as_pair(entry)
-        if pair is None:
-            continue
-        at = to_float(pair[0])
-        result = as_str_dict(pair[1])
-        if at is None or result is None:
-            continue
-        current = target.get(key)
-        if current is None or at > current[0]:
-            target[key] = (at, result)
+        _merge_one_cache_entry(target, key, entry)
 
 
 def serialize_rules(rules: Mapping[str, list[RuleTriple]]) -> dict[str, list[list[int]]]:
@@ -283,6 +335,10 @@ def serialize_rules(rules: Mapping[str, list[RuleTriple]]) -> dict[str, list[lis
     for policy, entries in rules.items():
         out[policy] = [[a, b, c] for a, b, c in entries]
     return out
+
+
+def _prune_window(queue: deque[float], window: int, now: float) -> list[float]:
+    return [t for t in queue if now - t < window]
 
 
 def serialize_sent(
@@ -294,7 +350,7 @@ def serialize_sent(
     out: dict[str, list[float]] = {}
     for policy, queue in sent.items():
         window = max((period for _, period, _ in rules.get(policy, [])), default=0)
-        out[policy] = [t for t in queue if now - t < window]
+        out[policy] = _prune_window(queue, window, now)
     return out
 
 
@@ -306,44 +362,81 @@ def serialize_server_state(server_state: Mapping[str, ServerStateEntry]) -> dict
     return out
 
 
+def _non_empty_str(value: object) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _price_dict(raw_item: dict[str, object]) -> dict[str, object] | None:
+    listing = as_str_dict(raw_item.get("listing"))
+    if listing is None:
+        return None
+    return as_str_dict(listing.get("price"))
+
+
 def _extract_listing_price(raw_item: dict[str, object]) -> tuple[float, str] | None:
-    listing = as_str_dict(raw_item.get("listing")) or {}
-    price = as_str_dict(listing.get("price")) or {}
+    price = _price_dict(raw_item)
+    if price is None:
+        return None
     amount = to_float(price.get("amount"))
-    currency = price.get("currency")
-    if amount is None or not isinstance(currency, str) or not currency:
+    currency = _non_empty_str(price.get("currency"))
+    if amount is None or currency is None:
         return None
     return (amount, currency)
 
 
-def _cheapest_entry(raw_item: dict[str, object], amount: float, currency: str) -> dict[str, object]:
-    item = as_str_dict(raw_item.get("item")) or {}
-    listing = as_str_dict(raw_item.get("listing")) or {}
+def _format_item_name(item: dict[str, object]) -> str:
     base = item.get("typeLine") or item.get("baseType")
-    name = " ".join(x for x in (item.get("name"), base) if isinstance(x, str) and x)
+    parts: list[str] = []
+    for candidate in (item.get("name"), base):
+        text = _non_empty_str(candidate)
+        if text is not None:
+            parts.append(text)
+    return " ".join(parts)
+
+
+def _cheapest_entry(raw_item: dict[str, object], amount: float, currency: str) -> dict[str, object]:
+    item = as_str_dict(raw_item.get("item"))
+    listing = as_str_dict(raw_item.get("listing"))
+    name = _format_item_name(item) if item is not None else ""
+    listed = listing.get("indexed") if listing is not None else None
     return {
         "price": f"{fmt_amount(amount)} {currency}",
         "item": name,
-        "listed": listing.get("indexed"),
+        "listed": listed,
     }
+
+
+def _record_priced_listing(
+    accum: ListingAccum,
+    raw_item: dict[str, object],
+    priced: tuple[float, str],
+    cheapest_shown: int,
+) -> None:
+    amount, currency = priced
+    accum["read"] += 1
+    if accum["first"] is None:
+        accum["first"] = priced
+    accum["by_currency"].setdefault(currency, []).append(amount)
+    if len(accum["cheapest"]) < cheapest_shown:
+        accum["cheapest"].append(_cheapest_entry(raw_item, amount, currency))
+
+
+def _record_listing(accum: ListingAccum, raw: object, cheapest_shown: int) -> None:
+    raw_item = as_str_dict(raw)
+    if raw_item is None:
+        return
+    priced = _extract_listing_price(raw_item)
+    if priced is None:
+        return
+    _record_priced_listing(accum, raw_item, priced, cheapest_shown)
 
 
 def _collect_listing_stats(items: Sequence[object], cheapest_shown: int) -> ListingAccum:
     accum: ListingAccum = {"by_currency": {}, "cheapest": [], "first": None, "read": 0}
     for raw in items:
-        raw_item = as_str_dict(raw)
-        if raw_item is None:
-            continue
-        priced = _extract_listing_price(raw_item)
-        if priced is None:
-            continue
-        amount, currency = priced
-        accum["read"] += 1
-        if accum["first"] is None:
-            accum["first"] = (amount, currency)
-        accum["by_currency"].setdefault(currency, []).append(amount)
-        if len(accum["cheapest"]) < cheapest_shown:
-            accum["cheapest"].append(_cheapest_entry(raw_item, amount, currency))
+        _record_listing(accum, raw, cheapest_shown)
     return accum
 
 
@@ -373,6 +466,26 @@ def _empty_summary(total: int, matched: str, partial: bool, cheapest: list[dict[
     }
 
 
+def _format_other_currencies(others: list[dict[str, object]]) -> str:
+    return ", ".join(f"{o['listings']} in {o['currency']} (from {o['min']})" for o in others)
+
+
+def _summary_notes(details: SummaryDetails, noun: str) -> list[str]:
+    notes: list[str] = []
+    others = details["others"]
+    if others:
+        notes.append(f" Also listed: {_format_other_currencies(others)}.")
+    if details["reliability"]["low_confidence"]:
+        notes.append(f" Low confidence: the median rests on only {details['count']} {noun}.")
+    if details["reliability"]["mixed_currency"]:
+        pct = round(details["share"] * 100)
+        notes.append(
+            f" Mixed currencies: only {pct}% of the {details['read']} listings read are priced in {details['main']}, "
+            "so compare the currencies before relying on it."
+        )
+    return notes
+
+
 def _format_summary_text(details: SummaryDetails) -> str:
     n = details["count"]
     main = details["main"]
@@ -384,21 +497,55 @@ def _format_summary_text(details: SummaryDetails) -> str:
         f"Median asking price among the {n} cheapest {main} {noun}: "
         f"{price['median']} {main} (asking prices, not a market price). {details['matched']} listings match."
     )
-    others = details["others"]
-    if others:
-        also = ", ".join(f"{o['listings']} in {o['currency']} (from {o['min']})" for o in others)
-        summary += f" Also listed: {also}."
-    if details["reliability"]["low_confidence"]:
-        summary += f" Low confidence: the median rests on only {n} {noun}."
-    if details["reliability"]["mixed_currency"]:
-        pct = round(details["share"] * 100)
-        summary += (
-            f" Mixed currencies: only {pct}% of the {details['read']} listings read are priced in {main}, "
-            "so compare the currencies before relying on it."
-        )
+    summary += "".join(_summary_notes(details, noun))
     if details["partial"]:
         summary += " Partial: not all of the cheapest listings could be read."
     return summary
+
+
+def _currency_bucket_len(item: tuple[str, list[float]]) -> int:
+    return len(item[1])
+
+
+def _neg_currency_bucket_len(item: tuple[str, list[float]]) -> int:
+    return -len(item[1])
+
+
+def _main_currency(by_currency: dict[str, list[float]]) -> str:
+    return max(by_currency.items(), key=_currency_bucket_len)[0]
+
+
+def _other_currency_entries(by_currency: dict[str, list[float]], main: str) -> list[dict[str, object]]:
+    ranked = sorted(by_currency.items(), key=_neg_currency_bucket_len)
+    return [{"currency": c, "listings": len(v), "min": fmt_amount(min(v))} for c, v in ranked if c != main]
+
+
+def _build_main_price(main: str, amounts: list[float]) -> dict[str, object]:
+    trimmed = amounts[len(amounts) // 10 :] if len(amounts) >= 10 else amounts
+    return {
+        "currency": main,
+        "min": fmt_amount(amounts[0]),
+        "median": fmt_amount(statistics.median(trimmed)),
+        "max": fmt_amount(amounts[-1]),
+        "listings": len(amounts),
+    }
+
+
+def _build_reliability(
+    count: int,
+    read: int,
+    partial: bool,
+    thresholds: SummaryThresholds,
+) -> dict[str, object]:
+    share = count / read
+    return {
+        "listings": count,
+        "listings_read": read,
+        "low_confidence": count < thresholds["min_confidence"],
+        "partial": partial,
+        "mixed_currency": share < thresholds["main_currency_min_share"],
+        "main_currency_share": round(share, 2),
+    }
 
 
 def summarize_listings_with(
@@ -414,33 +561,14 @@ def summarize_listings_with(
     if first is None:
         return _empty_summary(total, matched, partial, accum["cheapest"])
     by_currency = accum["by_currency"]
-    main = max(by_currency, key=lambda c: len(by_currency[c]))
+    main = _main_currency(by_currency)
     amounts = sorted(by_currency[main])
-    trimmed = amounts[len(amounts) // 10 :] if len(amounts) >= 10 else amounts
     count = len(amounts)
     read = accum["read"]
-    share = count / read
-    price: dict[str, object] = {
-        "currency": main,
-        "min": fmt_amount(amounts[0]),
-        "median": fmt_amount(statistics.median(trimmed)),
-        "max": fmt_amount(amounts[-1]),
-        "listings": count,
-    }
+    price = _build_main_price(main, amounts)
     cheapest_price: dict[str, object] = {"amount": fmt_amount(first[0]), "currency": first[1]}
-    others: list[dict[str, object]] = [
-        {"currency": c, "listings": len(v), "min": fmt_amount(min(v))}
-        for c, v in sorted(by_currency.items(), key=lambda kv: -len(kv[1]))
-        if c != main
-    ]
-    reliability: dict[str, object] = {
-        "listings": count,
-        "listings_read": read,
-        "low_confidence": count < thresholds["min_confidence"],
-        "partial": partial,
-        "mixed_currency": share < thresholds["main_currency_min_share"],
-        "main_currency_share": round(share, 2),
-    }
+    others = _other_currency_entries(by_currency, main)
+    reliability = _build_reliability(count, read, partial, thresholds)
     details: SummaryDetails = {
         "main": main,
         "total": total,
@@ -453,7 +581,7 @@ def summarize_listings_with(
         "reliability": reliability,
         "cheapest": accum["cheapest"],
         "count": count,
-        "share": share,
+        "share": count / read,
     }
     return {
         "summary": _format_summary_text(details),
@@ -466,15 +594,24 @@ def summarize_listings_with(
     }
 
 
+def _candidate_option_texts(raw_options: object) -> str:
+    if not is_obj_list(raw_options):
+        return ""
+    texts: list[str] = []
+    for option in raw_options:
+        parsed = as_str_dict(option)
+        if parsed is not None:
+            texts.append(f"'{parsed.get('text')}'")
+    return ", ".join(texts)
+
+
 def _candidate_hint(candidates: list[dict[str, object]]) -> str:
     if not candidates:
         return ""
-    parts: list[str] = []
-    for cand in candidates:
-        raw_options = cand.get("candidates")
-        opt_items = [as_str_dict(o) for o in raw_options] if is_obj_list(raw_options) else []
-        opt_texts = ", ".join(f"'{o.get('text')}'" for o in opt_items if o is not None)
-        parts.append(f"'{cand.get('requested')}' could be {opt_texts}")
+    parts = [
+        f"'{cand.get('requested')}' could be {_candidate_option_texts(cand.get('candidates'))}"
+        for cand in candidates
+    ]
     return " Candidates: " + "; ".join(parts) + ". Repeat the check with the exact text of the one that is meant."
 
 
@@ -526,30 +663,37 @@ def _fuzzy_entry(entry: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _fuzzy_matches(link: Mapping[str, object]) -> list[dict[str, object]]:
+    resolved = _dict_items(link.get("resolved_stats"))
+    return [_fuzzy_entry(s) for s in resolved if s.get("exact") is False]
+
+
 def fuzzy_refusal(base: dict[str, object], link: Mapping[str, object]) -> dict[str, object] | None:
     """Build refusal payload when any resolved stat was only a fuzzy match."""
-    resolved = _dict_items(link.get("resolved_stats"))
-    fuzzy = [_fuzzy_entry(s) for s in resolved if s.get("exact") is False]
+    fuzzy = _fuzzy_matches(link)
     if not fuzzy:
         return None
+    details = "; ".join(_describe_fuzzy(f) for f in fuzzy)
     return {
         **base,
         "error": "fuzzy_filters",
         "fuzzy": fuzzy,
         "message": (
             "No price check was sent because these mods were not matched exactly, and a near match would "
-            "price a different mod: "
-            + "; ".join(_describe_fuzzy(f) for f in fuzzy)
-            + ". Repeat the check with the exact mod text of the one that is meant."
+            f"price a different mod: {details}. Repeat the check with the exact mod text of the one that is meant."
         ),
     }
+
+
+def _valid_league_ids(data: Mapping[str, object]) -> list[str]:
+    return sorted(str(lg.get("id")) for lg in _dict_items(data.get("leagues")) if lg.get("id"))
 
 
 def unknown_league_refusal(
     base: dict[str, object], link: Mapping[str, object], data: Mapping[str, object]
 ) -> dict[str, object] | None:
     """Build refusal payload when ``link['league']`` is not listed by the trade site."""
-    valid = sorted(str(lg.get("id")) for lg in _dict_items(data.get("leagues")) if lg.get("id"))
+    valid = _valid_league_ids(data)
     league = link.get("league")
     if league in valid:
         return None
@@ -564,12 +708,22 @@ def unknown_league_refusal(
     }
 
 
+_FILTER_KEYS: tuple[str, ...] = ("name", "type", "stats", "filters")
+
+
+def _has_query_filter(link: Mapping[str, object]) -> bool:
+    outer = as_str_dict(link.get("query"))
+    if outer is None:
+        return False
+    query = as_str_dict(outer.get("query"))
+    if query is None:
+        return False
+    return any(bool(query.get(key)) for key in _FILTER_KEYS)
+
+
 def no_filters_refusal(base: dict[str, object], link: Mapping[str, object]) -> dict[str, object] | None:
     """Build refusal payload when the search query specifies no filters at all."""
-    outer = as_str_dict(link.get("query")) or {}
-    query = as_str_dict(outer.get("query")) or {}
-    has_filter = any(bool(query.get(key)) for key in ("name", "type", "stats", "filters"))
-    if has_filter:
+    if _has_query_filter(link):
         return None
     return {
         **base,
@@ -581,14 +735,21 @@ def no_filters_refusal(base: dict[str, object], link: Mapping[str, object]) -> d
     }
 
 
-def refusal_detail_from_body(body: object) -> str:
-    """Format a trade API JSON error body into one short printable line."""
+def _extract_error_reason(body: object) -> str | None:
     body_dict = as_str_dict(body)
-    reason: object = body_dict.get("error") if body_dict is not None else None
+    if body_dict is None:
+        return None
+    reason: object = body_dict.get("error")
     reason_dict = as_str_dict(reason)
     if reason_dict is not None:
         reason = reason_dict.get("message")
-    if not isinstance(reason, str):
+    return reason if isinstance(reason, str) else None
+
+
+def refusal_detail_from_body(body: object) -> str:
+    """Format a trade API JSON error body into one short printable line."""
+    reason = _extract_error_reason(body)
+    if reason is None:
         return ""
     collapsed = " ".join(reason[:1000].split())
     return "".join(c for c in collapsed if c.isprintable())[:200]

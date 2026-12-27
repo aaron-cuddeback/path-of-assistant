@@ -32,31 +32,33 @@ def as_str_list(value: object) -> list[str]:
     return [str(item) for item in value]
 
 
-def as_float(value: object, default: float = 0.0) -> float:
-    if isinstance(value, bool):
+def _parse_float_str(value: str, default: float) -> float:
+    try:
         return float(value)
+    except ValueError:
+        return default
+
+
+def _parse_int_str(value: str, default: int) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def as_float(value: object, default: float = 0.0) -> float:
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return default
+        return _parse_float_str(value, default)
     return default
 
 
 def as_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
+    if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return default
+        return _parse_int_str(value, default)
     return default
 
 

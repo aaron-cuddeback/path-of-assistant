@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import sys
 import types
 from pathlib import Path
@@ -8,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import overlay_app as oa
+oa = importlib.import_module("overlay_app")
+oh = importlib.import_module("app._overlay_helpers")
 
 WORK = (0, 0, 1920, 1040)
 
@@ -96,9 +98,8 @@ class _FakeWintypes:
     MSG = _FakeMsg
 
 
-def _install_fake_win32(monkeypatch: pytest.MonkeyPatch, **overrides):
-    calls: list[tuple[str, tuple[object, ...]]] = []
-    state = {
+def _default_win32_state(overrides: dict[str, object]) -> dict[str, object]:
+    state: dict[str, object] = {
         "hwnd": 101,
         "is_window": 1,
         "is_iconic": 0,
@@ -127,7 +128,10 @@ def _install_fake_win32(monkeypatch: pytest.MonkeyPatch, **overrides):
         "msg_wparam": oa.HOTKEY_TOGGLE_DRAWER,
     }
     state.update(overrides)
+    return state
 
+
+def _recorder(calls: list[tuple[str, tuple[object, ...]]]):
     def _rec(name: str, fn):
         def _wrapped(*args: object):
             calls.append((name, args))
@@ -135,23 +139,25 @@ def _install_fake_win32(monkeypatch: pytest.MonkeyPatch, **overrides):
 
         return _FakeFn(_wrapped)
 
+    return _rec
+
+
+def _build_fake_user32(state: dict[str, object], rec) -> SimpleNamespace:
     def _get_rect(_hwnd, byref_rect):
-        r = byref_rect._obj
-        r.left, r.top, r.right, r.bottom = state["rect"]
+        byref_rect._obj.left, byref_rect._obj.top, byref_rect._obj.right, byref_rect._obj.bottom = state["rect"]
         return 1
 
     def _sys_params(_a, _b, byref_rect, _d):
         if not state["sys_params_ok"]:
             return 0
-        r = byref_rect._obj
-        r.left, r.top, r.right, r.bottom = state["work"]
+        byref_rect._obj.left, byref_rect._obj.top, byref_rect._obj.right, byref_rect._obj.bottom = state["work"]
         return 1
 
     def _mon_info(_hmon, byref_info):
         if not state["mon_info_ok"]:
             return 0
-        info = byref_info._obj
-        info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom = state["work"]
+        rc = byref_info._obj.rcWork
+        rc.left, rc.top, rc.right, rc.bottom = state["work"]
         return 1
 
     def _get_text(_hwnd, buf, _n):
@@ -162,56 +168,72 @@ def _install_fake_win32(monkeypatch: pytest.MonkeyPatch, **overrides):
         byref_pid._obj.value = state["fg_pid"]
         return 1
 
+    def _peek(byref_msg, *_rest):
+        if not state["peek_ok"]:
+            return 0
+        byref_msg._obj.wParam = state["msg_wparam"]
+        state["peek_ok"] = 0
+        return 1
+
+    return _populate_user32(state, rec, (_get_rect, _sys_params, _mon_info, _get_text, _get_pid, _peek))
+
+
+def _populate_user32(state: dict[str, object], rec, handlers: tuple[object, ...]) -> SimpleNamespace:
+    get_rect, sys_params, mon_info, get_text, get_pid, peek = handlers
+    return SimpleNamespace(
+        FindWindowW=rec("FindWindowW", lambda _c, _t: state["hwnd"]),
+        IsWindow=rec("IsWindow", lambda _h: state["is_window"]),
+        IsWindowVisible=rec("IsWindowVisible", lambda _h: state["is_visible"]),
+        IsIconic=rec("IsIconic", lambda _h: state["is_iconic"]),
+        GetWindowLongW=rec("GetWindowLongW", lambda _h, _i: state["ex_style"]),
+        GetWindowRect=rec("GetWindowRect", get_rect),
+        MonitorFromPoint=rec("MonitorFromPoint", lambda _p, _f: state["hmon"]),
+        GetMonitorInfoW=rec("GetMonitorInfoW", mon_info),
+        SetWindowLongW=rec("SetWindowLongW", lambda _h, _i, v: v),
+        SetWindowPos=rec("SetWindowPos", lambda *a: state["set_pos_ok"]),
+        SetLayeredWindowAttributes=rec("SetLayeredWindowAttributes", lambda *a: 1),
+        ShowWindow=rec("ShowWindow", lambda *a: 1),
+        SetForegroundWindow=rec("SetForegroundWindow", lambda _h: 1),
+        GetForegroundWindow=rec("GetForegroundWindow", lambda: state["fg_hwnd"]),
+        GetWindowTextLengthW=rec("GetWindowTextLengthW", lambda _h: len(state["fg_title"])),
+        GetWindowTextW=rec("GetWindowTextW", get_text),
+        GetWindowThreadProcessId=rec("GetWindowThreadProcessId", get_pid),
+        SystemParametersInfoW=rec("SystemParametersInfoW", sys_params),
+        GetSystemMetrics=rec("GetSystemMetrics", lambda idx: 1280 if idx == 0 else 720),
+        GetDpiForWindow=rec("GetDpiForWindow", lambda _h: state["dpi"]),
+        RegisterHotKey=rec("RegisterHotKey", lambda *a: state["reg_ok"]),
+        UnregisterHotKey=rec("UnregisterHotKey", lambda *a: 1),
+        PeekMessageW=rec("PeekMessageW", peek),
+        GetClipboardSequenceNumber=rec("GetClipboardSequenceNumber", lambda: state["clip_seq"]),
+        IsClipboardFormatAvailable=rec("IsClipboardFormatAvailable", lambda _f: state["clip_avail"]),
+        OpenClipboard=rec("OpenClipboard", lambda _h: state["clip_open"]),
+        CloseClipboard=rec("CloseClipboard", lambda: 1),
+        GetClipboardData=rec("GetClipboardData", lambda _f: state["clip_data"]),
+    )
+
+
+def _build_fake_kernel32(state: dict[str, object], rec) -> SimpleNamespace:
     def _query_exe(_h, _f, buf, _size):
         if not state["query_ok"]:
             return 0
         buf.value = state["fg_exe"]
         return 1
 
-    def _peek(byref_msg, _hwnd, _min, _max, _rem):
-        if state["peek_ok"]:
-            byref_msg._obj.wParam = state["msg_wparam"]
-            state["peek_ok"] = 0
-            return 1
-        return 0
+    return SimpleNamespace(
+        OpenProcess=rec("OpenProcess", lambda *a: state["open_proc"]),
+        QueryFullProcessImageNameW=rec("QueryFullProcessImageNameW", _query_exe),
+        CloseHandle=rec("CloseHandle", lambda _h: 1),
+        GlobalLock=rec("GlobalLock", lambda _h: state["clip_lock"]),
+        GlobalUnlock=rec("GlobalUnlock", lambda _h: 1),
+    )
 
-    user32 = SimpleNamespace(
-        FindWindowW=_rec("FindWindowW", lambda _c, _t: state["hwnd"]),
-        IsWindow=_rec("IsWindow", lambda _h: state["is_window"]),
-        IsWindowVisible=_rec("IsWindowVisible", lambda _h: state["is_visible"]),
-        IsIconic=_rec("IsIconic", lambda _h: state["is_iconic"]),
-        GetWindowLongW=_rec("GetWindowLongW", lambda _h, _i: state["ex_style"]),
-        GetWindowRect=_rec("GetWindowRect", _get_rect),
-        MonitorFromPoint=_rec("MonitorFromPoint", lambda _p, _f: state["hmon"]),
-        GetMonitorInfoW=_rec("GetMonitorInfoW", _mon_info),
-        SetWindowLongW=_rec("SetWindowLongW", lambda _h, _i, v: v),
-        SetWindowPos=_rec("SetWindowPos", lambda *a: state["set_pos_ok"]),
-        SetLayeredWindowAttributes=_rec("SetLayeredWindowAttributes", lambda *a: 1),
-        ShowWindow=_rec("ShowWindow", lambda *a: 1),
-        SetForegroundWindow=_rec("SetForegroundWindow", lambda _h: 1),
-        GetForegroundWindow=_rec("GetForegroundWindow", lambda: state["fg_hwnd"]),
-        GetWindowTextLengthW=_rec("GetWindowTextLengthW", lambda _h: len(state["fg_title"])),
-        GetWindowTextW=_rec("GetWindowTextW", _get_text),
-        GetWindowThreadProcessId=_rec("GetWindowThreadProcessId", _get_pid),
-        SystemParametersInfoW=_rec("SystemParametersInfoW", _sys_params),
-        GetSystemMetrics=_rec("GetSystemMetrics", lambda idx: 1280 if idx == 0 else 720),
-        GetDpiForWindow=_rec("GetDpiForWindow", lambda _h: state["dpi"]),
-        RegisterHotKey=_rec("RegisterHotKey", lambda *a: state["reg_ok"]),
-        UnregisterHotKey=_rec("UnregisterHotKey", lambda *a: 1),
-        PeekMessageW=_rec("PeekMessageW", _peek),
-        GetClipboardSequenceNumber=_rec("GetClipboardSequenceNumber", lambda: state["clip_seq"]),
-        IsClipboardFormatAvailable=_rec("IsClipboardFormatAvailable", lambda _f: state["clip_avail"]),
-        OpenClipboard=_rec("OpenClipboard", lambda _h: state["clip_open"]),
-        CloseClipboard=_rec("CloseClipboard", lambda: 1),
-        GetClipboardData=_rec("GetClipboardData", lambda _f: state["clip_data"]),
-    )
-    kernel32 = SimpleNamespace(
-        OpenProcess=_rec("OpenProcess", lambda *a: state["open_proc"]),
-        QueryFullProcessImageNameW=_rec("QueryFullProcessImageNameW", _query_exe),
-        CloseHandle=_rec("CloseHandle", lambda _h: 1),
-        GlobalLock=_rec("GlobalLock", lambda _h: state["clip_lock"]),
-        GlobalUnlock=_rec("GlobalUnlock", lambda _h: 1),
-    )
+
+def _install_fake_win32(monkeypatch: pytest.MonkeyPatch, **overrides):
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    state = _default_win32_state(overrides)
+    rec = _recorder(calls)
+    user32 = _build_fake_user32(state, rec)
+    kernel32 = _build_fake_kernel32(state, rec)
     monkeypatch.setattr(oa, "IS_WINDOWS", True)
     monkeypatch.setattr(oa, "wt", _FakeWintypes)
     monkeypatch.setattr(oa, "MONITORINFO", _FakeMonitorInfo)
@@ -270,6 +292,8 @@ def test_anchor_round_trip(tmp_path: Path):
     assert oa._load_anchor(path) is None
     path.write_text("not json", encoding="utf-8")
     assert oa._load_anchor(path) is None
+    assert oh.parse_anchor_payload({"anchor": [True, 2, "left"]}, frozenset({"left", "right"})) is None
+    assert oh.parse_anchor_payload({"anchor": ["bad", 2, "left"]}, frozenset({"left", "right"})) is None
 
 
 def test_hotkey_only_active_in_game_or_overlay():
@@ -322,23 +346,31 @@ def test_hotkey_round_trip_and_defaults(tmp_path: Path):
     assert oa._load_hotkey(path) == (0x76, 0, "F7")
 
 
-def test_save_anchor_and_hotkey_handle_oserror(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_save_anchor_and_hotkey_handle_oserror(tmp_path: Path):
     blocker = tmp_path / "file"
     blocker.write_text("x", encoding="utf-8")
     oa._save_anchor(blocker / "anchor.json", (1, 2, "left"))
     oa._save_hotkey(blocker / "hotkey.json", (0x75, 0, "F6"))
 
 
-# --- Prototype setup, logging, token, HTTP, ports, backend lifecycle ---
+# --- Overlay helpers, token, HTTP, ports, backend lifecycle ---
 
-def test_win32_proto_setup_with_fake_wintypes(monkeypatch: pytest.MonkeyPatch):
-    _state, _calls, user32, kernel32 = _install_fake_win32(monkeypatch)
-    mi_cls = oa._make_monitor_info_class(_FakeWintypes)
-    assert issubclass(mi_cls, ctypes.Structure)
-    oa._setup_window_protos(user32, _FakeWintypes, mi_cls)
-    oa._setup_input_and_process_protos(user32, kernel32, _FakeWintypes)
-    assert user32.FindWindowW.argtypes == [_FakeWintypes.LPCWSTR, _FakeWintypes.LPCWSTR]
-    assert kernel32.CloseHandle.restype == _FakeWintypes.BOOL
+def test_overlay_helpers_unit():
+    assert oh.as_int(True) == 1
+    assert oh.as_int("42") == 42
+    assert oh.as_int("bad", 7) == 7
+    assert oh.opt_float_pref({"opacity": 0.7}, "opacity") == 0.7
+    assert oh.opt_float_pref({"opacity": True}, "opacity") is None
+    assert oh.should_release_hotkey(None, (1, 0, "a"), want=True) is False
+    assert oh.should_release_hotkey((1, 0, "a"), (1, 0, "a"), want=False) is True
+    assert oh.auto_hide_transition(is_poe_or_self=True, hidden_by_focus=True) == "show"
+    assert oh.auto_hide_transition(is_poe_or_self=False, hidden_by_focus=False) == "hide"
+    assert oh.auto_hide_transition(is_poe_or_self=True, hidden_by_focus=False) is None
+    assert oh.build_overlay_url(8765, "tok").endswith("#token=tok")
+    assert oh.build_overlay_url(8765, "") == "http://127.0.0.1:8765/overlay?native=1"
+    assert oh.resolve_geometry_origin(None, (100, 50), (10, 20), lambda _x, _y: WORK) == (10, 20)
+    assert oh.resolve_geometry_origin((1900, 10, "right"), (450, 660), (0, 0), lambda _x, _y: WORK) == (1450, 10)
+    assert oh.resolve_geometry_origin((10, 10, "left"), (100, 50), (5, 6), lambda _x, _y: None) == (5, 6)
 
 
 def test_read_server_token_and_auth_headers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -347,7 +379,7 @@ def test_read_server_token_and_auth_headers(monkeypatch: pytest.MonkeyPatch, tmp
     tok_file.write_text("abc123\n", encoding="utf-8")
     monkeypatch.setenv("POA_TOKEN_FILE", str(tok_file))
     assert oa._read_server_token() == "abc123"
-    assert oa._auth_headers({"A": "1"}) == {"A": "1", "X-POA-Token": "abc123"}
+    assert oh.auth_headers(oa._read_server_token(), {"A": "1"}) == {"A": "1", "X-POA-Token": "abc123"}
     monkeypatch.setenv("POA_SERVER_TOKEN", "envtok")
     assert oa._read_server_token() == "envtok"
     monkeypatch.delenv("POA_SERVER_TOKEN", raising=False)
@@ -384,14 +416,15 @@ def test_http_get_and_post_json(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(oa.urllib.request, "urlopen", _boom)
     assert oa._http_get_json("http://127.0.0.1:8765/state") is None
     assert oa._http_post_json("http://127.0.0.1:8765/cmd", {"x": 1}) is None
-    assert oa._decode_json_dict(b"[1,2]") is None
+    assert oh.decode_json_dict(b"[1,2]") is None
 
 
 def test_port_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(oa, "BACKEND_DIR", tmp_path)
     (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "server_port.txt").write_text("9001", encoding="utf-8")
-    cands = oa._candidate_ports()
+    port_file = tmp_path / "data" / "server_port.txt"
+    port_file.write_text("9001", encoding="utf-8")
+    cands = oh.candidate_ports(port_file)
     assert cands[0] == 9001 and 8765 in cands
 
     assert oa._resolve_server_port(9999) == 9999
@@ -416,8 +449,8 @@ def test_port_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         def __exit__(self, *_a):
             return False
 
-    monkeypatch.setattr(oa.socket, "socket", lambda *_a: _BusySock())
-    assert oa._find_free_port() == 8765
+    monkeypatch.setattr(oh.socket, "socket", lambda *_a: _BusySock())
+    assert oh.find_free_port() == 8765
 
 
 def test_ensure_backend_running_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -449,7 +482,7 @@ def test_ensure_backend_running_modes(monkeypatch: pytest.MonkeyPatch, tmp_path:
     with pytest.raises(RuntimeError, match="Timed out"):
         oa._ensure_backend_running(8765)
 
-    assert oa._resolve_python_exe() == sys.executable
+    assert oh.resolve_python_exe(sys.executable, is_windows=False) == sys.executable
 
 
 # --- Win32 query helpers (Linux fallback + fake Windows) ---
@@ -466,7 +499,7 @@ def test_win32_helpers_linux_fallback(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_win32_helpers_with_fake_adapters(monkeypatch: pytest.MonkeyPatch):
-    state, _calls, _u32, _k32 = _install_fake_win32(monkeypatch)
+    state, _calls, _u32, k32 = _install_fake_win32(monkeypatch)
     assert oa._get_screen_work_area() == (0, 0, 1920, 1040)
     state["sys_params_ok"] = 0
     assert oa._get_screen_work_area() == (0, 0, 1280, 720)
@@ -482,8 +515,8 @@ def test_win32_helpers_with_fake_adapters(monkeypatch: pytest.MonkeyPatch):
     assert oa._foreground_window_info() == ("Path of Exile 2", "PathOfExileSteam.exe", 999)
     assert oa._foreground_is_game_or_overlay() is True
     state["query_ok"] = 0
-    assert oa._query_process_exe(999) == ""
-    assert oa._query_process_exe(0) == ""
+    assert oh.query_process_exe(k32, _FakeWintypes, 999, oa.PROCESS_QUERY_LIMITED_INFORMATION) == ""
+    assert oh.query_process_exe(k32, _FakeWintypes, 0, oa.PROCESS_QUERY_LIMITED_INFORMATION) == ""
     state["fg_hwnd"] = 0
     assert oa._get_foreground_title() == ""
     assert oa._foreground_window_info() == ("", "", 0)
@@ -534,22 +567,20 @@ def test_controller_styles_geometry_and_drag_memory(monkeypatch: pytest.MonkeyPa
     assert oa._load_anchor(tmp_path / "positions.json") == (50, 40, "left")
 
 
-def test_controller_modes_visibility_and_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_controller_modes_and_visibility(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(oa, "IS_WINDOWS", False)
     posted: list[tuple[str, dict[str, object]]] = []
-    monkeypatch.setattr(oa, "_http_post_json", lambda url, payload, timeout=5.0: posted.append((url, dict(payload))) or {"ok": True})
-    monkeypatch.setattr(oa, "_http_get_json", lambda url, timeout=3.0: {"preferences": {"auto_compare_clipboard": False, "auto_hide_outside_poe2": True, "opacity": 0.5, "click_through": True}})
-
+    monkeypatch.setattr(
+        oa, "_http_post_json", lambda url, payload, timeout=5.0: posted.append((url, dict(payload))) or {"ok": True}
+    )
     c = _make_controller(monkeypatch, tmp_path)
     win = _FakeWindow()
     c.attach_window(win)
     c._click_through = True
     assert c.set_mode("invalid") == {"mode": "mini", "click_through": True}
     c._visible = False
-    res = c.set_mode("drawer", activate=True)
-    assert res == {"mode": "drawer", "click_through": False}
+    assert c.set_mode("drawer", activate=True) == {"mode": "drawer", "click_through": False}
     assert ("show",) in win.events
-
     assert c.set_opacity(0.1) == {"opacity": 0.35}
     assert c.set_click_through(True) == {"click_through": True, "mode": "mini"}
     assert c.set_auto_compare(False) == {"auto_compare_clipboard": False}
@@ -558,6 +589,25 @@ def test_controller_modes_visibility_and_errors(monkeypatch: pytest.MonkeyPatch,
     assert c.toggle_visible() == {"visible": False}
     assert c.toggle_visible() == {"visible": True}
 
+
+def test_controller_errors_urls_close_and_prefs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setattr(oa, "IS_WINDOWS", False)
+    monkeypatch.setattr(oa, "_http_post_json", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(
+        oa,
+        "_http_get_json",
+        lambda *_a, **_kw: {
+            "preferences": {
+                "auto_compare_clipboard": False,
+                "auto_hide_outside_poe2": True,
+                "opacity": 0.5,
+                "click_through": True,
+            }
+        },
+    )
+    c = _make_controller(monkeypatch, tmp_path)
+    win = _FakeWindow()
+    c.attach_window(win)
     c._dispatch_ui_command("toggle_drawer", {"mode": "drawer"})
     assert any(e[0] == "js" for e in win.events)
     c.window = _FakeWindow(fail=RuntimeError("boom"))
@@ -565,33 +615,19 @@ def test_controller_modes_visibility_and_errors(monkeypatch: pytest.MonkeyPatch,
     c.set_mode("compare")
     c.set_click_through(True)
     c.toggle_visible()
-    c._destroy_window_safe()
-
     opened: list[str] = []
     monkeypatch.setattr(oa.webbrowser, "open", lambda url: opened.append(url) or True)
     assert c.open_full_workspace() == {"ok": True}
     assert c.open_support_url() == {"ok": True}
     assert len(opened) == 2
-
-    timers: list[object] = []
-
-    class _ImmediateTimer:
-        def __init__(self, _delay, fn) -> None:
-            self._fn = fn
-
-        def start(self) -> None:
-            timers.append(self._fn)
-            self._fn()
-
-    monkeypatch.setattr(oa.threading, "Timer", _ImmediateTimer)
+    monkeypatch.setattr(oa.threading, "Timer", lambda _d, fn: SimpleNamespace(start=fn))
+    c.window = _FakeWindow(fail=RuntimeError("destroy boom"))
+    assert c.close_overlay() == {"ok": True}
     c.window = win
     assert c.close_overlay() == {"ok": True}
     assert ("destroy",) in win.events
-
     c._sync_preferences_from_server()
-    assert c._opacity == 0.5
-    assert c._auto_compare_clipboard is False
-    assert c._auto_hide_outside_poe2 is True
+    assert c._opacity == 0.5 and c._auto_compare_clipboard is False and c._auto_hide_outside_poe2 is True
 
 
 def test_controller_compare_and_hotkey_methods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -616,19 +652,16 @@ def test_controller_compare_and_hotkey_methods(monkeypatch: pytest.MonkeyPatch, 
     assert c.pause_hotkey(True) == {"ok": True}
 
 
-def test_controller_background_loops_and_bridge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_controller_hotkey_and_styles_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     state, calls, _u32, _k32 = _install_fake_win32(monkeypatch)
     monkeypatch.setattr(oa.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(oa, "_is_poe_item_text", lambda _t: True)
     monkeypatch.setattr(oa, "_http_get_json", lambda *_a, **_kw: {})
     monkeypatch.setattr(oa, "_http_post_json", lambda *_a, **_kw: {"ok": True})
-
     c = _make_controller(monkeypatch, tmp_path)
     win = _FakeWindow()
     c.attach_window(win)
     c.stop()
     c._init_styles_delayed()
-
     c._stop_event.clear()
     c._init_styles_delayed()
     assert any(name == "SetWindowPos" for name, _ in calls)
@@ -655,7 +688,14 @@ def test_controller_background_loops_and_bridge(monkeypatch: pytest.MonkeyPatch,
     c._hotkey_loop()
     assert any(e[0] == "js" for e in win.events)
 
-    c._stop_event.clear()
+
+def test_controller_clipboard_autohide_and_services(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    state, _calls, _u32, _k32 = _install_fake_win32(monkeypatch)
+    monkeypatch.setattr(oa.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(oa, "_is_poe_item_text", lambda _t: True)
+    monkeypatch.setattr(oa, "_http_post_json", lambda *_a, **_kw: {"ok": True})
+    c = _make_controller(monkeypatch, tmp_path)
+    c.attach_window(_FakeWindow())
     c._last_clip_seq = 0
     state["clip_seq"] = 1
     c._auto_compare_clipboard = True
@@ -671,17 +711,19 @@ def test_controller_background_loops_and_bridge(monkeypatch: pytest.MonkeyPatch,
     assert c._hidden_by_focus is True
     c._hidden_by_focus = False
     c._reassert_topmost(8)
-
-    c._stop_event.clear()
     c._submit_queued_clip("item")
     c._stop_event.set()
     c._clipboard_and_focus_loop()
-
     started: list[object] = []
     monkeypatch.setattr(oa.threading, "Thread", lambda target, daemon=True: SimpleNamespace(start=lambda: started.append(target)))
     c.start_background_services()
     assert len(started) == 4
 
+
+def test_overlay_bridge_forwarding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    _install_fake_win32(monkeypatch)
+    c = _make_controller(monkeypatch, tmp_path)
+    c.attach_window(_FakeWindow())
     bridge = oa.OverlayBridge(c)
     assert bridge.set_mode("mini")["mode"] == "mini"
     assert bridge.set_opacity(0.8)["opacity"] == 0.8
@@ -703,17 +745,9 @@ def test_controller_background_loops_and_bridge(monkeypatch: pytest.MonkeyPatch,
     assert bridge.close_overlay()["ok"] is True
 
 
-def test_main_and_cli_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_main_and_missing_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(oa, "LOG_PATH", tmp_path / "overlay.log")
-    monkeypatch.setattr(oa, "_read_server_token", lambda: "tok")
-    assert oa._build_overlay_url(8765).endswith("#token=tok")
-    monkeypatch.setattr(oa, "_read_server_token", lambda: "")
-    assert oa._build_overlay_url(8765) == "http://127.0.0.1:8765/overlay?native=1"
-
     monkeypatch.setattr(oa.sys, "argv", ["overlay_app.py", "--port", "9100", "--mode", "drawer"])
-    args = oa._parse_args()
-    assert args.port == 9100 and args.mode == "drawer"
-
     win = _FakeWindow()
     terminated: list[bool] = []
 
@@ -737,4 +771,4 @@ def test_main_and_cli_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     monkeypatch.setattr(oa.importlib, "import_module", lambda name: (_ for _ in ()).throw(ImportError("no webview")))
     with pytest.raises(SystemExit):
-        oa._import_webview()
+        oa.main()
