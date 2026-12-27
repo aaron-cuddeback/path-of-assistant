@@ -3,16 +3,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
-import hashlib
 import functools
+import hashlib
 import itertools
 import json
 import logging
-import re
 import subprocess
 import sys
 import time
 import webbrowser
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -21,10 +21,48 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+from app._main_builds import (
+    character_memory_from_build,
+    chat_build_with_snapshot,
+    engine_last_error,
+    engine_unavailable_reason,
+    is_pob2_build,
+    keep_known_icons,
+    link_url_or_none,
+    missing_build_xml_code,
+    read_session_build_xml,
+    save_mobalytics_session,
+    session_for_synced_build,
+    synced_title,
+    unavailable_message,
+    update_synced_session,
+)
+from app._main_catalog import (
+    apply_squire_delete,
+    apply_squire_weapon_rules,
+    build_passive_tree_layout,
+    build_squire_payload,
+    fetch_gem_details,
+    localize_game_text,
+)
+from app._main_types import (
+    MOBALYTICS_ERRORS,
+    POB_IMPORT_ERRORS,
+    POLL_ERRORS,
+    SKILL_DETAIL_ERRORS,
+    JsonDict,
+    as_dict,
+    as_dict_list,
+    as_list,
+    as_opt_dict,
+    get_opt_dict,
+    get_str,
+)
 from app.agent import active_quota_cooldowns, stream_poe2_chat
-from app.app_settings import apply_saved_cli_choices, router as app_settings_router
+from app.app_settings import apply_saved_cli_choices
+from app.app_settings import router as app_settings_router
 from app.build_guide import (
     MAX_UPLOAD_BYTES,
     build_level,
@@ -42,7 +80,6 @@ from app.item_compare import (
     active_weapon_slot,
     character_unavailable,
     compare_item_against_build,
-    items_in_use,
     normalise_slot,
 )
 from app.item_parser import NOT_AN_ITEM_MESSAGE, looks_like_item_copy, parse_poe2_items, parse_single_item
@@ -55,9 +92,9 @@ from app.item_translate import (
 )
 from app.item_upgrades import find_upgrades
 from app.item_value import assess_item, price_spec
-from app.passive_respec import MAX_POINTS, passive_respec, remember_for_chat
 from app.mobalytics_parser import MobalyticsBlockedError, fetch_and_parse_mobalytics_build
 from app.overlay_state import overlay_hub
+from app.passive_respec import MAX_POINTS, passive_respec, remember_for_chat
 from app.passive_tree import get_passive_tree
 from app.pob_engine import installed_pob2_stamp, pob_engine
 from app.pob_parser import (
@@ -70,7 +107,6 @@ from app.pob_parser import (
     passives_in_use,
     read_build_xml,
     rebuild_build_from_xml,
-    reuse_icons,
 )
 from app.security.http_guard import (
     cleanup_server_token,
@@ -80,13 +116,9 @@ from app.security.http_guard import (
 )
 from app.sessions import session_store
 from app.squire import (
-    has_squire_build,
-    is_two_handed_weapon,
     merge_squire_gear,
     merge_squire_skills,
-    ordered_squire_items,
     parse_squire_item,
-    squire_gear_from_build,
     squire_skills_from_build,
     validate_squire_skills,
 )
@@ -105,19 +137,23 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+_character_memory_from_build = character_memory_from_build
+_chat_build_with_snapshot = chat_build_with_snapshot
+_synced_title = synced_title
+
 
 async def _client_log_poll_loop() -> None:
     """Background 1.5s read-only tailer for PoE 2 Client.txt (100% ToS-safe)."""
     while True:
         try:
             overlay_hub.poll_client_log()
-        except Exception:
+        except POLL_ERRORS:
             logger.debug("Client.txt poll iteration failed", exc_info=True)
         await asyncio.sleep(1.5)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     apply_saved_cli_choices()
     clear_restart_flag()
     active_token = write_server_token()
@@ -328,7 +364,7 @@ class OverlayCommandRequest(BaseModel):
 
 
 @app.get("/api/health")
-async def health():
+async def health() -> JsonDict:
     from app.ai.mcp_chat import resolve_gemini_api_key
 
     tree = get_passive_tree()
@@ -339,40 +375,37 @@ async def health():
         "cli_provider": settings.cli_provider,
         "gemini_configured": bool(resolve_gemini_api_key()),
         "redis_configured": bool(settings.redis_url),
-        "passive_tree": {
-            "version": tree.version,
-            "nodes": len(tree.nodes),
-        },
+        "passive_tree": {"version": tree.version, "nodes": len(tree.nodes)},
         "models": settings.active_cli_models(),
     }
 
 
 @app.get("/api/models")
-async def list_models_endpoint(cli: CliProvider):
+async def list_models_endpoint(cli: CliProvider) -> JsonDict:
     """Models to choose from for one CLI; empty when it cannot list them."""
     return {"models": await asyncio.to_thread(list_cli_models, cli)}
 
 
 @app.get("/api/usage")
-async def cli_usage_endpoint():
+async def cli_usage_endpoint() -> JsonDict:
     """AI requests made through this app, and the models waiting for their quota to reset."""
     return {"requests": session_store.cli_request_counts(), "cooldowns": active_quota_cooldowns()}
 
 
 @app.delete("/api/usage")
-async def clear_cli_usage_endpoint():
+async def clear_cli_usage_endpoint() -> JsonDict:
     session_store.clear_cli_requests()
     return {"cleared": True}
 
 
-@app.get("/api/usage/quota")
-async def cli_quota_endpoint(cli: CliProvider):
-    """What the CLI says is left of the account's quota (takes seconds).
+def _quota_response(raw: object) -> JsonDict:
+    return {"groups": as_dict_list(raw), "unavailable": raw is None}
 
-    No groups when it cannot say; ``unavailable`` when it normally can but the reading failed.
-    """
-    groups = await asyncio.to_thread(cli_quota, cli)
-    return {"groups": groups or [], "unavailable": groups is None}
+
+@app.get("/api/usage/quota")
+async def cli_quota_endpoint(cli: CliProvider) -> JsonDict:
+    """What the CLI says is left of the account's quota (takes seconds)."""
+    return _quota_response(await asyncio.to_thread(cli_quota, cli))
 
 
 class LocalizeGameTextRequest(BaseModel):
@@ -381,397 +414,260 @@ class LocalizeGameTextRequest(BaseModel):
     stats: list[str] = Field(default_factory=list)
 
 
-@app.post("/api/i18n/localize")
-async def localize_game_text_endpoint(req: LocalizeGameTextRequest):
-    """Translate English PoE 2 names (items, skills, classes, passives) and stat lines with the game's own text."""
-    from app.item_text_table import (
-        load_gem_table,
-        load_passive_table,
-        load_reverse_table,
-        localize_class_name,
-        localize_item_name,
-    )
-
-    rev = load_reverse_table(req.lang)
-    passives = load_passive_table(req.lang)
-    gems = load_gem_table(req.lang)
-    if not rev or not passives:
-        return {"names": {}, "stats": {}}
-
-    names_out: dict[str, str] = {}
-    for name in dict.fromkeys(req.names[:400]):
-        # Exact official tables first so uniques, bases, gems and passives are never split as rare names.
-        localized = (
-            localize_class_name(req.lang, name)
-            or rev.localize_exact_name(name)
-            or (gems.localize_exact_name(name) if gems else None)
-            or passives.localize_name(name)
-            or localize_item_name(req.lang, name)
-            or rev.localize_name(name)
-        )
-        if localized and localized != name:
-            names_out[name] = localized
-
-    stats_out: dict[str, str] = {}
-    for stat in dict.fromkeys(req.stats[:600]):
-        localized = rev.localize_stat(stat)
-        if not localized or localized == stat:
-            localized = passives.localize_stat(stat)
-        if localized and localized != stat:
-            stats_out[stat] = localized
-
-    return {"names": names_out, "stats": stats_out}
-
-
 class GemDetailsRequest(BaseModel):
     names: list[str] = Field(default_factory=list)
     lang: str = "en"
 
 
+@app.post("/api/i18n/localize")
+async def localize_game_text_endpoint(req: LocalizeGameTextRequest) -> JsonDict:
+    """Translate English PoE 2 names and stat lines with the game's own text."""
+    return localize_game_text(lang=req.lang, names=req.names, stats=req.stats)
+
+
 @app.post("/api/gems/details")
-async def gem_details_endpoint(req: GemDetailsRequest):
-    """Return PoB2 gem descriptions & effects (with localized names, descriptions, and effects from game data)."""
-    from app.item_text_table import load_gem_table
-    from app.pob_gems import load_gems
-
-    gems = load_gems()
-    if not gems:
-        return {"gems": {}}
-
-    by_lower: dict[str, dict[str, Any]] = {}
-    for g in gems:
-        if g.get("legacy") or g.get("hidden"):
-            continue
-        gname = (g.get("name") or "").strip()
-        if gname and gname.lower() not in by_lower:
-            by_lower[gname.lower()] = g
-
-    gtable = load_gem_table(req.lang) if req.lang and req.lang.lower() != "en" else None
-    out: dict[str, dict[str, Any]] = {}
-
-    for raw_name in dict.fromkeys(req.names[:120]):
-        clean = (raw_name or "").strip()
-        if not clean:
-            continue
-        g = by_lower.get(clean.lower())
-        if not g:
-            # Strip trailing Roman numeral tier if PoB2 stores base name
-            parts = clean.rsplit(" ", 1)
-            if len(parts) == 2 and parts[1] in ("I", "II", "III", "IV", "V"):
-                g = by_lower.get(parts[0].lower())
-        if not g:
-            continue
-        raw_effects = list(g.get("effects") or [])
-        effects = [gtable.localize_stat(e) for e in raw_effects] if gtable else raw_effects
-        raw_desc = g.get("description") or ""
-        desc = gtable.localize_description(raw_desc) if gtable else raw_desc
-        loc_name = gtable.localize_name(clean) if gtable else None
-        out[raw_name] = {
-            "name": clean,
-            "localized_name": loc_name if loc_name and loc_name != clean else None,
-            "support": bool(g.get("support")),
-            "tags": g.get("tags") or "",
-            "weapon": g.get("weapon") or "",
-            "description": desc,
-            "effects": effects[:10],
-        }
-
-    return {"gems": out}
+async def gem_details_endpoint(req: GemDetailsRequest) -> JsonDict:
+    """Return PoB2 gem descriptions & effects with optional localization."""
+    return fetch_gem_details(names=req.names, lang=req.lang)
 
 
 @app.get("/api/passive-tree/layout")
 async def passive_tree_layout_endpoint(
-    class_name: str = "", ascendancy: str = "", lang: str = "en"
-):
-    """Return compact x/y coordinates, types, and edges for the interactive PoE 2 Passive Skill Tree canvas."""
-    from app.item_text_table import load_passive_table
-
-    tree = get_passive_tree().for_character(class_name, ascendancy)
-    ptable = load_passive_table(lang) if lang and lang.lower() != "en" else None
-    nodes_out = []
-    edges_out = []
-    seen_edges: set[tuple[str, str]] = set()
-    valid_ids: set[str] = set()
-
-    for nid, n in tree.nodes.items():
-        if n.get("isOnlyImage") or n.get("ascendancyName"):
-            continue
-        x, y = n.get("x"), n.get("y")
-        if x is None or y is None:
-            continue
-        valid_ids.add(nid)
-        ntype = (
-            "keystone"
-            if n.get("isKeystone")
-            else (
-                "notable"
-                if n.get("isNotable")
-                else (
-                    "jewel"
-                    if n.get("isJewelSocket")
-                    else ("start" if n.get("classesStart") else "small")
-                )
-            )
-        )
-        en_name = n.get("name") or ""
-        raw_stats = (n.get("stats") or [])[:4]
-        localized_stats = [ptable.localize_stat(st) for st in raw_stats] if ptable else raw_stats
-        loc_name = ptable.localize_name(en_name) if ptable else None
-        node_entry: dict[str, Any] = {
-            "id": nid,
-            "x": x,
-            "y": y,
-            "t": ntype,
-            "n": en_name,
-            "s": localized_stats,
-        }
-        if loc_name and loc_name != en_name:
-            node_entry["ln"] = loc_name
-        nodes_out.append(node_entry)
-
-    for nid in valid_ids:
-        for nb in tree.nodes[nid].get("neighbors") or []:
-            if nb not in valid_ids:
-                continue
-            edge = (nid, nb) if nid < nb else (nb, nid)
-            if edge not in seen_edges:
-                seen_edges.add(edge)
-                edges_out.append([edge[0], edge[1]])
-
-    return {
-        "version": tree.version,
-        "nodes": nodes_out,
-        "edges": edges_out,
-    }
+    class_name: str = "",
+    ascendancy: str = "",
+    lang: str = "en",
+) -> JsonDict:
+    """Return compact x/y coordinates, types, and edges for the Passive Skill Tree canvas."""
+    return build_passive_tree_layout(class_name=class_name, ascendancy=ascendancy, lang=lang)
 
 
 @app.post("/api/parse-item")
-async def parse_item_endpoint(req: ParseItemRequest):
+async def parse_item_endpoint(req: ParseItemRequest) -> JsonDict:
     items = parse_poe2_items(req.raw_text)
     return {"count": len(items), "items": items}
 
 
 def _session_build_xml(session_id: str) -> str:
     """The PoB2 XML of a session's build; an HTTP error says why there is none."""
-    session = session_store.get_session(session_id, include_messages=False, include_build=True)
-    if not session:
+    session = as_opt_dict(session_store.get_session(session_id, include_messages=False, include_build=True))
+    if session is None:
         raise HTTPException(status_code=404, detail="That session does not exist.")
-    loaded_build = session.get("loaded_build")
-    if not loaded_build:
-        raise HTTPException(status_code=400, detail=character_unavailable("no_build")["message"])
-    build_xml = read_build_xml(loaded_build)
+    loaded_build = get_opt_dict(session, "loaded_build")
+    if loaded_build is None:
+        raise HTTPException(status_code=400, detail=unavailable_message("no_build"))
+    build_xml = read_session_build_xml(loaded_build, read_xml=read_build_xml)
     if not build_xml:
-        code = "no_pob2_snapshot" if _is_pob2_build(loaded_build) else "not_pob2_build"
-        raise HTTPException(status_code=400, detail=character_unavailable(code)["message"])
+        code = "no_pob2_snapshot" if is_pob2_build(loaded_build) else "not_pob2_build"
+        raise HTTPException(status_code=400, detail=unavailable_message(code))
     return build_xml
 
 
-async def _audit_items(build_xml: str) -> dict[str, Any]:
+async def _audit_items(build_xml: str) -> JsonDict:
     if not pob_engine.available():
-        why = getattr(pob_engine, "unavailable_reason", lambda: None)() or {"code": "pob2_not_installed"}
-        reason = character_unavailable(why["code"], detail=why.get("error"), retry_in_s=why.get("retry_in_s"))
-        raise HTTPException(status_code=503, detail=reason["message"])
-    audit = await asyncio.to_thread(pob_engine.audit_items, build_xml)
+        reason = engine_unavailable_reason(pob_engine)
+        raise HTTPException(status_code=503, detail=get_str(reason, "message"))
+    audit = as_opt_dict(await asyncio.to_thread(pob_engine.audit_items, build_xml))
     if not audit:
-        detail = str(getattr(pob_engine, "last_error", "") or "").strip()
+        detail = engine_last_error(pob_engine)
         raise HTTPException(status_code=502, detail=detail or "PoB2 could not check the items of this build.")
     return audit
 
 
 def _ratings_key(build_xml: str) -> str:
-    """Ratings depend on the build, on how this app version rates and on what the installed PoB2 calculates."""
     parts = (app.version, installed_pob2_stamp(), build_xml)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
 @app.post("/api/item-ratings")
-async def item_ratings_endpoint(req: ItemRatingsRequest):
+async def item_ratings_endpoint(req: ItemRatingsRequest) -> JsonDict:
     """Rate every equipped item of a session's PoB2 build with the user's installed PoB2."""
     build_xml = _session_build_xml(req.session_id)
     key = _ratings_key(build_xml)
     audit = await _audit_items(build_xml)
-    rated = await asyncio.to_thread(rate_equipped_items, audit, functools.partial(pob_engine.try_mods, build_xml))
+    rated = as_dict(await asyncio.to_thread(rate_equipped_items, audit, functools.partial(pob_engine.try_mods, build_xml)))
     session_store.save_item_ratings(key, rated)
     return rated
 
 
 @app.get("/api/item-ratings")
-async def saved_item_ratings_endpoint(session_id: str = Query(..., max_length=100)):
-    """The ratings already made for this exact build, without starting PoB2; ``items`` is null when there are none."""
+async def saved_item_ratings_endpoint(session_id: str = Query(..., max_length=100)) -> JsonDict:
+    """The ratings already made for this exact build, without starting PoB2."""
     try:
         build_xml = _session_build_xml(session_id)
     except HTTPException as exc:
-        if exc.status_code == 400:  # a chat without a PoB2 build simply has no ratings
+        if exc.status_code == 400:
             return {"items": None}
         raise
-    return session_store.get_item_ratings(_ratings_key(build_xml)) or {"items": None}
+    saved = as_opt_dict(session_store.get_item_ratings(_ratings_key(build_xml)))
+    return saved if saved is not None else {"items": None}
 
 
 @app.post("/api/item-upgrade")
-async def item_upgrade_endpoint(req: ItemUpgradeRequest):
-    """The most helpful mods for one paperdoll slot with a trade search link; null when nothing is clearly better."""
+async def item_upgrade_endpoint(req: ItemUpgradeRequest) -> JsonDict:
+    """The most helpful mods for one paperdoll slot with a trade search link."""
     build_xml = _session_build_xml(req.session_id)
     audit = await _audit_items(build_xml)
-    found = await asyncio.to_thread(
-        find_upgrades, audit, functools.partial(pob_engine.try_mods, build_xml), req.slot
+    found = as_dict_list(
+        await asyncio.to_thread(find_upgrades, audit, functools.partial(pob_engine.try_mods, build_xml), req.slot)
     )
     if not found:
         return {"upgrade": None}
-    upgrade = found[0]
-    spec = upgrade.pop("trade_spec")
-    # The main link looks for the mods the card shows. PoB2's weighted search ranks every helpful mod, so its
-    # results can look nothing like the card, and it needs a login: it is the second link
-    by_mods = await build_trade_search_link(spec)
-    weighted = await slot_trade_link(
-        build_xml, upgrade["pob_slot"], {"max_level": spec["max_level"]}, None, build_trade_search_link
+    upgrade = dict(found[0])
+    spec = as_dict(upgrade.pop("trade_spec", None))
+    by_mods = as_dict(await build_trade_search_link(spec))
+    weighted = as_dict(
+        await slot_trade_link(
+            build_xml, get_str(upgrade, "pob_slot"), {"max_level": spec.get("max_level")}, None, build_trade_search_link
+        )
     )
-    # A search that lost a filter would show items that do not fit: better no link
-    upgrade["trade_url"], upgrade["weighted_trade_url"] = (
-        None if link.get("unresolved") else link.get("url") for link in (by_mods, weighted)
-    )
+    upgrade["trade_url"] = link_url_or_none(by_mods)
+    upgrade["weighted_trade_url"] = link_url_or_none(weighted)
     upgrade["weighted_unavailable"] = weighted.get("weighted_unavailable")
     return {"upgrade": upgrade}
 
 
 @app.post("/api/passive-respec")
-async def passive_respec_endpoint(req: PassiveRespecRequest):
-    """The best passives found to take next or to swap, measured with the user's installed PoB2.
-
-    Always answers 200 for a known session; without a result it is ``{"ok": false, "error": <code>, "message"}``.
-    """
-    session = session_store.get_session(req.session_id, include_messages=False, include_build=True)
-    if not session:
+async def passive_respec_endpoint(req: PassiveRespecRequest) -> JsonDict:
+    """The best passives found to take next or to swap, measured with the user's installed PoB2."""
+    session = as_opt_dict(session_store.get_session(req.session_id, include_messages=False, include_build=True))
+    if session is None:
         raise HTTPException(status_code=404, detail="That session does not exist.")
-    loaded_build = session.get("loaded_build")
-    build_xml = read_build_xml(loaded_build)
+    loaded_build = get_opt_dict(session, "loaded_build")
+    build_xml = read_session_build_xml(loaded_build, read_xml=read_build_xml)
     if not build_xml:
-        code = "no_build" if not loaded_build else "no_pob2_snapshot" if _is_pob2_build(loaded_build) else "not_pob2_build"
-        return {"ok": False, "error": code, "message": character_unavailable(code)["message"]}
-    result = await asyncio.to_thread(
-        passive_respec, build_xml, pob_engine,
-        goal=req.goal, points=req.points, mode=req.mode, weapon_set=req.weapon_set,
+        code = missing_build_xml_code(loaded_build)
+        return {"ok": False, "error": code, "message": unavailable_message(code)}
+    result = as_dict(
+        await asyncio.to_thread(
+            passive_respec,
+            build_xml,
+            pob_engine,
+            goal=req.goal,
+            points=req.points,
+            mode=req.mode,
+            weapon_set=req.weapon_set,
+        )
     )
-    if result["ok"]:
-        # The app compares it with the loaded build, so an outdated result is not taken for a current one
-        result["build_id"] = Path(str(loaded_build.get("pob_xml_path") or "")).stem
-    if req.from_chat and result["ok"]:
-        remember_for_chat(req.session_id, result)
+    _finalize_respec_result(result, loaded_build=loaded_build, req=req)
     return result
 
 
-def _guide_session(session_id: str) -> dict[str, Any]:
-    session = session_store.get_session(session_id, include_messages=False, include_build=True)
-    if not session:
+def _finalize_respec_result(result: JsonDict, *, loaded_build: JsonDict | None, req: PassiveRespecRequest) -> None:
+    if not result.get("ok"):
+        return
+    result["build_id"] = Path(get_str(loaded_build, "pob_xml_path")).stem
+    if req.from_chat:
+        remember_for_chat(req.session_id, result)
+
+
+def _guide_session(session_id: str) -> JsonDict:
+    session = as_opt_dict(session_store.get_session(session_id, include_messages=False, include_build=True))
+    if session is None:
         raise HTTPException(status_code=404, detail="That session does not exist.")
     return session
 
 
 @app.get("/api/build-guide")
-async def get_build_guide_endpoint(session_id: str = Query(..., max_length=100), variant: int = Query(0, ge=0)):
-    """The guide added to this build, with each wanted stat checked against the equipped items."""
+async def get_build_guide_endpoint(
+    session_id: str = Query(..., max_length=100),
+    variant: int = Query(0, ge=0),
+) -> JsonDict:
+    """The guide added to this build, with each wanted stat checked against equipped items."""
     session = _guide_session(session_id)
-    guide = session_store.get_guide(session)
-    return {"guide": guide_view(guide, session.get("loaded_build"), variant) if guide else None}
+    guide = as_opt_dict(session_store.get_guide(session))
+    view = guide_view(guide, get_opt_dict(session, "loaded_build"), variant) if guide else None
+    return {"guide": view}
 
 
 @app.post("/api/build-guide")
-async def upload_build_guide_endpoint(req: GuideUploadRequest):
+async def upload_build_guide_endpoint(req: GuideUploadRequest) -> JsonDict:
     """Add a .build file or a Mobalytics .zip as this build's guide."""
     session = _guide_session(req.session_id)
     try:
         content = base64.b64decode(req.content_base64, validate=True)
-        guide = await asyncio.to_thread(parse_guide, req.filename, content)
+        guide = as_dict(await asyncio.to_thread(parse_guide, req.filename, content))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    guide["stage"] = suggest_stage(guide, build_level(session.get("loaded_build")))
+    loaded_build = get_opt_dict(session, "loaded_build")
+    guide["stage"] = suggest_stage(guide, build_level(loaded_build))
     session_store.set_guide(session, guide)
-    return {"guide": guide_view(guide, session.get("loaded_build"))}
+    return {"guide": guide_view(guide, loaded_build)}
 
 
 @app.post("/api/build-guide/stage")
-async def set_build_guide_stage_endpoint(req: GuideStageRequest):
+async def set_build_guide_stage_endpoint(req: GuideStageRequest) -> JsonDict:
     session = _guide_session(req.session_id)
-    guide = session_store.get_guide(session)
-    if not guide or req.stage >= len(guide["stages"]):
+    guide = as_opt_dict(session_store.get_guide(session))
+    if guide is None or req.stage >= len(as_list(guide.get("stages"))):
         raise HTTPException(status_code=404, detail="That guide stage does not exist.")
     guide["stage"] = req.stage
     session_store.set_guide(session, guide)
-    return {"guide": guide_view(guide, session.get("loaded_build"))}
+    return {"guide": guide_view(guide, get_opt_dict(session, "loaded_build"))}
 
 
 @app.delete("/api/build-guide")
-async def delete_build_guide_endpoint(session_id: str = Query(..., max_length=100)):
+async def delete_build_guide_endpoint(session_id: str = Query(..., max_length=100)) -> JsonDict:
     session_store.set_guide(_guide_session(session_id), None)
     return {"guide": None}
 
 
-def _squire_payload(session: dict[str, Any], stored: dict[str, Any] | None = None) -> dict[str, Any]:
-    raw_stored = stored if stored is not None else session_store.get_squire_gear(session)
-    loaded_build = session.get("loaded_build")
-    merged = merge_squire_gear(loaded_build, raw_stored)
-    skills = merge_squire_skills(loaded_build, raw_stored)
-    items = ordered_squire_items(merged)
-    has_overrides = bool(raw_stored)
-    available = bool(has_squire_build(loaded_build) or items or skills or has_overrides)
-    return {
-        "items": items,
-        "skills": skills,
-        "has_overrides": has_overrides,
-        "available": available,
-    }
+def _save_squire_gear(session: JsonDict, gear: JsonDict | None) -> None:
+    saver: object = getattr(session_store, "set_squire_gear", None)
+    if callable(saver):
+        saver(session, gear)
+
+
+def _squire_payload(session: JsonDict, stored: JsonDict | None = None) -> JsonDict:
+    raw_stored = stored if stored is not None else as_dict(session_store.get_squire_gear(session))
+    return build_squire_payload(get_opt_dict(session, "loaded_build"), raw_stored)
 
 
 @app.get("/api/squire")
-async def get_squire_endpoint(session_id: str = Query(..., max_length=100)):
+async def get_squire_endpoint(session_id: str = Query(..., max_length=100)) -> JsonDict:
     return _squire_payload(_guide_session(session_id))
 
 
 @app.post("/api/squire/item")
-async def set_squire_item_endpoint(req: SquireItemRequest):
+async def set_squire_item_endpoint(req: SquireItemRequest) -> JsonDict:
     session = _guide_session(req.session_id)
     try:
         resolved_slot, item = parse_squire_item(req.raw_text, req.slot)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    build_gear = squire_gear_from_build(session.get("loaded_build"))
-    gear = session_store.get_squire_gear(session)
+    gear = as_dict(session_store.get_squire_gear(session))
     gear[resolved_slot] = item
-    # Keep 2H weapon and off-hand mutually exclusive on Squire.
-    if resolved_slot == "mainHand" and is_two_handed_weapon(item):
-        if "offHand" in build_gear:
-            gear["offHand"] = None
-        else:
-            gear.pop("offHand", None)
-    elif resolved_slot == "offHand":
-        current_main = merge_squire_gear(session.get("loaded_build"), gear).get("mainHand")
-        if is_two_handed_weapon(current_main):
-            if "mainHand" in build_gear:
-                gear["mainHand"] = None
-            else:
-                gear.pop("mainHand", None)
-    session_store.set_squire_gear(session, gear)
+    apply_squire_weapon_rules(
+        gear,
+        loaded_build=get_opt_dict(session, "loaded_build"),
+        resolved_slot=resolved_slot,
+        item=item,
+    )
+    _save_squire_gear(session, gear)
     return {**_squire_payload(session, gear), "slot": resolved_slot, "item": item}
 
 
 @app.post("/api/squire/skills")
-async def set_squire_skills_endpoint(req: SquireSkillsRequest):
+async def set_squire_skills_endpoint(req: SquireSkillsRequest) -> JsonDict:
     session = _guide_session(req.session_id)
-    gear = session_store.get_squire_gear(session)
-    loaded_build = session.get("loaded_build")
-    accepted = [*squire_skills_from_build(loaded_build), *merge_squire_skills(loaded_build, gear)]
+    gear = as_dict(session_store.get_squire_gear(session))
+    loaded_build = get_opt_dict(session, "loaded_build")
+    accepted = [
+        *as_dict_list(squire_skills_from_build(loaded_build)),
+        *as_dict_list(merge_squire_skills(loaded_build, gear)),
+    ]
     try:
         validated = validate_squire_skills([s.model_dump() for s in req.skills], accepted)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     gear["_skills"] = validated
-    session_store.set_squire_gear(session, gear)
+    _save_squire_gear(session, gear)
     return _squire_payload(session, gear)
 
 
 @app.post("/api/squire/reset")
-async def reset_squire_endpoint(req: SquireResetRequest):
+async def reset_squire_endpoint(req: SquireResetRequest) -> JsonDict:
     session = _guide_session(req.session_id)
-    session_store.set_squire_gear(session, None)
+    _save_squire_gear(session, None)
     return _squire_payload(session, {})
 
 
@@ -779,354 +675,172 @@ async def reset_squire_endpoint(req: SquireResetRequest):
 async def delete_squire_item_endpoint(
     session_id: str = Query(..., max_length=100),
     slot: str | None = Query(None, max_length=32),
-):
+) -> JsonDict:
     session = _guide_session(session_id)
-    build_gear = squire_gear_from_build(session.get("loaded_build"))
-    gear = session_store.get_squire_gear(session)
-    if slot:
-        target = slot.strip()
-        if target in build_gear:
-            gear[target] = None
-        else:
-            gear.pop(target, None)
-    else:
-        saved_skills = gear.get("_skills") if "_skills" in gear else None
-        has_saved_skills = "_skills" in gear
-        gear = {s: None for s in build_gear}
-        if has_saved_skills:
-            gear["_skills"] = saved_skills
-    session_store.set_squire_gear(session, gear)
+    gear = apply_squire_delete(
+        as_dict(session_store.get_squire_gear(session)),
+        loaded_build=get_opt_dict(session, "loaded_build"),
+        slot=slot,
+    )
+    _save_squire_gear(session, gear)
     return _squire_payload(session, gear)
 
 
 @app.get("/api/sessions")
-async def list_sessions_endpoint():
+async def list_sessions_endpoint() -> JsonDict:
     cancel_update_on_close()
     return {"sessions": session_store.list_sessions()}
 
 
 @app.post("/api/sessions")
-async def create_session_endpoint(req: CreateSessionRequest):
-    return session_store.create_session(
-        title=req.title,
-        character_memory=req.character_memory,
-        env_key=req.env_key,
-        env_title=req.env_title,
-        loaded_build=req.loaded_build,
+async def create_session_endpoint(req: CreateSessionRequest) -> JsonDict:
+    return as_dict(
+        session_store.create_session(
+            title=req.title,
+            character_memory=req.character_memory,
+            env_key=req.env_key,
+            env_title=req.env_title,
+            loaded_build=req.loaded_build,
+        )
     )
 
 
 @app.get("/api/sessions/{session_id}")
-async def get_session_endpoint(session_id: str):
-    session = session_store.get_session(session_id, include_messages=True, include_build=True)
-    if not session:
+async def get_session_endpoint(session_id: str) -> JsonDict:
+    session = as_opt_dict(session_store.get_session(session_id, include_messages=True, include_build=True))
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
 
 
 @app.patch("/api/sessions/{session_id}")
-async def update_session_endpoint(session_id: str, req: UpdateSessionRequest):
-    session = session_store.update_session(
-        session_id,
-        title=req.title,
-        character_memory=req.character_memory,
-        env_key=req.env_key,
-        env_title=req.env_title,
-        loaded_build=req.loaded_build,
+async def update_session_endpoint(session_id: str, req: UpdateSessionRequest) -> JsonDict:
+    session = as_opt_dict(
+        session_store.update_session(
+            session_id,
+            title=req.title,
+            character_memory=req.character_memory,
+            env_key=req.env_key,
+            env_title=req.env_title,
+            loaded_build=req.loaded_build,
+        )
     )
-    if not session:
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
 
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session_endpoint(session_id: str):
-    deleted = session_store.delete_session(session_id)
-    if not deleted:
+async def delete_session_endpoint(session_id: str) -> JsonDict:
+    if not session_store.delete_session(session_id):
         raise HTTPException(status_code=404, detail="Session not found")
     return {"deleted": True}
 
 
 @app.get("/api/pob/local-builds")
-async def list_local_pob_builds_endpoint():
+async def list_local_pob_builds_endpoint() -> JsonDict:
     return {"builds": find_local_pob2_builds()}
 
 
-def _character_memory_from_build(build: dict) -> dict:
-    """Character memory derived from a PoB2 build (used by import, Refresh PoB2 and local equips)."""
-    v0 = build["variants"][0] if build.get("variants") else {}
-    passives = v0.get("passives") or {}
-    return {
-        "class_name": build.get("class_name") or "",
-        "ascendancy": build.get("ascendancy") or "",
-        "level_or_stage": f"Lv {build['level']}" if build.get("level") else "",
-        "main_skills": [s["name"] for s in (v0.get("skills") or [])[:6]],
-        "equipped_items": [
-            {
-                "name": it["name"],
-                "base_type": it.get("item_class") or "",
-                "rarity": it.get("rarity") or "",
-                "mods": (it.get("modifiers") or [])[:6],
-            }
-            for it in items_in_use(v0)
-        ],
-        "passive_nodes": (
-            [k["name"] for k in passives_in_use(passives, "keystones")]
-            + [n["name"] for n in passives_in_use(passives, "notables")[:20]]
-        ),
-        "notes": build.get("guide_notes") or "",
-    }
+def _session_for_synced_build(session_id: str | None, build: JsonDict) -> JsonDict | None:
+    return session_for_synced_build(session_id, build, store=session_store)
 
 
-def _notes_after_sync(notes: str, old_build: dict | None, new_build: dict) -> str:
-    """Build Memory notes after Refresh PoB2: notes the player wrote stay, a copy of PoB2's own notes follows PoB2."""
-    notes = notes or ""
-    copied = str((old_build or {}).get("guide_notes") or "")
-    if notes.strip() and notes.strip() != copied.strip():
-        return notes
-    return new_build.get("guide_notes") or ""
-
-
-def _keep_known_icons(build: dict, session_id: str | None) -> None:
-    """Pictures the wiki did not deliver come from the open chat, else from the newest chat on this build."""
-    newest = next((s["id"] for s in session_store.list_sessions() if s["env_key"] == build["url"]), None)
-    for known_id in (session_id, newest):
-        known = session_store.get_session(known_id, include_messages=False, include_build=True) if known_id else None
-        if known and known.get("loaded_build"):
-            reuse_icons(build, known["loaded_build"])
-
-
-def _session_for_synced_build(session_id: str | None, build: dict) -> dict | None:
-    """The session a local PoB2 sync updates in place, or None when the build needs a new one.
-
-    The open session is used when it holds this build or character, or is an empty general chat.
-    Otherwise the newest session already on this build is reopened, unless that would drop items
-    marked as equipped there: the user was only asked about the open session.
-    """
-    if not session_id:
-        return None
-    env_key = build["url"]
-    current = session_store.get_session(session_id, include_messages=True, include_build=True)
-    if current:
-        character = build.get("pob_character")
-        if (
-            current["env_key"] == env_key
-            or (character and (current.get("loaded_build") or {}).get("pob_character") == character)
-            or (current["env_key"] == "general" and not current.get("messages"))
-        ):
-            return current
-    other = next((s for s in session_store.list_sessions() if s["env_key"] == env_key), None)
-    if other and not _session_local_changes(other["id"]):
-        return other
-    return None
-
-
-_AUTOMATIC_TITLE = re.compile(r"(.+) — (Character|New Chat|Chat 1)")
-_BUILD_LEVEL = re.compile(r" \(Lv \d+\)$")
-
-
-def _synced_title(title: str, old_env_title: str, env_title: str) -> str:
-    """The session title after a sync: an automatic one follows the build, the user's own is kept."""
-    match = _AUTOMATIC_TITLE.fullmatch(title)
-    if not match or _BUILD_LEVEL.sub("", match[1]) != _BUILD_LEVEL.sub("", old_env_title):
-        return title
-    return f"{env_title} — {match[2]}"
+async def _read_local_pob_build(req: SyncLocalPoBRequest) -> JsonDict:
+    open_session = (
+        as_opt_dict(session_store.get_session(req.session_id, include_messages=False, include_build=True))
+        if req.session_id
+        else None
+    )
+    loaded = get_opt_dict(open_session, "loaded_build")
+    build = await import_local_pob2_xml(file_path=req.file_path, prefer_skill=main_skill_of(loaded))
+    return as_dict(build)
 
 
 @app.post("/api/pob/sync-local")
-async def sync_local_pob_endpoint(req: SyncLocalPoBRequest):
+async def sync_local_pob_endpoint(req: SyncLocalPoBRequest) -> JsonDict:
     try:
-        open_session = (
-            session_store.get_session(req.session_id, include_messages=False, include_build=True)
-            if req.session_id
-            else None
-        )
-        build = await import_local_pob2_xml(
-            file_path=req.file_path, prefer_skill=main_skill_of((open_session or {}).get("loaded_build"))
-        )
+        build = await _read_local_pob_build(req)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to read PoB2 file: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except POB_IMPORT_ERRORS as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read PoB2 file: {exc}") from exc
 
-    _keep_known_icons(build, req.session_id)
-    mem = _character_memory_from_build(build)
-
-    env_key = build["url"]
-    env_title = build["title"]
-
-    # Update a session IN PLACE (preserving chat history!) only if it belongs to this build;
-    # a different character gets a new session below.
-    updated_session = None
-    replaced_local_changes = 0
+    keep_known_icons(build, req.session_id, store=session_store)
+    mem = character_memory_from_build(build)
     existing = _session_for_synced_build(req.session_id, build)
-    if existing:
-        # A session found by its build key was read from the list, which leaves the build out
-        old = session_store.get_session(existing["id"], include_messages=False, include_build=True) or {}
-        merged_mem = {
-            **existing["character_memory"],
-            **mem,
-            "notes": _notes_after_sync(existing["character_memory"].get("notes"), old.get("loaded_build"), build),
-        }
-        # The build saved in PoB2 replaces items equipped from the overlay: the fresh import
-        # carries no ``local_changes``, so storing it clears them.
-        replaced_local_changes = len(_session_local_changes(existing["id"]))
-        updated_session = session_store.update_session(
-            existing["id"],
-            title=_synced_title(existing["title"], existing["env_title"], env_title),
-            character_memory=merged_mem,
-            env_key=env_key,
-            env_title=env_title,
-            loaded_build=build,
-        )
-        if updated_session is not None and existing["env_key"] != env_key:
-            # Guides are stored per build key: bring this session's along unless the new key has one
-            guide = session_store.get_guide(existing)
-            if guide and not session_store.get_guide(updated_session):
-                session_store.set_guide(updated_session, guide)
-        if updated_session is not None and replaced_local_changes:
-            await _local_changes_replaced(existing["id"], build)
-
+    updated_session: JsonDict | None = None
+    replaced = 0
+    if existing is not None:
+        updated_session, replaced = update_synced_session(existing, build=build, mem=mem, store=session_store)
+        if updated_session is not None and replaced:
+            await _local_changes_replaced(get_str(existing, "id"), build)
     if updated_session is None:
-        replaced_local_changes = 0
-        updated_session = session_store.create_session(
+        replaced = 0
+        updated_session = _create_build_session(build, mem)
+    return {**build, "session": updated_session, "replaced_local_changes": replaced}
+
+
+def _create_build_session(build: JsonDict, mem: JsonDict) -> JsonDict:
+    env_title = get_str(build, "title")
+    return as_dict(
+        session_store.create_session(
             title=f"{env_title} — Character",
             character_memory=mem,
-            env_key=env_key,
+            env_key=get_str(build, "url"),
             env_title=env_title,
             loaded_build=build,
         )
-
-    return {**build, "session": updated_session, "replaced_local_changes": replaced_local_changes}
+    )
 
 
 @app.post("/api/pob/import")
-async def import_pob_endpoint(req: ImportPoBRequest):
+async def import_pob_endpoint(req: ImportPoBRequest) -> JsonDict:
     try:
-        build = await import_pob2_build(req.code_or_url)
+        build = as_dict(await import_pob2_build(req.code_or_url))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except POB_IMPORT_ERRORS as exc:
         logger.exception("PoB2 import failed")
-        raise HTTPException(status_code=502, detail="Could not read the PoB2 code or link.")
+        raise HTTPException(status_code=502, detail="Could not read the PoB2 code or link.") from exc
 
-    _keep_known_icons(build, req.session_id)
-    mem = _character_memory_from_build(build)
-
-    env_key = build["url"]
-    env_title = build["title"]
-    created_session = session_store.create_session(
-        title=f"{env_title} — Character",
-        character_memory=mem,
-        env_key=env_key,
-        env_title=env_title,
-        loaded_build=build,
-    )
+    keep_known_icons(build, req.session_id, store=session_store)
+    created_session = _create_build_session(build, character_memory_from_build(build))
     return {**build, "session": created_session}
 
 
 @app.post("/api/mobalytics/parse")
-async def parse_mobalytics_endpoint(req: ParseMobalyticsRequest):
+async def parse_mobalytics_endpoint(req: ParseMobalyticsRequest) -> JsonDict:
     try:
-        build = await fetch_and_parse_mobalytics_build(req.url)
+        build = as_dict(await fetch_and_parse_mobalytics_build(req.url))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except MobalyticsBlockedError as exc:  # word for word: the UI translates this message
-        raise HTTPException(status_code=502, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not read the Mobalytics page: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MobalyticsBlockedError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except MOBALYTICS_ERRORS as exc:
+        raise HTTPException(status_code=502, detail=f"Could not read the Mobalytics page: {exc}") from exc
 
-    # Create or attach an isolated Environment for this Mobalytics build URL!
-    env_key = build["url"]
-    env_title = build["title"]
-    created_session = None
-
-    if req.session_id:
-        existing = session_store.get_session(req.session_id, include_messages=True, include_build=False)
-        # If current session is empty & general, bind it to this build environment;
-        # otherwise create a brand-new isolated session under this build's environment so builds NEVER mix!
-        if existing and existing["env_key"] == "general" and len(existing.get("messages") or []) == 0:
-            created_session = session_store.update_session(
-                req.session_id,
-                title=f"{env_title} — Chat 1",
-                env_key=env_key,
-                env_title=env_title,
-                loaded_build=build,
-            )
-        else:
-            created_session = session_store.create_session(
-                title=f"{env_title} — New Chat",
-                env_key=env_key,
-                env_title=env_title,
-                loaded_build=build,
-            )
-    else:
-        created_session = session_store.create_session(
-            title=f"{env_title} — Chat 1",
-            env_key=env_key,
-            env_title=env_title,
-            loaded_build=build,
-        )
-
+    created_session = save_mobalytics_session(req.session_id, build, store=session_store)
     return {**build, "session": created_session}
 
 
-def _overlay_build_from_session(build: dict, stored: dict) -> dict:
-    """The session's own build when the client sent the overlay's reduced copy of it.
-
-    The overlay HUD works from ``/api/overlay/state``, which has no node ids, tags or jewels. Its only
-    variant is the session's first one, so the model gets that and knows as much as in the main chat.
-    """
-    variants = build.get("variants")
-    if not isinstance(variants, list) or len(variants) != 1 or not isinstance(variants[0], dict):
-        return build
-    stored_tree = ((stored.get("variants") or [{}])[0] or {}).get("passives") or {}
-    if (variants[0].get("passives") or {}).get("selected_ids") or not stored_tree.get("selected_ids"):
-        return build
-    return {**stored, "variants": [stored["variants"][0]]}
-
-
-def _chat_build_with_snapshot(loaded_build: dict | None, session: dict | None) -> dict | None:
-    """The build the client sent for a chat turn, plus where the session keeps its PoB2 XML snapshot.
-
-    The web UI sends the active variant without ``pob_xml_path``. With it the prompt can read runes
-    and gem levels for a build stored before the import kept them. The path is taken from the
-    session, never from the client, and only when both are the same build.
-    """
-    if not loaded_build:
-        return loaded_build
-    stored = (session or {}).get("loaded_build") or {}
-    build = {k: v for k, v in loaded_build.items() if k not in ("pob_xml_path", "pob_skill_details")}
-    if stored and stored.get("url") == loaded_build.get("url"):
-        build = _overlay_build_from_session(build, stored)
-    if stored.get("pob_xml_path") and stored.get("url") == loaded_build.get("url"):
-        build["pob_xml_path"] = stored["pob_xml_path"]
-        # Which skill the DPS is for comes with the snapshot, not from what the tab had open
-        for key in ("main_skill", "auto_main_skill"):
-            build.pop(key, None)
-            if stored.get(key):
-                build[key] = stored[key]
-        if stored.get("local_item_names"):
-            build.setdefault("local_item_names", stored["local_item_names"])
-    return build
-
-
 @functools.lru_cache(maxsize=16)
-def _skill_details(xml_path: str) -> list[dict]:
-    """PoB2's numbers and gem texts for every skill of a snapshot (snapshots never change)."""
-    details = pob_engine.skill_details(Path(xml_path).read_text(encoding="utf-8", errors="replace"))
+def _skill_details(xml_path: str) -> list[JsonDict]:
+    """PoB2's numbers and gem texts for every skill of a snapshot."""
+    details = as_dict_list(pob_engine.skill_details(Path(xml_path).read_text(encoding="utf-8", errors="replace")))
     if not details:
-        raise LookupError("PoB2 gave no skill details")  # not cached: the engine may only be paused
+        raise LookupError("PoB2 gave no skill details")
     return details
 
 
-async def _with_skill_details(build: dict | None) -> dict | None:
-    """``build`` with what PoB2 calculates for each of its skills, when PoB2 can."""
-    if not build or not build.get("pob_xml_path"):
+async def _with_skill_details(build: JsonDict | None) -> JsonDict | None:
+    """Return ``build`` enriched with PoB2 skill details when available."""
+    xml_path = get_str(build, "pob_xml_path") if build else ""
+    if not build or not xml_path:
         return build
     try:
-        details = await asyncio.to_thread(_skill_details, str(build["pob_xml_path"]))
-    except Exception as exc:  # noqa: BLE001 - the chat also works without these numbers
+        details = await asyncio.to_thread(_skill_details, xml_path)
+    except SKILL_DETAIL_ERRORS as exc:
         logger.info("No PoB2 skill details for the chat: %s", exc)
         return build
     return {**build, "pob_skill_details": details}
@@ -1740,13 +1454,6 @@ class LocalChangeRefused(Exception):
 
     def as_result(self) -> dict[str, Any]:
         return {"ok": False, "error": self.code, "message": self.message}
-
-
-def _session_local_changes(session_id: str | None) -> list[dict[str, Any]]:
-    if not session_id:
-        return []
-    session = session_store.get_session(session_id, include_messages=False, include_build=True)
-    return list(((session or {}).get("loaded_build") or {}).get("local_changes") or [])
 
 
 def _resolve_equip_slot(slot: str) -> tuple[str, str]:
