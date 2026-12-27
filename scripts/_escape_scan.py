@@ -95,9 +95,9 @@ def _count_ts_sup_lines(text: str) -> int:
 
 
 def _count_ts_cast_lines(text: str) -> int:
-    if " as " not in text:
+    if "as " not in text:
         return 0
-    return sum(1 for ln in text.splitlines() if " as " in ln and _TS_CAST_INLINE_RE.search(ln) is not None)
+    return sum(1 for ln in text.splitlines() if "as " in ln and _TS_CAST_INLINE_RE.search(ln) is not None)
 
 
 def _line_has_ts_nn(ln: str) -> bool:

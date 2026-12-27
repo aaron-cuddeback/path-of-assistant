@@ -1198,4 +1198,84 @@ def test_f13_allows_keyword_only_and_grouped_dataclass_signatures(
     assert err is not None and "_past_check_verify_step_metadata" in err
 
 
+def test_f03_regression_arg_annotation_nontop_and_continuations(
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    samples = (
+        ('import subprocess\ndef f(x: subprocess.run(["id"])) -> None:\n    pass\n', "subprocess.run"),
+        ('def f():\n    import posix\n    posix.system("id")\n', "os.system"),
+        ('def f():\n    from posix import system\n    system("id")\n', "from_os:system"),
+        ('def f():\n    import nt\n    nt.system("id")\n', "os.system"),
+        ('if True: import subprocess\nsubprocess.run(["id"])\n', "subprocess.run"),
+        ('def f():\n    import sys, \\\n        subprocess\n    subprocess.run(["id"])\n', "subprocess.run"),
+        ('import sys, \\\n    os as o\no.system("id")\n', "os.system"),
+        ('import os\nos\\\n.system("id")\n', "os.system"),
+        ('import os\n(os # c\n.system("id"))\n', "os.system"),
+        ('import os\ngetattr(os # c\n, "system")("id")\n', "getattr:os.system"),
+        ('import asyncio\nasyncio\\\n.create_subprocess_exec("id")\n', "asyncio.create_subprocess_exec"),
+    )
+    for src, expected_kind in samples:
+        hits = fc._count_exec_call_sites_text("sample.py", src)
+        assert any(kind == expected_kind for _, kind in hits), f"missed {expected_kind!r} in:\n{src}\ngot {hits}"
 
+
+def test_f10_regression_ts_casts_without_leading_space(
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    from collections import Counter
+
+    es = load_script("_escape_scan")
+    for snippet in (
+        "const x = (foo)as any;\n",
+        "const x = arr[0]as any;\n",
+        "const x = foo\n\tas any;\n",
+        "const x = foo\nas any;\n",
+    ):
+        counts: Counter[str] = Counter()
+        es._scan_ts_text("frontend/src/sample.ts", snippet, counts)
+        assert counts["escape|frontend/src/sample.ts|ts_unsafe_cast"] == 1, f"missed cast in {snippet!r}: {counts}"
+
+
+def test_f13_regression_short_functions_and_multiline_ternary(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    samples = (
+        ("short_ccn", "def bad(a, b):\n    return a or b or a or b or a or b or a or b or a\n", "CCN 9"),
+        ("one_line_ccn", "def f():()or()or()or()or()or()or()or()or()\n", "CCN 9"),
+        ("short_ternary", "def bad(a, b, c, d):\n    return 1 if a else 2 if b else 3 if c else 4 if d else 5\n", "nesting depth"),
+        ("short_inline", "def bad(a, b, c, d):\n    if a:\n        if b:\n            if c:\n                if d: return 1\n", "nesting depth"),
+        (
+            "multiline_ternary",
+            "def bad(a, b, c, d):\n    filler = 0\n    filler += 1\n    if a:\n        if b:\n            if c:\n                x = (\n                    1 if d else\n                    2\n                )\n                return x + filler\n    return filler\n",
+            "nesting depth 4",
+        ),
+    )
+    for name, src, token in samples:
+        repo = tmp_path / name
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
+        err = fc._check_f13_code_shape_and_signature_ceilings(repo)
+        assert err is not None and token in err, f"{name}: expected {token!r}, got {err!r}"
+
+
+def test_f13_regression_signature_comments_multiline_and_strings(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    samples = (
+        ("hash_eq", "def bad(\n    a: int,  # x = 1\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("hash_star", "def bad(\n    a: int,  # * note\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("hash_note_colon", "def bad(\n    a: int,  # note:\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("multiline_ann", "def bad(\n    a:\n        int,\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
+        ("string_ann", 'def bad(\n    a: "int = 0",\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n'),
+    )
+    for name, src in samples:
+        repo = tmp_path / name
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
+        err = fc._check_f13_code_shape_and_signature_ceilings(repo)
+        assert err is not None and "5 > ceiling 4 positional parameters" in err, f"{name}: got {err!r}"

@@ -110,7 +110,7 @@ def _next_expr_depth(cur: ast.AST, depth: int) -> int:
     return depth + 1 if isinstance(cur, ast.IfExp) else depth
 
 
-_F13_LEAF_NODES = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.alias, ast.arg)
+_F13_LEAF_NODES = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.alias)
 
 
 def _expr_nesting_depth(root_expr: ast.AST, base_depth: int) -> int:
@@ -294,7 +294,10 @@ def _check_fn_ccn_violation(rel: str, fn: _FuncNode, ccn: int) -> str | None:
 def _check_fn_nesting_violation(rel: str, fn: _FuncNode, fn_src: str) -> str | None:
     if not _chunk_may_exceed_nesting(fn_src):
         return None
-    nesting = _measure_fn_nesting(fn, has_ternary=(" else " in fn_src and " if " in fn_src))
+    nesting = _measure_fn_nesting(
+        fn,
+        has_ternary=("else" in fn_src and _F13_TERNARY_ELSE_RE.search(fn_src) is not None),
+    )
     if nesting <= F13_MAX_NESTING:
         return None
     return (
@@ -328,8 +331,6 @@ def _collect_fn_shape_violations(rel: str, fn: _FuncNode, lines: list[str]) -> l
     span = end_ln - fn.lineno + 1
     sig_err = _check_fn_signature_ceiling(rel, fn)
     fn_src = "\n".join(lines[fn.lineno - 1 : end_ln])
-    if span <= 5 and len(fn_src) < 120 and ";" not in fn_src:
-        return [sig_err] if sig_err is not None else []
     ccn = _fn_ccn_if_needed(fn, fn_src, span)
     checks = (
         _check_fn_ccn_violation(rel, fn, ccn),
@@ -360,6 +361,8 @@ def _count_balanced_commas(tail: str) -> int:
     depth = 0
     commas = 0
     for ch in tail:
+        if ch in "#\"'":
+            return F13_MAX_POS_PARAMS
         depth += _BRACKET_DELTA.get(ch, 0)
         if depth == 0 or (depth == 1 and ch in "*="):
             return commas
@@ -367,14 +370,21 @@ def _count_balanced_commas(tail: str) -> int:
     return F13_MAX_POS_PARAMS
 
 
+def _single_line_sig_commas(first_line: str) -> int | None:
+    if ")" not in first_line or any(ch in first_line for ch in "#\"'"):
+        return None
+    commas = first_line[: first_line.rfind(")") + 1].count(",")
+    return commas if commas < F13_MAX_POS_PARAMS else None
+
+
 def _def_param_comma_bound(chunk: str) -> int:
     open_idx = chunk.find("(")
     if open_idx < 0:
         return F13_MAX_POS_PARAMS
-    colon_nl = chunk.find(":\n", open_idx)
-    header = chunk[open_idx : colon_nl if colon_nl > open_idx else len(chunk)]
-    total_commas = header.count(",")
-    return total_commas if total_commas < F13_MAX_POS_PARAMS else _count_balanced_commas(header)
+    nl_idx = chunk.find("\n", open_idx)
+    first_line = chunk[open_idx : nl_idx if nl_idx > open_idx else len(chunk)]
+    fast = _single_line_sig_commas(first_line)
+    return fast if fast is not None else _count_balanced_commas(chunk[open_idx:])
 
 
 def _blank_triple_quotes(match: re.Match[str]) -> str:

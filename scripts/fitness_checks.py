@@ -387,7 +387,6 @@ _AST_LEAF_TYPES = (
     ast.Store,
     ast.Del,
     ast.alias,
-    ast.arg,
     ast.cmpop,
     ast.operator,
     ast.unaryop,
@@ -438,11 +437,14 @@ def _walk_ast_fast(root: ast.AST) -> list[ast.AST]:
     return nodes
 
 
+_WS_CONT = r"(?:\s|\\\r?\n|#[^\n]*\n)*"
+
+
 def _asyncio_aliases_may_exec(asyncio_mods: set[str], text: str) -> bool:
     mods = "|".join(re.escape(m) for m in sorted(asyncio_mods))
     pat = (
-        rf"\b(?:{mods})\b\s*(?:\.\s*(?:create_subprocess_exec|create_subprocess_shell|subprocess|__getattribute__)\b"
-        rf"|[,\)\]\}}])|=\s*(?:{mods})\b(?!\s*\.)"
+        rf"\b(?:{mods})\b{_WS_CONT}(?:\.{_WS_CONT}(?:create_subprocess_exec|create_subprocess_shell|subprocess|__getattribute__)\b"
+        rf"|[,\)\]\}}])|={_WS_CONT}(?:{mods})\b(?!{_WS_CONT}\.)"
     )
     return re.search(pat, text) is not None
 
@@ -452,11 +454,13 @@ _OS_EXEC_ALT = "|".join(sorted(OS_EXEC_FUNCS))
 
 def _os_aliases_may_exec(os_mods: set[str], text: str) -> bool:
     mods = "|".join(re.escape(m) for m in sorted(os_mods))
-    pat = rf"\b(?:{mods})\b\s*(?:\.\s*(?:__getattribute__|{_OS_EXEC_ALT})\b|[,\)\]\}}])|=\s*(?:{mods})\b(?!\s*\.)"
+    pat = rf"\b(?:{mods})\b{_WS_CONT}(?:\.{_WS_CONT}(?:__getattribute__|{_OS_EXEC_ALT})\b|[,\)\]\}}])|={_WS_CONT}(?:{mods})\b(?!{_WS_CONT}\.)"
     return re.search(pat, text) is not None
 
 
-_OS_FROM_OR_AS_RE = re.compile(r"\bfrom\s+(?:os|posix|nt)\s+import\b|\bimport\s+[^\n]*\b(?:os|posix|nt)\s+as\b")
+_OS_FROM_OR_AS_RE = re.compile(
+    rf"\bfrom\s+(?:os|posix|nt)\s+import\b|\bimport\s+(?:[^\n#\\]|\\\r?\n)*\b(?:os|posix|nt){_WS_CONT}\bas\b"
+)
 
 
 def _may_use_os_exec(text: str) -> bool:
@@ -765,7 +769,7 @@ def _gather_exec_hits(
 
 
 _NONTOP_IMPORT_RE = re.compile(
-    r"(?m)(?:^[ \t]+|;[ \t]*)(?:import\s+[^\n#]*\b(?:subprocess|os|asyncio|pty|importlib|builtins)\b|from\s+(?:subprocess|os|asyncio(?:\.subprocess)?|pty|importlib|builtins)\b)"
+    r"(?m)(?:^[ \t]+|[;:][ \t]*)(?:import\s+(?:[^\n#\\]|\\\r?\n)*\b(?:subprocess|os|posix|nt|asyncio|pty|importlib|builtins)\b|from\s+(?:subprocess|os|posix|nt|asyncio(?:\.subprocess)?|pty|importlib|builtins)\b)"
 )
 
 
