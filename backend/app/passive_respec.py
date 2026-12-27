@@ -16,7 +16,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from app._passive_respec_ops import (
     SHARED,
@@ -104,7 +104,7 @@ class Plan:
     """A change of the loaded tree: added passives with their weapon set, in pick order, and refunded ones."""
 
     add: tuple[tuple[int, int], ...] = ()
-    remove: frozenset[int] = field(default_factory=frozenset)
+    remove: frozenset[int] = frozenset()
 
     def with_added(self, path: Iterable[int], mode: int) -> Plan:
         return Plan(self.add + tuple((nid, mode) for nid in path), self.remove)
@@ -711,7 +711,6 @@ def find_plan(
 def passive_respec(
     build_xml: str,
     engine: RespecEngine,
-    *,
     goal: str = "no_loss",
     points: int = 5,
     mode: str = "respec",

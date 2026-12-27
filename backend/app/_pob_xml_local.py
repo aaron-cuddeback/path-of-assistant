@@ -17,8 +17,11 @@ class _HeadersLike(Protocol):
 
 
 class _HttpResponseLike(Protocol):
-    status_code: int
-    headers: _HeadersLike
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def headers(self) -> _HeadersLike: ...
 
     def raise_for_status(self) -> object: ...
     def aiter_bytes(self) -> AsyncIterator[bytes]: ...

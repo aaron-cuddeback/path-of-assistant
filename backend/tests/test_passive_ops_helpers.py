@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from app import _passive_respec_ops as respec_ops
 from app import _passive_tree_ops as tree_ops
 

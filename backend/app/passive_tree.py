@@ -207,7 +207,6 @@ class PassiveTreeEngine:
         self,
         query: str | None = None,
         node_type: str = "all",
-        *,
         class_origin: str | None = None,
         ascendancy: str | None = None,
         limit: int = 12,
@@ -268,7 +267,6 @@ class PassiveTreeEngine:
         self,
         allocated_ids: list[str] | set[str],
         targets: list[str],
-        *,
         class_name: str | None = None,
         ascendancy: str | None = None,
     ) -> dict[str, object]:
@@ -303,7 +301,6 @@ class PassiveTreeEngine:
     def find_nearby_unallocated(
         self,
         allocated_ids: list[str] | set[str],
-        *,
         max_distance: int = 6,
         stat_filter: str | None = None,
         limit: int = 12,
@@ -341,7 +338,6 @@ class PassiveTreeEngine:
         anchor: str,
         max_distance: int = 6,
         stat_filter: str | None = None,
-        *,
         limit: int = 12,
     ) -> dict[str, object]:
         """Find the closest reachable Keystones and Notables within `max_distance` points of an anchor node or class start."""

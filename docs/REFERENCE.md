@@ -69,8 +69,8 @@ Total tracked files `352`.
 | `generativelanguage.googleapis.com` | active-api | `backend/app/ai/mcp_chat.py:28` |
 | `github.com` | link-or-metadata | `backend/app/tools/trade.py:52`, `frontend/src/lib/settings.ts:112` |
 | `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:129`, `frontend/src/components/MobalyticsPanel.tsx:117`, `frontend/src/lib/messages.ts:742` |
-| `pastebin.com` | link-or-metadata | `backend/app/_pob_xml_local.py:56` |
-| `pobb.in` | link-or-metadata | `backend/app/_pob_xml_local.py:53` |
+| `pastebin.com` | link-or-metadata | `backend/app/_pob_xml_local.py:59` |
+| `pobb.in` | link-or-metadata | `backend/app/_pob_xml_local.py:56` |
 | `poe2wiki.net` | active-api | `backend/app/pob_parser.py:59`, `backend/app/tools/wiki.py:18` |
 | `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:1061` |
 | `www.poe2wiki.net` | active-api | `backend/app/_agent_turn.py:50`, `backend/app/pob_parser.py:57`, `backend/app/tools/wiki.py:15`, `backend/app/tools/wiki.py:16` |
