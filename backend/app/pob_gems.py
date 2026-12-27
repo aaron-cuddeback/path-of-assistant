@@ -9,33 +9,45 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal, overload
+from typing import Required, TypedDict
 
 from app._pob_xml_types import as_dict, as_dict_list, as_str, as_str_list
 from app.pob_engine import find_pob2_install, pob_engine
 
 logger = logging.getLogger(__name__)
-_GemStrKey = Literal["name", "id", "type", "tags", "description", "family", "weapon"]
 
 
-class GemDict(dict[str, object]):
-    """Typed dictionary wrapper for a PoB2 gem entry."""
+class GemDict(TypedDict, total=False):
+    """Typed schema for a PoB2 gem entry returned by load_gems()."""
 
-    @overload
-    def __getitem__(self, key: _GemStrKey) -> str: ...
-    @overload
-    def __getitem__(self, key: str) -> object: ...
-    def __getitem__(self, key: str) -> object:
-        return super().__getitem__(key)
+    name: Required[str]
+    id: str
+    type: str
+    tags: str
+    description: str
+    family: str
+    weapon: str
+    tier: int | None
+    effects: list[str]
+    effects_max: list[str]
+    types: list[str]
+    exclude: list[str]
+    require: list[str]
+    minion_types: list[str]
+    support: bool
+    legacy: bool
+    hidden: bool
+    from_item: bool
+    from_tree: bool
+    lineage: bool
+    enabled: bool
+    unsupportable: bool
+    ignore_minion: bool
 
 
-class GemList(list[dict[str, object]]):
-    """Typed list wrapper yielding GemDict entries while remaining a list[dict[str, object]]."""
-
-    def __iter__(self) -> Iterator[GemDict]:
-        return (item if isinstance(item, GemDict) else GemDict(item) for item in super().__iter__())
+GemList = list[GemDict]
 
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "pob_gems.json"
@@ -73,8 +85,28 @@ def _stamp(install: Path) -> str:
     return f"{_FORMAT}|" + "|".join(parts)
 
 
+def _opt_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _to_gem_dict(raw: Mapping[str, object]) -> GemDict:
+    gem: GemDict = {"name": as_str(raw.get("name"))}
+    for key in ("id", "type", "tags", "description", "family", "weapon"):
+        if key in raw:
+            gem[key] = as_str(raw[key])
+    if "tier" in raw:
+        gem["tier"] = _opt_int(raw["tier"])
+    for key in ("effects", "effects_max", "types", "exclude", "require", "minion_types"):
+        if key in raw:
+            gem[key] = as_str_list(raw[key])
+    for key in ("support", "legacy", "hidden", "from_item", "from_tree", "lineage", "enabled", "unsupportable", "ignore_minion"):
+        if key in raw:
+            gem[key] = bool(raw[key])
+    return gem
+
+
 def _wrap_gem_list(gems: Sequence[Mapping[str, object]]) -> GemList:
-    return GemList([GemDict(g) for g in gems])
+    return [_to_gem_dict(g) for g in gems]
 
 
 def _read_cached_gems(stamp: str) -> GemList | None:
@@ -184,20 +216,20 @@ def _resolve_limit(limit_arg: tuple[int, ...], limit: int | None) -> int:
     return _DEFAULT_LIMIT if limit is None else limit
 
 
-def _skill_entries(usable: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+def _skill_entries(usable: Sequence[GemDict]) -> list[GemDict]:
     # A weapon's own attack or a skill from an item or the tree takes supports too; a real gem goes first.
     return sorted((g for g in usable if not g.get("support")), key=_granted)
 
 
-def _similar_skill_names(skills: Sequence[dict[str, object]], wanted: str) -> list[str]:
+def _similar_skill_names(skills: Sequence[GemDict], wanted: str) -> list[str]:
     return [as_str(g.get("name")) for g in skills if wanted in as_str(g.get("name")).lower()][:10]
 
 
 def _filter_for_skill(
-    usable: Sequence[dict[str, object]],
-    found: Sequence[dict[str, object]],
+    usable: Sequence[GemDict],
+    found: Sequence[GemDict],
     for_skill: str,
-) -> tuple[list[dict[str, object]] | None, dict[str, object]]:
+) -> tuple[list[GemDict] | None, dict[str, object]]:
     wanted = for_skill.strip().lower()
     skills = _skill_entries(usable)
     skill = next((g for g in skills if as_str(g.get("name")).lower() == wanted), None)
@@ -208,10 +240,10 @@ def _filter_for_skill(
 
 
 def _filter_by_name_and_query(
-    found: Sequence[dict[str, object]],
+    found: Sequence[GemDict],
     name: str | None,
     query: str | None,
-) -> list[dict[str, object]]:
+) -> list[GemDict]:
     result = list(found)
     if name:
         needle = name.strip().lower()
@@ -222,7 +254,7 @@ def _filter_by_name_and_query(
 
 
 def _format_gem_results(
-    found: Sequence[dict[str, object]],
+    found: Sequence[GemDict],
     limit: int,
     out: dict[str, object],
 ) -> dict[str, object]:
@@ -234,11 +266,11 @@ def _format_gem_results(
 
 
 def _filter_by_skill_or_kind(
-    usable: Sequence[dict[str, object]],
-    found: Sequence[dict[str, object]],
+    usable: Sequence[GemDict],
+    found: Sequence[GemDict],
     for_skill: str | None,
     kind: str,
-) -> tuple[list[dict[str, object]] | None, dict[str, object]]:
+) -> tuple[list[GemDict] | None, dict[str, object]]:
     if for_skill:
         return _filter_for_skill(usable, found, for_skill)
     if kind != "all":
