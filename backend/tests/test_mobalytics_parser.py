@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+
 from app import mobalytics_parser
 from app.mobalytics_parser import (
     MOBALYTICS_BLOCKED_MESSAGE,

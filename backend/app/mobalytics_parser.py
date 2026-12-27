@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from app._pob_xml_types import BuildDict, BuildVariantDict
 from app.cache import cache
 from app.passive_tree import get_passive_tree
 
@@ -414,19 +415,19 @@ def _parse_variant_items(raw_equipment: object) -> list[dict[str, object]]:
     return items
 
 
-def _parse_variant(idx: int, raw_variant: Mapping[str, object], ctx: _VariantContext) -> dict[str, object]:
+def _parse_variant(idx: int, raw_variant: Mapping[str, object], ctx: _VariantContext) -> BuildVariantDict:
     vid = str(raw_variant.get("id") or f"v{idx}")
     default_title = f"Variant {idx + 1}" if ctx.multi else "Main Build"
     vtitle = ctx.variant_titles.get(vid) or default_title
     skill_gems = _get_dict(raw_variant, "skillGems")
-    return {
+    return BuildVariantDict({
         "id": vid,
         "title": vtitle,
         "items": _parse_variant_items(raw_variant.get("equipment")),
         "skills": _extract_skills(skill_gems),
         "gem_requirements": _get_dict(skill_gems, "gemRequirements"),
         "passives": _resolve_passive_nodes(raw_variant.get("passiveTree"), ctx.class_name, ctx.ascendancy),
-    }
+    })
 
 
 def _extract_build_title(doc: Mapping[str, object], doc_data: Mapping[str, object]) -> str:
@@ -438,7 +439,7 @@ def _extract_build_title(doc: Mapping[str, object], doc_data: Mapping[str, objec
     )
 
 
-def parse_mobalytics_html(html: str, url: str) -> dict[str, object]:
+def parse_mobalytics_html(html: str, url: str) -> BuildDict:
     """Parse structured PoE 2 build, equipment artwork, skill gems, and passives from Mobalytics HTML."""
     match = PRELOADED_RE.search(html)
     if not match:
@@ -461,7 +462,7 @@ def parse_mobalytics_html(html: str, url: str) -> dict[str, object]:
     )
     variants = [_parse_variant(idx, v, ctx) for idx, v in enumerate(raw_variants)]
 
-    return {
+    return BuildDict({
         "url": url,
         "title": _extract_build_title(doc, doc_data),
         "author": _get_str(_get_dict(doc, "author"), "name"),
@@ -470,7 +471,7 @@ def parse_mobalytics_html(html: str, url: str) -> dict[str, object]:
         "ascendancy": ascendancy,
         "guide_notes": _collect_rich_text(content_blocks),
         "variants": variants,
-    }
+    })
 
 
 def _read_challenge_body(resp: httpx.Response) -> str:
@@ -493,14 +494,14 @@ def _is_bot_challenge(resp: httpx.Response) -> bool:
     return resp.status_code == 403 and "cloudflare" in server
 
 
-async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, object]:
+async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
     """Fetch a Mobalytics PoE 2 build URL directly over HTTP (with 12h TTL cache) and parse structured items/skills/passives."""
     validated_url = _validate_mobalytics_url(url)
     cache_key = cache.make_key("moba_build_v1", validated_url)
     cached_raw: object = await cache.get(cache_key)
     cached = _as_str_dict(cached_raw)
     if cached is not None:
-        return {**cached, "cached": True}
+        return BuildDict({**cached, "cached": True})
 
     async with httpx.AsyncClient(
         timeout=30.0,
@@ -518,4 +519,4 @@ async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, object]:
 
     parsed = parse_mobalytics_html(html, validated_url)
     await cache.set(cache_key, parsed)
-    return {**parsed, "cached": False}
+    return BuildDict({**parsed, "cached": False})

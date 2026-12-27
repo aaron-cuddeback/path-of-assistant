@@ -9,13 +9,50 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Literal, TypeVar, overload
 
 from app._pob_xml_types import as_dict, as_dict_list, as_str, as_str_list
 from app.pob_engine import find_pob2_install, pob_engine
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+_GemStrKey = Literal["name", "id", "type", "tags", "description", "family", "weapon"]
+
+
+class GemDict(dict[str, object]):
+    """Typed dictionary wrapper for a PoB2 gem entry."""
+
+    @overload
+    def __getitem__(self, key: _GemStrKey) -> str: ...
+    @overload
+    def __getitem__(self, key: str) -> object: ...
+    def __getitem__(self, key: str) -> object:
+        return super().__getitem__(key)
+
+    @overload
+    def get(self, key: _GemStrKey, default: None = None) -> str | None: ...
+    @overload
+    def get(self, key: _GemStrKey, default: _T) -> str | _T: ...
+    @overload
+    def get(self, key: Literal["tier", "max_level"], default: None = None) -> int | None: ...
+    @overload
+    def get(self, key: Literal["tier", "max_level"], default: _T) -> int | _T: ...
+    @overload
+    def get(self, key: str, default: None = None) -> object: ...
+    @overload
+    def get(self, key: str, default: _T) -> object | _T: ...
+    def get(self, key: str, default: object = None) -> object:
+        return super().get(key, default)
+
+
+class GemList(list[dict[str, object]]):
+    """Typed list wrapper yielding GemDict entries while remaining a list[dict[str, object]]."""
+
+    def __iter__(self) -> Iterator[GemDict]:
+        return (item if isinstance(item, GemDict) else GemDict(item) for item in super().__iter__())
+
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "pob_gems.json"
 _FORMAT = 3  # raise when headless.lua's poa_gems returns other fields
@@ -52,7 +89,11 @@ def _stamp(install: Path) -> str:
     return f"{_FORMAT}|" + "|".join(parts)
 
 
-def _read_cached_gems(stamp: str) -> list[dict[str, object]] | None:
+def _wrap_gem_list(gems: Sequence[Mapping[str, object]]) -> GemList:
+    return GemList([GemDict(g) for g in gems])
+
+
+def _read_cached_gems(stamp: str) -> GemList | None:
     try:
         raw: object = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -61,18 +102,18 @@ def _read_cached_gems(stamp: str) -> list[dict[str, object]] | None:
     if cached.get("stamp") != stamp:
         return None
     gems = as_dict_list(cached.get("gems"))
-    return gems or None
+    return _wrap_gem_list(gems) if gems else None
 
 
-def _write_cached_gems(stamp: str, gems: list[dict[str, object]]) -> None:
+def _write_cached_gems(stamp: str, gems: Sequence[Mapping[str, object]]) -> None:
     try:
-        payload = json.dumps({"stamp": stamp, "gems": gems}, ensure_ascii=False)
+        payload = json.dumps({"stamp": stamp, "gems": list(gems)}, ensure_ascii=False)
         CACHE_PATH.write_text(payload, encoding="utf-8")
     except OSError as exc:
         logger.info("Could not save the gem list: %s", exc)
 
 
-def load_gems() -> list[dict[str, object]] | None:
+def load_gems() -> GemList | None:
     """All gems, or None without a working PoB2 install."""
     install = find_pob2_install()
     if install is None:
@@ -86,7 +127,7 @@ def load_gems() -> list[dict[str, object]] | None:
     if not gems:
         return None
     _write_cached_gems(stamp, gems)
-    return gems
+    return _wrap_gem_list(gems)
 
 
 def _apply_stack_token(stack: list[bool], token: str, types: set[str]) -> None:

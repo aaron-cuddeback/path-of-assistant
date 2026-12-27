@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from app._pob_xml_types import as_dict, as_dict_list, as_mutable_dict_list, as_str, first_dict_item
@@ -30,6 +31,15 @@ def _append_unique(out: list[str], value: str) -> None:
         out.append(value)
 
 
+def _add_word_tails(out: list[str], no_of: str) -> None:
+    words = no_of.split()
+    if len(words) < 3:
+        return
+    _append_unique(out, " ".join(words[1:]))
+    if len(words) >= 4:
+        _append_unique(out, " ".join(words[2:]))
+
+
 def candidate_wiki_names(name: str) -> list[str]:
     """Generate clean lookup variants for PoE 2 items/gems (Magic affixes, tier prefixes & Roman numerals)."""
     clean = " ".join(name.strip().split())
@@ -40,11 +50,7 @@ def candidate_wiki_names(name: str) -> list[str]:
     _append_unique(out, no_of)
     for base in list(out):
         _append_unique(out, _STRIP_TIER_PREFIX_RE.sub("", base).strip())
-    words = no_of.split()
-    if len(words) >= 3:
-        for drop in (1, 2):
-            if len(words) - drop >= 2:
-                _append_unique(out, " ".join(words[drop:]))
+    _add_word_tails(out, no_of)
     _append_unique(out, _STRIP_ROMAN_RE.sub("", clean))
     return list(dict.fromkeys(out))
 
@@ -64,16 +70,25 @@ def build_cargo_params(spec: IconQuerySpec) -> dict[str, str]:
     }
 
 
+def _record_cargo_row(
+    files: dict[str, str],
+    row: Mapping[str, object],
+    name_field: str,
+    icon_field: str,
+) -> None:
+    raw_title = as_dict(row.get("title"))
+    # Cargo answers with HTML entities (Beira&#039;s Anguish) and spaces in the field names
+    title = {k.replace(" ", "_"): html.unescape(as_str(v)) for k, v in raw_title.items()}
+    name_val = title.get(name_field)
+    icon_val = title.get(icon_field)
+    if name_val and icon_val:
+        files[name_val.lower()] = icon_val
+
+
 def parse_cargo_icon_files(answer: Mapping[str, object], name_field: str, icon_field: str) -> dict[str, str]:
     files: dict[str, str] = {}
     for row in as_dict_list(answer.get("cargoquery")):
-        raw_title = as_dict(row.get("title"))
-        # Cargo answers with HTML entities (Beira&#039;s Anguish) and spaces in the field names
-        title = {k.replace(" ", "_"): html.unescape(as_str(v)) for k, v in raw_title.items()}
-        name_val = title.get(name_field)
-        icon_val = title.get(icon_field)
-        if name_val and icon_val:
-            files[name_val.lower()] = icon_val
+        _record_cargo_row(files, row, name_field, icon_field)
     return files
 
 
@@ -81,16 +96,19 @@ def chunk_file_titles(all_files: Sequence[str]) -> list[list[str]]:
     return [list(all_files[i : i + _ICON_BATCH_SIZE]) for i in range(0, len(all_files), _ICON_BATCH_SIZE)]
 
 
+def _record_imageinfo_page(urls: dict[str, str], page_obj: object) -> None:
+    page = as_dict(page_obj)
+    title = as_str(page.get("title"))
+    url = as_str(first_dict_item(page.get("imageinfo")).get("url"))
+    if title and url:
+        urls[title] = url
+
+
 def parse_imageinfo_urls(answer: Mapping[str, object]) -> dict[str, str]:
     urls: dict[str, str] = {}
     pages = as_dict(as_dict(answer.get("query")).get("pages"))
     for page_obj in pages.values():
-        page = as_dict(page_obj)
-        title = as_str(page.get("title"))
-        first_info = first_dict_item(page.get("imageinfo"))
-        url = as_str(first_info.get("url"))
-        if title and url:
-            urls[title] = url
+        _record_imageinfo_page(urls, page_obj)
     return urls
 
 
@@ -106,6 +124,18 @@ def _add_lookup_names(target: set[str], raw_name: str) -> None:
     target.update(candidate_wiki_names(raw_name))
 
 
+def _collect_skill_lookup_names(
+    sk: Mapping[str, object],
+    item_names: set[str],
+    skill_names: set[str],
+) -> None:
+    sk_name = as_str(sk.get("name"))
+    _add_lookup_names(item_names, sk_name)
+    _add_lookup_names(skill_names, sk_name)
+    for sub in as_dict_list(sk.get("supports")):
+        _add_lookup_names(item_names, as_str(sub.get("name")))
+
+
 def collect_lookup_names(
     items: Sequence[Mapping[str, object]],
     skills: Sequence[Mapping[str, object]],
@@ -116,12 +146,20 @@ def collect_lookup_names(
         _add_lookup_names(item_names, as_str(it.get("name")))
         _add_lookup_names(item_names, as_str(it.get("item_class")))
     for sk in skills:
-        sk_name = as_str(sk.get("name"))
-        _add_lookup_names(item_names, sk_name)
-        _add_lookup_names(skill_names, sk_name)
-        for sub in as_dict_list(sk.get("supports")):
-            _add_lookup_names(item_names, as_str(sub.get("name")))
+        _collect_skill_lookup_names(sk, item_names, skill_names)
     return item_names, skill_names
+
+
+def _lookup_single_name(
+    raw_nm: str,
+    mapping: Mapping[str, str],
+    file_to_url: Mapping[str, str],
+) -> str:
+    for cand in candidate_wiki_names(raw_nm):
+        fname = mapping.get(cand.lower())
+        if fname and fname in file_to_url:
+            return file_to_url[fname]
+    return ""
 
 
 def _resolve_icon_url(
@@ -130,10 +168,9 @@ def _resolve_icon_url(
     file_to_url: Mapping[str, str],
 ) -> str:
     for raw_nm in name_list:
-        for cand in candidate_wiki_names(raw_nm):
-            fname = mapping.get(cand.lower())
-            if fname and fname in file_to_url:
-                return file_to_url[fname]
+        found = _lookup_single_name(raw_nm, mapping, file_to_url)
+        if found:
+            return found
     return ""
 
 
@@ -145,7 +182,6 @@ def _apply_item_icons(
     for it in items:
         name = as_str(it.get("name"))
         item_class = as_str(it.get("item_class"))
-        # For Unique items match by name first; for Rare items match by base_type (item_class)
         order = (name, item_class) if it.get("is_unique") else (item_class, name)
         url = _resolve_icon_url(order, item_files, file_to_url)
         if url:
@@ -181,6 +217,52 @@ def apply_resolved_icons(
         _apply_support_icons(as_mutable_dict_list(sk.get("supports")), item_files, file_to_url)
 
 
+async def _fetch_spec_files(
+    query_fn: Callable[[Mapping[str, str]], Awaitable[dict[str, object]]],
+    spec: IconQuerySpec,
+) -> dict[str, str]:
+    if not spec.names:
+        return {}
+    answer = await query_fn(build_cargo_params(spec))
+    return parse_cargo_icon_files(answer, spec.name_field, spec.icon_field)
+
+
+async def _fetch_imageinfo_batch(
+    query_fn: Callable[[Mapping[str, str]], Awaitable[dict[str, object]]],
+    batch: Sequence[str],
+) -> dict[str, str]:
+    params = {"action": "query", "titles": "|".join(batch), "prop": "imageinfo", "iiprop": "url"}
+    return parse_imageinfo_urls(await query_fn(params))
+
+
+async def fetch_all_icon_urls(
+    query_fn: Callable[[Mapping[str, str]], Awaitable[dict[str, object]]],
+    items: Sequence[Mapping[str, object]],
+    skills: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    item_names, skill_names = collect_lookup_names(items, skills)
+    item_spec = IconQuerySpec("items", "name", "inventory_icon", item_names, 100)
+    skill_spec = IconQuerySpec("skill", "active_skill_name", "skill_icon", skill_names, 60)
+    item_files, skill_files = await asyncio.gather(
+        _fetch_spec_files(query_fn, item_spec),
+        _fetch_spec_files(query_fn, skill_spec),
+    )
+    all_files = list(dict.fromkeys([*item_files.values(), *skill_files.values()]))
+    if not all_files:
+        return item_files, skill_files, {}
+    batches = await asyncio.gather(*(_fetch_imageinfo_batch(query_fn, b) for b in chunk_file_titles(all_files)))
+    merged: dict[str, str] = {}
+    for batch_map in batches:
+        merged.update(batch_map)
+    return item_files, skill_files, merged
+
+
+def _record_previous_skill(skill_icons: dict[str, dict[str, object]], sk: dict[str, object]) -> None:
+    skill_icons[as_str(sk.get("name"))] = sk
+    for sub in as_dict_list(sk.get("supports")):
+        skill_icons.setdefault(as_str(sub.get("name")), sub)
+
+
 def _index_previous_icons(
     old_variant: Mapping[str, object],
 ) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
@@ -188,10 +270,26 @@ def _index_previous_icons(
     item_icons = {as_str(it.get("name")): as_str(it.get("icon_url")) for it in old_items if it.get("icon_url")}
     skill_icons: dict[str, dict[str, object]] = {}
     for sk in as_dict_list(old_variant.get("skills")):
-        skill_icons[as_str(sk.get("name"))] = sk
-        for sub in as_dict_list(sk.get("supports")):
-            skill_icons.setdefault(as_str(sub.get("name")), sub)
+        _record_previous_skill(skill_icons, sk)
     return item_icons, skill_icons
+
+
+def _prefer_icon_str(primary: object, fallback: object) -> str:
+    cur = as_str(primary)
+    return cur if cur else as_str(fallback)
+
+
+def _fill_support_icon(sub: dict[str, object], skill_icons: Mapping[str, Mapping[str, object]]) -> None:
+    known_sub = skill_icons.get(as_str(sub.get("name"))) or {}
+    sub["icon_url"] = _prefer_icon_str(sub.get("icon_url"), known_sub.get("icon_url"))
+
+
+def _fill_one_skill_icon(sk: dict[str, object], skill_icons: Mapping[str, Mapping[str, object]]) -> None:
+    known = skill_icons.get(as_str(sk.get("name"))) or {}
+    sk["icon_url"] = _prefer_icon_str(sk.get("icon_url"), known.get("icon_url"))
+    sk["gem_icon_url"] = _prefer_icon_str(sk.get("gem_icon_url"), known.get("gem_icon_url"))
+    for sub in as_mutable_dict_list(sk.get("supports")):
+        _fill_support_icon(sub, skill_icons)
 
 
 def _fill_skill_icons(
@@ -199,12 +297,13 @@ def _fill_skill_icons(
     skill_icons: Mapping[str, Mapping[str, object]],
 ) -> None:
     for sk in skills:
-        known = skill_icons.get(as_str(sk.get("name"))) or {}
-        for key in ("icon_url", "gem_icon_url"):
-            sk[key] = as_str(sk.get(key)) or as_str(known.get(key))
-        for sub in as_mutable_dict_list(sk.get("supports")):
-            known_sub = skill_icons.get(as_str(sub.get("name"))) or {}
-            sub["icon_url"] = as_str(sub.get("icon_url")) or as_str(known_sub.get("icon_url"))
+        _fill_one_skill_icon(sk, skill_icons)
+
+
+def _fill_item_icon(it: dict[str, object], item_icons: Mapping[str, str]) -> bool:
+    if not it.get("icon_url"):
+        it["icon_url"] = item_icons.get(as_str(it.get("name")), "")
+    return not bool(it.get("icon_url"))
 
 
 def reuse_icons(build: Mapping[str, object], previous: Mapping[str, object] | None) -> list[dict[str, object]]:
@@ -212,11 +311,6 @@ def reuse_icons(build: Mapping[str, object], previous: Mapping[str, object] | No
     old_v0 = first_dict_item((previous or {}).get("variants"))
     item_icons, skill_icons = _index_previous_icons(old_v0)
     v0 = first_dict_item(build.get("variants"))
-    missing: list[dict[str, object]] = []
-    for it in collect_variant_items(v0):
-        if not it.get("icon_url"):
-            it["icon_url"] = item_icons.get(as_str(it.get("name")), "")
-        if not it.get("icon_url"):
-            missing.append(it)
+    missing = [it for it in collect_variant_items(v0) if _fill_item_icon(it, item_icons)]
     _fill_skill_icons(as_mutable_dict_list(v0.get("skills")), skill_icons)
     return missing

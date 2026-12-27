@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import io
 import json
+import logging
 import re
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -19,6 +20,8 @@ from typing import TypeGuard
 
 from app.item_compare import SLOT_LABELS
 from app.pob_engine import find_pob2_install
+
+logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 5_000_000
 _MAX_FILE_BYTES = 2_000_000
@@ -191,34 +194,41 @@ def _pob_gem_names(gems_file: str) -> dict[str, str]:
     return names
 
 
-def _gem_name(gem_id: object) -> str:
-    key = str(gem_id or "").rsplit("/", 1)[-1]
+def _load_installed_gem_names() -> Mapping[str, str]:
     install = find_pob2_install()
-    if install is not None:
-        try:
-            name = _pob_gem_names(str(install / "Data" / "Gems.lua")).get(key)
-            if name:
-                return name
-        except OSError:
-            pass
+    if install is None:
+        return {}
+    try:
+        return _pob_gem_names(str(install / "Data" / "Gems.lua"))
+    except OSError:
+        logger.debug("Could not read installed PoB2 Gems.lua", exc_info=True)
+        return {}
+
+
+def _gem_name(gem_id: object, gem_names: Mapping[str, str] | None = None) -> str:
+    key = str(gem_id or "").rsplit("/", 1)[-1]
+    if gem_names:
+        found = gem_names.get(key)
+        if found:
+            return found
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", re.sub(r"^(Skill|Support)?Gem", "", key))
     return re.sub(r" (Two|Three)$", lambda m: _ROMAN_TIERS[m.group(1)], words)[:80]
 
 
-def _parse_support_names(raw_supports: object) -> list[str]:
+def _parse_support_names(raw_supports: object, gem_names: Mapping[str, str]) -> list[str]:
     if not _is_obj_list(raw_supports):
         return []
     names: list[str] = []
     for entry in raw_supports[:10]:
         support = _as_str_dict(entry)
         gem_id = support.get("id") if support is not None else entry
-        name = _gem_name(gem_id)
+        name = _gem_name(gem_id, gem_names)
         if name:
             names.append(name)
     return names
 
 
-def _parse_skills(raw_skills: object) -> list[dict[str, object]]:
+def _parse_skills(raw_skills: object, gem_names: Mapping[str, str]) -> list[dict[str, object]]:
     if not _is_obj_list(raw_skills):
         return []
     skills: list[dict[str, object]] = []
@@ -226,14 +236,14 @@ def _parse_skills(raw_skills: object) -> list[dict[str, object]]:
         skill = _as_str_dict(raw) if _is_obj_dict(raw) else {"id": raw}
         if skill is None:
             continue
-        name = _gem_name(skill.get("id"))
+        name = _gem_name(skill.get("id"), gem_names)
         if not name:
             continue
         skills.append(
             {
                 "name": name,
                 "levels": _interval(skill.get("level_interval")),
-                "supports": _parse_support_names(skill.get("support_skills")),
+                "supports": _parse_support_names(skill.get("support_skills"), gem_names),
             }
         )
     return skills
@@ -273,7 +283,7 @@ def _assign_slot_entry(slots: dict[str, list[dict[str, object]]], raw: Mapping[s
     slots.setdefault(_pick_free_slot(slots, options, levels), []).append(entry)
 
 
-def _parse_stage(data: Mapping[str, object], filename: str) -> dict[str, object]:
+def _parse_stage(data: Mapping[str, object], filename: str, gem_names: Mapping[str, str]) -> dict[str, object]:
     slots: dict[str, list[dict[str, object]]] = {}
     for raw in _as_dict_list(data.get("inventory_slots")):
         _assign_slot_entry(slots, raw)
@@ -281,7 +291,7 @@ def _parse_stage(data: Mapping[str, object], filename: str) -> dict[str, object]
         "name": str(data.get("name") or "").strip() or PurePosixPath(filename).stem,
         "description": " ".join(_plain(data.get("description")).split())[:2000],
         "slots": slots,
-        "skills": _parse_skills(data.get("skills")),
+        "skills": _parse_skills(data.get("skills"), gem_names),
     }
 
 
@@ -352,7 +362,8 @@ def parse_guide(filename: str, content: bytes) -> dict[str, object]:
     else:
         data = _load_json(content, filename)
         found = [(data, filename)] if data is not None else []
-    stages = _sort_stages([_parse_stage(data, name) for data, name in found])
+    gem_names = _load_installed_gem_names()
+    stages = _sort_stages([_parse_stage(data, name, gem_names) for data, name in found])
     if not stages:
         raise ValueError("This file has no item advice in it. Choose a .build file, or the .zip Mobalytics exports.")
     name = str(stages[0]["name"]) if len(stages) == 1 else PurePosixPath(filename).stem
