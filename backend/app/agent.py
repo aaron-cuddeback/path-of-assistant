@@ -851,8 +851,9 @@ async def _answer_chat_turn(
         guide_block=guide_block,
         statuses=statuses,
     )
-    async for ev in run_chat_turn(request, _build_turn_ports()):
-        yield ev
+    async with contextlib.aclosing(run_chat_turn(request, _build_turn_ports())) as events:
+        async for ev in events:
+            yield ev
 
 
 __all__ = [

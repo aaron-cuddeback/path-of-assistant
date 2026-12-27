@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -740,11 +741,13 @@ async def run_chat_turn(request: TurnRequest, ports: TurnPorts) -> AsyncGenerato
     model, route_reason = resolve_turn_model(latest_user_text, request, ports)
     yield {"type": "meta", "model": model, "route_reason": route_reason}
     state = _init_turn_state(latest_user_text, active_session, model)
-    async for ev in _prepare_turn_inputs(request, state, ports):
-        yield ev
-    try:
-        async for ev in _execute_turn_body(request, state, ports):
+    async with contextlib.aclosing(_prepare_turn_inputs(request, state, ports)) as prep_events:
+        async for ev in prep_events:
             yield ev
+    try:
+        async with contextlib.aclosing(_execute_turn_body(request, state, ports)) as body_events:
+            async for ev in body_events:
+                yield ev
     finally:
         ports.cleanup_images(state.upload_dir)
     if not state.turn_ok:

@@ -73,7 +73,7 @@ Total tracked files `343`.
 | `pobb.in` | link-or-metadata | `backend/app/pob_parser.py:115` |
 | `poe2wiki.net` | active-api | `backend/app/pob_parser.py:30`, `backend/app/tools/wiki.py:18` |
 | `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:1061` |
-| `www.poe2wiki.net` | active-api | `backend/app/_agent_turn.py:49`, `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:15`, `backend/app/tools/wiki.py:16` |
+| `www.poe2wiki.net` | active-api | `backend/app/_agent_turn.py:50`, `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:15`, `backend/app/tools/wiki.py:16` |
 
 ## Release archive exclusions and protected paths
 
