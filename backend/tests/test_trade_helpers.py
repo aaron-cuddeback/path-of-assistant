@@ -7,6 +7,7 @@ import math
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
 from app.tools import _trade_query as tq
 from app.tools import _trade_stats as ts
 from app.tools import _trade_types as tt

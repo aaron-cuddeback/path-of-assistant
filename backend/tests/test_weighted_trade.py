@@ -16,7 +16,14 @@ from app import pob_parser
 from app.agent import _trade_url_is_tool_shaped
 from app.pob_engine import BACKEND_DIR, PobEngine, find_pob2_install, pob_engine
 from app.tools.trade import build_trade_query, withhold_unknown_league
-from app.weighted_trade import MAX_STAT_FILTERS, STAT_WEIGHTS, build_trade_link, pob_slot, slot_trade_link, weighted_filters
+from app.weighted_trade import (
+    MAX_STAT_FILTERS,
+    STAT_WEIGHTS,
+    build_trade_link,
+    pob_slot,
+    slot_trade_link,
+    weighted_filters,
+)
 
 LIFE, FIRE, SPIRIT_A, SPIRIT_B = "explicit.stat_1", "explicit.stat_2", "explicit.stat_3", "explicit.stat_4"
 MANY = [f"explicit.stat_{n}" for n in range(100, 140)]

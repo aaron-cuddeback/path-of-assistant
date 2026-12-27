@@ -206,16 +206,6 @@ def _granted(gem: Mapping[str, object]) -> bool:
     return bool(gem.get("from_item") or gem.get("from_tree"))
 
 
-def _resolve_limit(limit_arg: tuple[int, ...], limit: int | None) -> int:
-    if len(limit_arg) > 1:
-        raise TypeError(f"search_gems() takes at most 5 positional arguments ({4 + len(limit_arg)} given)")
-    if limit_arg and limit is not None:
-        raise TypeError("search_gems() got multiple values for argument 'limit'")
-    if limit_arg:
-        return limit_arg[0]
-    return _DEFAULT_LIMIT if limit is None else limit
-
-
 def _skill_entries(usable: Sequence[GemDict]) -> list[GemDict]:
     # A weapon's own attack or a skill from an item or the tree takes supports too; a real gem goes first.
     return sorted((g for g in usable if not g.get("support")), key=_granted)
@@ -284,14 +274,9 @@ def search_gems(
     for_skill: str | None = None,
     query: str | None = None,
     kind: str = "all",
-    *limit_arg: int,
-    limit: int | None = None,
+    limit: int = _DEFAULT_LIMIT,
 ) -> dict[str, object]:
-    """Gems by name, by words in their text, or the supports PoB2 allows on a skill.
-
-    ``limit`` is accepted either as the legacy 5th positional argument or as a keyword argument.
-    """
-    resolved_limit = _resolve_limit(limit_arg, limit)
+    """Gems by name, by words in their text, or the supports PoB2 allows on a skill."""
     gems = load_gems()
     if gems is None:
         return {"error": _NO_POB2_ERROR}
@@ -301,4 +286,4 @@ def search_gems(
     if filtered is None:
         return meta
     out: dict[str, object] = {"source": "Path of Building 2", **meta}
-    return _format_gem_results(_filter_by_name_and_query(filtered, name, query), resolved_limit, out)
+    return _format_gem_results(_filter_by_name_and_query(filtered, name, query), limit, out)
