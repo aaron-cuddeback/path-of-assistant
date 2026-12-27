@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import functools
 import importlib.util
 import io
 import os
@@ -35,9 +36,10 @@ import zipfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import lru_cache
+from itertools import starmap
 from pathlib import Path
 from types import ModuleType
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
@@ -275,8 +277,8 @@ def _validate_stage_source(rel: str, resolved_root: Path) -> Path | None:
     return cur
 
 
-def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
-    staged: list[Path] = []
+def _plan_tracked_copies(stage_dir: Path) -> tuple[list[tuple[Path, Path]], set[str]]:
+    pairs: list[tuple[Path, Path]] = []
     seen: set[str] = set()
     resolved_root = ROOT.resolve()
     for rel in _list_repo_files():
@@ -286,12 +288,17 @@ def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
         if src is None:
             continue
         seen.add(rel)
-        staged.append(_copy_stage_file(src, stage_dir / rel))
-    return staged, seen
+        pairs.append((src, stage_dir / rel))
+    return pairs, seen
 
 
-def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> list[Path]:
-    staged: list[Path] = []
+def _stage_tracked_files(stage_dir: Path) -> tuple[list[Path], set[str]]:
+    pairs, seen = _plan_tracked_copies(stage_dir)
+    return list(starmap(_copy_stage_file, pairs)), seen
+
+
+def _plan_frontend_copies(frontend_out: Path, stage_dir: Path, seen: set[str]) -> list[tuple[Path, Path]]:
+    pairs: list[tuple[Path, Path]] = []
     resolved_root = ROOT.resolve()
     for f in sorted(frontend_out.rglob("*")):
         rel = f.relative_to(ROOT).as_posix()
@@ -301,8 +308,12 @@ def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> 
         if src is None:
             continue
         seen.add(rel)
-        staged.append(_copy_stage_file(src, stage_dir / rel))
-    return staged
+        pairs.append((src, stage_dir / rel))
+    return pairs
+
+
+def _stage_frontend_out(frontend_out: Path, stage_dir: Path, seen: set[str]) -> list[Path]:
+    return list(starmap(_copy_stage_file, _plan_frontend_copies(frontend_out, stage_dir, seen)))
 
 
 def stage_bundle() -> tuple[Path, list[Path]]:
@@ -585,13 +596,19 @@ def verify_archive(archive_path: Path, *, require_frontend_index: bool = True) -
     raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
 
+def _should_retry_lock_error(exc: OSError, retry_errnos: tuple[int, ...], deadline: float) -> bool:
+    if retry_errnos and exc.errno not in retry_errnos:
+        return False
+    return time.monotonic() < deadline
+
+
 def _wait_for_lock(
     acquire_fn: Callable[[], None],
     lock_path: Path,
     timeout_s: float,
     retry_errnos: tuple[int, ...],
 ) -> None:
-    deadline = time.monotonic() + timeout_s
+    stop_at = time.monotonic() + max(0.0, timeout_s)
     while True:
         try:
             acquire_fn()
@@ -599,9 +616,17 @@ def _wait_for_lock(
         except OSError as exc:
             if retry_errnos and exc.errno not in retry_errnos:
                 raise
-            if time.monotonic() >= deadline:
+            if not _should_retry_lock_error(exc, retry_errnos, stop_at):
                 raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
             time.sleep(0.02)
+
+
+def _seed_lock_byte(handle: BinaryIO) -> int:
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    return handle.fileno()
 
 
 @contextmanager
@@ -612,22 +637,17 @@ def _win32_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generat
         import msvcrt
     except ImportError as exc:
         raise RuntimeError("win32 file lock requires Windows") from exc
+    fd = _seed_lock_byte(fh)
 
-    fh.seek(0, os.SEEK_END)
-    if fh.tell() == 0:
-        fh.write(b"\0")
-        fh.flush()
-
-    def _acquire() -> None:
+    def _lock_region(mode: int) -> None:
         fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        msvcrt.locking(fd, mode, 1)
 
-    _wait_for_lock(_acquire, lock_path, timeout_s, ())
+    _wait_for_lock(lambda: _lock_region(msvcrt.LK_NBLCK), lock_path, timeout_s, ())
     try:
         yield
     finally:
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        _lock_region(msvcrt.LK_UNLCK)
 
 
 @contextmanager
@@ -636,25 +656,29 @@ def _posix_file_lock(fh: BinaryIO, lock_path: Path, timeout_s: float) -> Generat
         raise RuntimeError("posix file lock requires POSIX")
     import fcntl
 
-    _wait_for_lock(
-        lambda: fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB),
-        lock_path,
-        timeout_s,
-        (errno.EACCES, errno.EAGAIN),
-    )
+    fd = fh.fileno()
+    flags = fcntl.LOCK_EX | fcntl.LOCK_NB
+    contended = (errno.EACCES, errno.EAGAIN)
+    _wait_for_lock(lambda: fcntl.flock(fd, flags), lock_path, timeout_s, contended)
     try:
         yield
     finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextmanager
 def _exclusive_file_lock(lock_path: Path, timeout_s: float = 30.0) -> Generator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as fh:
-        locker = _win32_file_lock if sys.platform == "win32" else _posix_file_lock
-        with locker(fh, lock_path, timeout_s):
-            yield
+    impl = _win32_file_lock if sys.platform == "win32" else _posix_file_lock
+    with lock_path.open("a+b") as handle, impl(handle, lock_path, timeout_s):
+        yield
+
+
+class _ArchiveMemberPayload(NamedTuple):
+    arcname: str
+    is_shell: bool
+    mtime: int
+    data: bytes
 
 
 def _iter_stage_files(stage_dir: Path) -> Generator[Path]:
@@ -665,32 +689,46 @@ def _iter_stage_files(stage_dir: Path) -> Generator[Path]:
             yield f
 
 
+def _load_archive_member(stage_dir: Path, path: Path) -> _ArchiveMemberPayload:
+    rel_posix = path.relative_to(stage_dir).as_posix()
+    return _ArchiveMemberPayload(
+        arcname=f"{BUNDLE_TOP_DIR}/{rel_posix}",
+        is_shell=path.suffix.lower() == ".sh",
+        mtime=int(path.stat().st_mtime),
+        data=_file_bytes_for_archive(path),
+    )
+
+
+def _read_stage_members(stage_dir: Path) -> list[_ArchiveMemberPayload]:
+    files = list(_iter_stage_files(stage_dir))
+    return list(map(functools.partial(_load_archive_member, stage_dir), files))
+
+
 def _write_zip_contents(stage_dir: Path, tmp_path: Path) -> None:
+    members = _read_stage_members(stage_dir)
     with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for f in _iter_stage_files(stage_dir):
-            arcname = f"{BUNDLE_TOP_DIR}/{f.relative_to(stage_dir).as_posix()}"
-            info = zipfile.ZipInfo(arcname)
+        for member in members:
+            info = zipfile.ZipInfo(member.arcname)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
-            mode = 0o100755 if f.suffix.lower() == ".sh" else 0o100644
+            mode = 0o100755 if member.is_shell else 0o100644
             info.external_attr = (mode & 0xFFFF) << 16
-            zf.writestr(info, _file_bytes_for_archive(f))
+            zf.writestr(info, member.data)
 
 
 def _write_tar_contents(stage_dir: Path, tmp_path: Path) -> None:
+    members = _read_stage_members(stage_dir)
     with tarfile.open(tmp_path, "w:gz", compresslevel=9) as tf:
-        for f in _iter_stage_files(stage_dir):
-            arcname = f"{BUNDLE_TOP_DIR}/{f.relative_to(stage_dir).as_posix()}"
-            data = _file_bytes_for_archive(f)
-            info = tarfile.TarInfo(name=arcname)
-            info.size = len(data)
-            info.mtime = int(f.stat().st_mtime)
-            info.mode = 0o755 if f.suffix.lower() == ".sh" else 0o644
+        for member in members:
+            info = tarfile.TarInfo(name=member.arcname)
+            info.size = len(member.data)
+            info.mtime = member.mtime
+            info.mode = 0o755 if member.is_shell else 0o644
             info.uid = 0
             info.gid = 0
             info.uname = ""
             info.gname = ""
-            tf.addfile(info, io.BytesIO(data))
+            tf.addfile(info, io.BytesIO(member.data))
 
 
 def _atomic_archive_build(out_name: str, suffix: str, writer: Callable[[Path], None]) -> Path:

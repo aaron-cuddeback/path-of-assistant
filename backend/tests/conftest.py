@@ -1,5 +1,7 @@
+import functools
 import importlib.util
 import os
+import secrets
 import sys
 import tempfile
 from collections.abc import Callable
@@ -8,75 +10,66 @@ from types import ModuleType
 
 import pytest
 
-TEST_SERVER_TOKEN = "poa-pytest-token-00000000000000000000"
+TEST_SERVER_TOKEN = secrets.token_urlsafe(24)
 
 
-def _load_support() -> ModuleType:
-    key = "_poa_tests_support"
-    existing = sys.modules.get(key)
-    if existing is not None:
-        return existing
-    support_path = Path(__file__).resolve().parents[2] / "tests" / "_support.py"
-    spec = importlib.util.spec_from_file_location(key, support_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load {support_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[key] = mod
-    spec.loader.exec_module(mod)
-    return mod
+def _backend_test_support() -> ModuleType:
+    cached = sys.modules.get("_poa_tests_support")
+    if isinstance(cached, ModuleType):
+        return cached
+    target = Path(__file__).resolve().parents[2] / "tests" / "_support.py"
+    spec = importlib.util.spec_from_file_location("_poa_tests_support", target)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = loaded
+    spec.loader.exec_module(loaded)
+    return loaded
 
 
 @pytest.fixture
 def release_stage_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[..., tuple[Path, ModuleType]]:
-    support = _load_support()
-
-    def _make(
-        *,
-        extra_files: dict[str, bytes] | None = None,
-        launch_sh: bytes = b"#!/usr/bin/env bash\r\necho hi\r\n",
-    ) -> tuple[Path, ModuleType]:
-        return support.make_release_stage(
-            tmp_path,
-            monkeypatch,
-            extra_files=extra_files,
-            launch_sh=launch_sh,
-        )
-
-    return _make
+    return functools.partial(_backend_test_support().make_release_stage, tmp_path, monkeypatch)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption(
-        "--run-exploits",
-        action="store_true",
-        default=False,
-        help="Run exploit reproduction tests without xfail so unpatched bugs fail loudly.",
-    )
+    parser.addoption("--run-exploits", action="store_true", default=False)
+
+
+def _swap_env(updates: dict[str, str | None]) -> dict[str, str | None]:
+    previous: dict[str, str | None] = {}
+    for key, value in updates.items():
+        previous[key] = os.environ.get(key)
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return previous
 
 
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_tmpdir(tmp_path_factory: pytest.TempPathFactory):
     """Force TMPDIR/TEMP/TMP and tempfile.tempdir into pytest's isolated temp root."""
-    isolated = str(tmp_path_factory.mktemp("poa_tmp"))
-    old_env = {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP", "POA_ALLOW_TESTCLIENT", "POA_SERVER_TOKEN", "POA_TOKEN_FILE")}
-    old_tempdir = tempfile.tempdir
-    for k in ("TMPDIR", "TEMP", "TMP"):
-        os.environ[k] = isolated
-    os.environ["POA_ALLOW_TESTCLIENT"] = "1"
-    os.environ["POA_SERVER_TOKEN"] = TEST_SERVER_TOKEN
-    os.environ["POA_TOKEN_FILE"] = os.path.join(isolated, "server_token")
+    root_dir = tmp_path_factory.mktemp("poa_tmp")
+    isolated = str(root_dir)
+    prior_tempdir = tempfile.tempdir
+    prior_env = _swap_env(
+        {
+            "TMPDIR": isolated,
+            "TEMP": isolated,
+            "TMP": isolated,
+            "POA_ALLOW_TESTCLIENT": "1",
+            "POA_SERVER_TOKEN": TEST_SERVER_TOKEN,
+            "POA_TOKEN_FILE": str(root_dir / "server_token"),
+        }
+    )
     tempfile.tempdir = isolated
     try:
         yield isolated
     finally:
-        for k, v in old_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        tempfile.tempdir = old_tempdir
+        tempfile.tempdir = prior_tempdir
+        _swap_env(prior_env)
 
 
 @pytest.fixture(autouse=True)

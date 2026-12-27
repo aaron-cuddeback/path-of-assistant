@@ -3,7 +3,7 @@
 > **Instructions for AI Coding Agents (Antigravity / Claude Code / OpenAI Codex / Cursor / OpenCode):**
 > Use this guide when the user wants to install **Path of Assistant (PoE 2 Oracle)** as a **Model Context Protocol (MCP) server** instead of (or alongside) the full FastAPI + Next.js web application.
 > - **IMPORTANT — INFORM THE USER UPFRONT:** Before proceeding with MCP-only setup, explicitly tell the user **which features are disabled in MCP mode** (see Section 1 below) so they can decide between **Full Hybrid Workspace (`SETUP.md`)**, **MCP Server only (`mcp-setup.md`)**, or **both**.
-> - MCP mode requires **only Python 3.11+** (no Node.js, no frontend build, no API keys, and no `backend/.env` file required).
+> - MCP mode requires **only Python 3.11+** (no Node.js, no frontend build, no API keys, and no `.env` file in `backend/` required).
 
 ---
 
@@ -78,7 +78,7 @@ All 18 tools are registered with **zero API keys and no `.env` file**. `poe2_tra
 
 To turn it on, do one of these and restart the MCP server:
 - switch on **Live price check** in the app's **Settings** dialog (saved; the MCP server reads the same saved choice), or
-- add the line `TRADE_PRICE_CHECK_ENABLED=true` to `backend/.env` (create the file if you have none), or
+- add the line `TRADE_PRICE_CHECK_ENABLED=true` to `.env` in `backend/` (copying from `backend/.env.example` or creating the file if you have none), or
 - pass it in your client's server entry: `"env": { "TRADE_PRICE_CHECK_ENABLED": "true" }` next to `"command"` and `"args"` (Claude Code: `claude mcp add --env TRADE_PRICE_CHECK_ENABLED=true poe2-oracle -- ...`).
 
 When it is on, every result has a `disclosure` field with this notice. The tool uses at most half of each of GGG's rate-limit rules and at most 4 new checks per minute, and refuses instead of going further.

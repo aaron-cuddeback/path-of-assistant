@@ -217,7 +217,7 @@ If you prefer **LM Studio**'s graphical interface:
   1. Make sure **Ollama** is running (check the system tray icon).
   2. Run `opencode models` in PowerShell/Terminal. If your model isn't listed there, double-check the path and JSON formatting of `opencode.json` in Step 3.
 - **Replies time out on big questions:**
-  Local models take longer than cloud models, especially on large builds. Open `backend/.env` in your Path of Assistant folder (Windows installer default: `%LOCALAPPDATA%\PathOfAssistant\backend\.env`), change `CLI_TIMEOUT_SECONDS=120` to `CLI_TIMEOUT_SECONDS=300`, and restart the app.
+  Local models take longer than cloud models, especially on large builds. Open `.env` inside the `backend/` directory of your Path of Assistant folder (Windows installer default: `%LOCALAPPDATA%\PathOfAssistant\backend\.env`), change `CLI_TIMEOUT_SECONDS=120` to `CLI_TIMEOUT_SECONDS=300`, and restart the app.
 - **PoE 2 FPS drops while the AI is replying:**
   Your GPU is sharing VRAM between PoE 2 and Ollama. Try a smaller model (`qwen3:4b` or `qwen3:8b`), or switch to **Hybrid Mode** (Antigravity as Main AI CLI + OpenCode/Ollama as Fallback CLI).
 - **The AI gives strange answers or ignores my build stats:**
