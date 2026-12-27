@@ -306,8 +306,14 @@ def _parse_snapshot(path: str, mtime_ns: int, size: int) -> dict[str, Any] | Non
     try:
         xml_text = Path(path).read_text(encoding="utf-8", errors="replace")
         build = parse_pob_xml(xml_text)
-        variant = (build.get("variants") or [None])[0]
-        return variant and {**variant, "pob_stats": build.get("pob_stats") or {}}
+        raw_variants = build.get("variants")
+        first: object = raw_variants[0] if isinstance(raw_variants, list) and raw_variants else None
+        variant = as_obj_dict(first) if is_obj_mapping(first) else None
+        if variant is None:
+            return None
+        raw_stats = build.get("pob_stats")
+        pob_stats = as_obj_dict(raw_stats) if is_obj_mapping(raw_stats) else {}
+        return {**variant, "pob_stats": pob_stats}
     except Exception as exc:  # noqa: BLE001 - the prompt is still built from the stored build
         logger.warning("PoB2 snapshot %s could not be re-read: %s", path, exc)
         return None

@@ -3,17 +3,20 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TypeGuard
 from urllib.parse import urlparse
 
 import httpx
 
+from app._pob_xml_types import BuildDict, BuildVariantDict
 from app.cache import cache
 from app.passive_tree import get_passive_tree
 
 logger = logging.getLogger(__name__)
 
-MOBALYTICS_HEADERS = {
+MOBALYTICS_HEADERS: dict[str, str] = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -42,11 +45,82 @@ SLOT_LABELS: dict[str, str] = {
     "charm3": "Charm 3",
 }
 
-SLOT_ORDER = list(SLOT_LABELS.keys())
+SLOT_ORDER: list[str] = list(SLOT_LABELS.keys())
 
 PRELOADED_RE = re.compile(
     r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});?\s*</script>", re.S
 )
+
+MOBALYTICS_BLOCKED_MESSAGE = (
+    "Mobalytics is blocking automated requests right now, so this link cannot be read. Load your character from "
+    "Path of Building 2 (your local PoB2 save, a pobb.in link or a PoB2 share code), then download the guide's .zip "
+    'on Mobalytics and add it with "Add guide" in the app\'s Equipment tab.'
+)
+_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "cf-browser-verification",
+    "attention required",
+)
+_IGNORED_SKILL_NAMES: frozenset[str] = frozenset({"punch", "bow shot"})
+_MODIFIER_FIELDS: tuple[str, ...] = ("modifiers", "explicitDescriptions", "implicitDescriptions")
+_RICH_TEXT_TYPENAME = "NgfDocumentCmWidgetRichTextSimplifiedV2"
+_VARIANTS_TYPENAME = "NgfDocumentCmWidgetContentVariantsV1"
+
+
+class MobalyticsBlockedError(RuntimeError):
+    """mobalytics.gg answered with a bot challenge instead of the page. Never worked around."""
+
+
+@dataclass(frozen=True)
+class _VariantContext:
+    variant_titles: Mapping[str, str]
+    multi: bool
+    class_name: str
+    ascendancy: str
+
+
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _as_str_dict(val: object) -> dict[str, object] | None:
+    if not _is_obj_dict(val):
+        return None
+    return {k: v for k, v in val.items() if isinstance(k, str)}
+
+
+def _as_dict_list(val: object) -> list[dict[str, object]]:
+    if not _is_obj_list(val):
+        return []
+    out: list[dict[str, object]] = []
+    for item in val:
+        parsed = _as_str_dict(item)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def _get_dict(mapping: Mapping[str, object], key: str) -> dict[str, object]:
+    return _as_str_dict(mapping.get(key)) or {}
+
+
+def _get_str(mapping: Mapping[str, object], key: str) -> str:
+    val = mapping.get(key)
+    return val if isinstance(val, str) else ""
+
+
+def _first_str(mapping: Mapping[str, object], *keys: str) -> str:
+    for key in keys:
+        val = _get_str(mapping, key)
+        if val:
+            return val
+    return ""
 
 
 def _validate_mobalytics_url(url: str) -> str:
@@ -61,137 +135,196 @@ def _validate_mobalytics_url(url: str) -> str:
     return parsed.geturl()
 
 
-def _extract_slug_label(slug: str | None) -> str:
-    if not slug:
+def _extract_slug_label(slug: object) -> str:
+    if not isinstance(slug, str) or not slug:
         return ""
     return slug.replace("-", " ").replace("_", " ").strip().title()
 
 
-def _extract_item(slot: str, slot_data: dict[str, Any]) -> dict[str, Any] | None:
-    if not isinstance(slot_data, dict):
-        return None
+def _unwrap_weapon_set(slot_data: dict[str, object]) -> dict[str, object]:
     # PoE 2 weapons (mainHand / offHand) are nested under weapon sets: set1 / set2
-    if "set1" in slot_data and isinstance(slot_data["set1"], dict):
-        slot_data = slot_data["set1"]
-    elif "set2" in slot_data and isinstance(slot_data["set2"], dict):
-        slot_data = slot_data["set2"]
-    common = slot_data.get("commonItem") or slot_data.get("uniqueItem") or slot_data
-    if not isinstance(common, dict):
-        return None
+    set1 = _as_str_dict(slot_data.get("set1"))
+    if set1 is not None:
+        return set1
+    set2 = _as_str_dict(slot_data.get("set2"))
+    if set2 is not None:
+        return set2
+    return slot_data
 
-    name = common.get("name") or _extract_slug_label(common.get("slug"))
-    icon_url = common.get("iconURL") or common.get("iconUrl") or ""
+
+def _format_stat_entry(entry: object) -> str:
+    if isinstance(entry, str):
+        return entry
+    stat = _as_str_dict(entry)
+    if stat is None:
+        return ""
+    sname = str(stat.get("name") or "")
+    sval = str(stat.get("value") or "")
+    if not sname and not sval:
+        return ""
+    return f"{sname}: {sval}".strip(": ")
+
+
+def _extract_stats(common: Mapping[str, object]) -> list[str]:
+    raw_stats = common.get("stats")
+    if not _is_obj_list(raw_stats):
+        return []
+    formatted = (_format_stat_entry(st) for st in raw_stats)
+    return [line for line in formatted if line]
+
+
+def _extract_modifier_text(entry: object) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    mod = _as_str_dict(entry)
+    if mod is None:
+        return ""
+    txt = mod.get("text") or mod.get("description") or mod.get("name")
+    return str(txt).strip() if txt else ""
+
+
+def _extract_modifiers(common: Mapping[str, object]) -> list[str]:
+    modifiers: list[str] = []
+    for field in _MODIFIER_FIELDS:
+        raw_mods = common.get(field)
+        if not _is_obj_list(raw_mods):
+            continue
+        texts = (_extract_modifier_text(m) for m in raw_mods)
+        modifiers.extend(txt for txt in texts if txt)
+    return modifiers
+
+
+def _extract_rune_name(entry: object) -> str:
+    if isinstance(entry, str):
+        return entry
+    rune = _as_str_dict(entry)
+    if rune is None:
+        return ""
+    return _get_str(rune, "name") or _extract_slug_label(rune.get("slug"))
+
+
+def _extract_runes(slot_data: Mapping[str, object]) -> list[str]:
+    raw_runes = slot_data.get("runes")
+    if not _is_obj_list(raw_runes):
+        return []
+    names = (_extract_rune_name(rn) for rn in raw_runes)
+    return [name for name in names if name]
+
+
+def _resolve_item_common(resolved: Mapping[str, object]) -> Mapping[str, object]:
+    return _as_str_dict(resolved.get("commonItem")) or _as_str_dict(resolved.get("uniqueItem")) or resolved
+
+
+def _extract_item(slot: str, slot_data: object) -> dict[str, object] | None:
+    parsed_slot = _as_str_dict(slot_data)
+    if parsed_slot is None:
+        return None
+    resolved = _unwrap_weapon_set(parsed_slot)
+    common = _resolve_item_common(resolved)
+    name = _get_str(common, "name") or _extract_slug_label(common.get("slug"))
+    icon_url = _first_str(common, "iconURL", "iconUrl")
     if not name and not icon_url:
         return None
 
     is_unique = bool(common.get("isUnique"))
-    stats: list[str] = []
-    for st in common.get("stats") or []:
-        if isinstance(st, dict):
-            sname = st.get("name") or ""
-            sval = st.get("value") or ""
-            if sname or sval:
-                stats.append(f"{sname}: {sval}".strip(": "))
-        elif isinstance(st, str):
-            stats.append(st)
-
-    modifiers: list[str] = []
-    for field in ("modifiers", "explicitDescriptions", "implicitDescriptions"):
-        raw_mods = common.get(field) or []
-        for m in raw_mods:
-            if isinstance(m, str) and m.strip():
-                modifiers.append(m.strip())
-            elif isinstance(m, dict):
-                txt = m.get("text") or m.get("description") or m.get("name")
-                if txt:
-                    modifiers.append(str(txt).strip())
-
-    runes: list[str] = []
-    for rn in slot_data.get("runes") or []:
-        if isinstance(rn, dict):
-            rname = rn.get("name") or _extract_slug_label(rn.get("slug"))
-            if rname:
-                runes.append(rname)
-        elif isinstance(rn, str):
-            runes.append(rn)
-
     return {
         "slot": slot,
         "slot_label": SLOT_LABELS.get(slot, slot),
         "name": name or "Unknown Item",
-        "slug": common.get("slug") or "",
+        "slug": _get_str(common, "slug"),
         "item_class": _extract_slug_label(common.get("itemClassSlug")),
         "is_unique": is_unique,
         "rarity": "Unique" if is_unique else "Rare / Base",
         "icon_url": icon_url,
-        "stats": stats,
-        "modifiers": modifiers,
-        "runes": runes,
+        "stats": _extract_stats(common),
+        "modifiers": _extract_modifiers(common),
+        "runes": _extract_runes(resolved),
     }
 
 
-def _extract_skills(skill_gems_data: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not isinstance(skill_gems_data, dict):
+def _extract_support_skill(sub: Mapping[str, object]) -> dict[str, str] | None:
+    sname = _get_str(sub, "name") or _extract_slug_label(sub.get("gemSlug"))
+    if not sname:
+        return None
+    return {
+        "name": sname,
+        "icon_url": _first_str(sub, "iconURL", "gemIconURL"),
+    }
+
+
+def _extract_single_skill(gem: Mapping[str, object]) -> dict[str, object] | None:
+    active = _as_str_dict(gem.get("activeSkill"))
+    if active is None:
+        return None
+    name = _get_str(active, "name") or _extract_slug_label(active.get("gemSlug"))
+    if not name or name.lower() in _IGNORED_SKILL_NAMES:
+        return None
+    supports = [
+        parsed
+        for sub in _as_dict_list(gem.get("subSkills"))
+        if (parsed := _extract_support_skill(sub)) is not None
+    ]
+    return {
+        "name": name,
+        "icon_url": _first_str(active, "iconURL", "gemIconURL"),
+        "gem_icon_url": _get_str(active, "gemIconURL"),
+        "supports": supports,
+    }
+
+
+def _extract_skills(skill_gems_data: object) -> list[dict[str, object]]:
+    parsed_data = _as_str_dict(skill_gems_data)
+    if parsed_data is None:
         return []
-    out: list[dict[str, Any]] = []
-    for g in skill_gems_data.get("gems") or []:
-        if not isinstance(g, dict):
-            continue
-        active = g.get("activeSkill") or {}
-        if not isinstance(active, dict):
-            continue
-        name = active.get("name") or _extract_slug_label(active.get("gemSlug"))
-        if not name or name.lower() in {"punch", "bow shot"}:
-            continue
-        icon_url = active.get("iconURL") or active.get("gemIconURL") or ""
-        supports: list[dict[str, str]] = []
-        for sub in g.get("subSkills") or []:
-            if not isinstance(sub, dict):
-                continue
-            sname = sub.get("name") or _extract_slug_label(sub.get("gemSlug"))
-            if sname:
-                supports.append(
-                    {
-                        "name": sname,
-                        "icon_url": sub.get("iconURL") or sub.get("gemIconURL") or "",
-                    }
-                )
-        out.append(
-            {
-                "name": name,
-                "icon_url": icon_url,
-                "gem_icon_url": active.get("gemIconURL") or "",
-                "supports": supports,
-            }
-        )
-    return out
+    return [
+        skill
+        for gem in _as_dict_list(parsed_data.get("gems"))
+        if (skill := _extract_single_skill(gem)) is not None
+    ]
+
+
+def _classify_passive_node(nid: str, raw_node: object) -> tuple[str, dict[str, object]] | None:
+    node = _as_str_dict(raw_node)
+    if node is None:
+        return None
+    raw_stats = node.get("stats")
+    stats: list[object] = list(raw_stats) if _is_obj_list(raw_stats) else []
+    summary: dict[str, object] = {
+        "id": nid,
+        "name": node.get("name"),
+        "stats": stats,
+    }
+    if node.get("isKeystone"):
+        return ("keystone", summary)
+    if node.get("isNotable"):
+        return ("notable", summary)
+    return None
 
 
 def _resolve_passive_nodes(
-    passive_tree_data: dict[str, Any] | None, class_name: str = "", ascendancy: str = ""
-) -> dict[str, Any]:
-    if not isinstance(passive_tree_data, dict):
-        return {"total_selected": 0, "selected_ids": [], "keystones": [], "notables": []}
-    main_tree = passive_tree_data.get("mainTree") or {}
-    slugs = main_tree.get("selectedSlugs") or []
-    if not isinstance(slugs, list) or not slugs:
-        return {"total_selected": 0, "selected_ids": [], "keystones": [], "notables": []}
+    passive_tree_data: object, class_name: str = "", ascendancy: str = ""
+) -> dict[str, object]:
+    empty: dict[str, object] = {"total_selected": 0, "selected_ids": [], "keystones": [], "notables": []}
+    tree_data = _as_str_dict(passive_tree_data)
+    if tree_data is None:
+        return empty
+    slugs = _get_dict(tree_data, "mainTree").get("selectedSlugs")
+    if not _is_obj_list(slugs) or not slugs:
+        return empty
 
     tree = get_passive_tree().for_character(class_name, ascendancy)
+    nodes: Mapping[str, object] = tree.nodes
     selected_ids: list[str] = []
-    keystones: list[dict[str, Any]] = []
-    notables: list[dict[str, Any]] = []
-
+    keystones: list[dict[str, object]] = []
+    notables: list[dict[str, object]] = []
     for slug in slugs:
         nid = tree.canonical_id(str(slug).replace("node-", "").strip())
         selected_ids.append(nid)
-        node = tree.nodes.get(nid)
-        if not node:
+        classified = _classify_passive_node(nid, nodes.get(nid))
+        if classified is None:
             continue
-        if node.get("isKeystone"):
-            keystones.append({"id": nid, "name": node["name"], "stats": node.get("stats", [])})
-        elif node.get("isNotable"):
-            notables.append({"id": nid, "name": node["name"], "stats": node.get("stats", [])})
+        target = keystones if classified[0] == "keystone" else notables
+        target.append(classified[1])
 
     return {
         "total_selected": len(slugs),
@@ -201,166 +334,184 @@ def _resolve_passive_nodes(
     }
 
 
-def _collect_rich_text(content_blocks: list[Any]) -> str:
-    snippets: list[str] = []
-    for blk in content_blocks:
-        if not isinstance(blk, dict):
-            continue
-        if blk.get("__typename") == "NgfDocumentCmWidgetRichTextSimplifiedV2":
-            d = blk.get("data") or {}
-            title = d.get("title") or ""
-            body = d.get("simplifiedContent") or ""
-            if isinstance(body, str) and body.strip():
-                clean_body = re.sub(r"<[^>]+>", " ", body)
-                clean_body = " ".join(clean_body.split())[:800]
-                snippets.append(f"**{title}:** {clean_body}" if title else clean_body)
+def _format_rich_text_block(blk: Mapping[str, object]) -> str:
+    if blk.get("__typename") != _RICH_TEXT_TYPENAME:
+        return ""
+    data = _get_dict(blk, "data")
+    body = _get_str(data, "simplifiedContent")
+    if not body.strip():
+        return ""
+    clean_body = " ".join(re.sub(r"<[^>]+>", " ", body).split())[:800]
+    title = _get_str(data, "title")
+    return f"**{title}:** {clean_body}" if title else clean_body
+
+
+def _collect_rich_text(content_blocks: Sequence[object]) -> str:
+    snippets = [
+        text
+        for blk in _as_dict_list(list(content_blocks))
+        if (text := _format_rich_text_block(blk))
+    ]
     return "\n".join(snippets)[:3500]
 
 
-def parse_mobalytics_html(html: str, url: str) -> dict[str, Any]:
-    """Parse structured PoE 2 build, equipment artwork, skill gems, and passives from Mobalytics HTML."""
-    match = PRELOADED_RE.search(html)
-    if not match:
-        raise ValueError("Could not find build data (__PRELOADED_STATE__) on this Mobalytics page.")
+def _entry_build_doc(entry: Mapping[str, object]) -> dict[str, object] | None:
+    documents = _get_dict(_get_dict(entry, "game"), "documents")
+    ug = _as_str_dict(_get_dict(documents, "userGeneratedDocumentBySlug").get("data"))
+    if ug is None or not ug.get("data"):
+        return None
+    return ug
 
-    state = json.loads(match.group(1))
-    queries = (
-        state.get("poe2State", {})
-        .get("apollo", {})
-        .get("graphqlV2", {})
-        .get("queries", [])
-    )
 
-    doc: dict[str, Any] | None = None
-    for q in queries:
-        data_list = (q.get("state") or {}).get("data") or []
-        if isinstance(data_list, list):
-            for entry in data_list:
-                if not isinstance(entry, dict):
-                    continue
-                ug = (
-                    entry.get("game", {})
-                    .get("documents", {})
-                    .get("userGeneratedDocumentBySlug", {})
-                    .get("data")
-                )
-                if isinstance(ug, dict) and ug.get("data"):
-                    doc = ug
-                    break
-        if doc:
-            break
+def _find_build_doc(state: Mapping[str, object]) -> dict[str, object]:
+    apollo = _get_dict(_get_dict(state, "poe2State"), "apollo")
+    queries = _as_dict_list(_get_dict(apollo, "graphqlV2").get("queries"))
+    for query in queries:
+        data_list = _get_dict(query, "state").get("data")
+        for entry in _as_dict_list(data_list):
+            doc = _entry_build_doc(entry)
+            if doc is not None:
+                return doc
+    raise ValueError("No valid PoE 2 Mobalytics build document was found at this URL (404 or empty page).")
 
-    if not doc:
-        raise ValueError("No valid PoE 2 Mobalytics build document was found at this URL (404 or empty page).")
 
-    doc_data = doc.get("data") or {}
-    content_blocks = doc.get("content") or []
+def _record_variant_titles(blk: Mapping[str, object], variant_titles: dict[str, str]) -> None:
+    if blk.get("__typename") != _VARIANTS_TYPENAME:
+        return
+    children = _as_dict_list(_get_dict(blk, "data").get("childrenVariants"))
+    for child in children:
+        cid = child.get("id")
+        if cid:
+            variant_titles[str(cid)] = _get_str(child, "title") or "Default"
 
-    # Map variant IDs to titles from NgfDocumentCmWidgetContentVariantsV1
+
+def _extract_variant_titles(content_blocks: Sequence[object]) -> dict[str, str]:
     variant_titles: dict[str, str] = {}
-    for blk in content_blocks:
-        if isinstance(blk, dict) and blk.get("__typename") == "NgfDocumentCmWidgetContentVariantsV1":
-            for cv in (blk.get("data") or {}).get("childrenVariants") or []:
-                if isinstance(cv, dict) and cv.get("id"):
-                    variant_titles[str(cv["id"])] = cv.get("title") or "Default"
+    for blk in _as_dict_list(list(content_blocks)):
+        _record_variant_titles(blk, variant_titles)
+    return variant_titles
 
-    tags = [
-        t.get("name")
-        for t in (doc.get("tags") or {}).get("data", [])
-        if isinstance(t, dict) and t.get("name")
-    ]
+
+def _extract_tags(doc: Mapping[str, object]) -> list[str]:
+    raw_tags = _as_dict_list(_get_dict(doc, "tags").get("data"))
+    return [name for tag in raw_tags if (name := _get_str(tag, "name"))]
+
+
+def _infer_class_and_ascendancy(tags: Sequence[str]) -> tuple[str, str]:
     tree = get_passive_tree()
     class_name = next((t for t in tags if t.lower() in tree.class_start_ids), "")
     ascendancy = next((t for t in tags if t.lower() in tree.ascendancy_to_class), "")
     if not class_name and ascendancy:
         class_name = tree.ascendancy_to_class[ascendancy.lower()].title()
+    return class_name, ascendancy
 
-    raw_variants = (doc_data.get("buildVariants") or {}).get("values") or []
-    variants: list[dict[str, Any]] = []
-    for idx, v in enumerate(raw_variants):
-        if not isinstance(v, dict):
+
+def _parse_variant_items(raw_equipment: object) -> list[dict[str, object]]:
+    equipment = _as_str_dict(raw_equipment)
+    if equipment is None:
+        return []
+    items: list[dict[str, object]] = []
+    for slot in SLOT_ORDER:
+        slot_val = equipment.get(slot)
+        if not slot_val:
             continue
-        vid = str(v.get("id") or f"v{idx}")
-        vtitle = variant_titles.get(vid) or (f"Variant {idx + 1}" if len(raw_variants) > 1 else "Main Build")
+        extracted = _extract_item(slot, slot_val)
+        if extracted is not None:
+            items.append(extracted)
+    return items
 
-        eq = v.get("equipment") or {}
-        items: list[dict[str, Any]] = []
-        if isinstance(eq, dict):
-            for slot in SLOT_ORDER:
-                if eq.get(slot):
-                    extracted = _extract_item(slot, eq[slot])
-                    if extracted:
-                        items.append(extracted)
 
-        skills = _extract_skills(v.get("skillGems"))
-        gem_reqs = (v.get("skillGems") or {}).get("gemRequirements") or {}
-        passives = _resolve_passive_nodes(v.get("passiveTree"), class_name, ascendancy)
+def _parse_variant(idx: int, raw_variant: Mapping[str, object], ctx: _VariantContext) -> BuildVariantDict:
+    vid = str(raw_variant.get("id") or f"v{idx}")
+    default_title = f"Variant {idx + 1}" if ctx.multi else "Main Build"
+    vtitle = ctx.variant_titles.get(vid) or default_title
+    skill_gems = _get_dict(raw_variant, "skillGems")
+    variant: dict[str, object] = {
+        "id": vid,
+        "title": vtitle,
+        "items": _parse_variant_items(raw_variant.get("equipment")),
+        "skills": _extract_skills(skill_gems),
+        "gem_requirements": _get_dict(skill_gems, "gemRequirements"),
+        "passives": _resolve_passive_nodes(raw_variant.get("passiveTree"), ctx.class_name, ctx.ascendancy),
+    }
+    return BuildVariantDict(variant)
 
-        variants.append(
-            {
-                "id": vid,
-                "title": vtitle,
-                "items": items,
-                "skills": skills,
-                "gem_requirements": gem_reqs,
-                "passives": passives,
-            }
-        )
 
-    author = (doc.get("author") or {}).get("name") or ""
-    build_title = (
-        doc_data.get("name")
-        or (doc.get("seo") or {}).get("title")
+def _extract_build_title(doc: Mapping[str, object], doc_data: Mapping[str, object]) -> str:
+    return (
+        _get_str(doc_data, "name")
+        or _get_str(_get_dict(doc, "seo"), "title")
         or _extract_slug_label(doc.get("slugifiedName"))
         or "Mobalytics PoE 2 Build"
     )
 
-    return {
+
+def parse_mobalytics_html(html: str, url: str) -> BuildDict:
+    """Parse structured PoE 2 build, equipment artwork, skill gems, and passives from Mobalytics HTML."""
+    match = PRELOADED_RE.search(html)
+    if not match:
+        raise ValueError("Could not find build data (__PRELOADED_STATE__) on this Mobalytics page.")
+
+    raw_state: object = json.loads(match.group(1))
+    doc = _find_build_doc(_as_str_dict(raw_state) or {})
+    doc_data = _get_dict(doc, "data")
+    raw_content = doc.get("content")
+    content_blocks: list[object] = list(raw_content) if _is_obj_list(raw_content) else []
+
+    tags = _extract_tags(doc)
+    class_name, ascendancy = _infer_class_and_ascendancy(tags)
+    raw_variants = _as_dict_list(_get_dict(doc_data, "buildVariants").get("values"))
+    ctx = _VariantContext(
+        variant_titles=_extract_variant_titles(content_blocks),
+        multi=len(raw_variants) > 1,
+        class_name=class_name,
+        ascendancy=ascendancy,
+    )
+    variants = [_parse_variant(idx, v, ctx) for idx, v in enumerate(raw_variants)]
+
+    build: dict[str, object] = {
         "url": url,
-        "title": build_title,
-        "author": author,
+        "title": _extract_build_title(doc, doc_data),
+        "author": _get_str(_get_dict(doc, "author"), "name"),
         "tags": tags,
         "class_name": class_name,
         "ascendancy": ascendancy,
         "guide_notes": _collect_rich_text(content_blocks),
         "variants": variants,
     }
+    return BuildDict(build)
 
 
-MOBALYTICS_BLOCKED_MESSAGE = (
-    "Mobalytics is blocking automated requests right now, so this link cannot be read. Load your character from "
-    "Path of Building 2 (your local PoB2 save, a pobb.in link or a PoB2 share code), then download the guide's .zip "
-    "on Mobalytics and add it with \"Add guide\" in the app's Equipment tab."
-)
-_CHALLENGE_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "cf-browser-verification", "attention required")
-
-
-class MobalyticsBlockedError(RuntimeError):
-    """mobalytics.gg answered with a bot challenge instead of the page. Never worked around."""
+def _read_challenge_body(resp: httpx.Response) -> str:
+    try:
+        return (resp.text or "")[:20000].lower()
+    except (httpx.ResponseNotRead, UnicodeDecodeError, LookupError):
+        return ""
 
 
 def _is_bot_challenge(resp: httpx.Response) -> bool:
     """True for a Cloudflare challenge / block page (HTTP 403, 429 or 503), not for an ordinary error."""
     if resp.status_code not in (403, 429, 503):
         return False
-    if (resp.headers.get("cf-mitigated") or "").lower() == "challenge":
+    mitigated: object = resp.headers.get("cf-mitigated")
+    if str(mitigated or "").lower() == "challenge":
         return True
-    try:
-        body = (resp.text or "")[:20000].lower()
-    except Exception:
-        body = ""
+    body = _read_challenge_body(resp)
     if any(marker in body for marker in _CHALLENGE_MARKERS):
         return True
-    return resp.status_code == 403 and "cloudflare" in (resp.headers.get("server") or "").lower()
+    server: object = resp.headers.get("server")
+    return resp.status_code == 403 and "cloudflare" in str(server or "").lower()
 
 
-async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, Any]:
+async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
     """Fetch a Mobalytics PoE 2 build URL directly over HTTP (with 12h TTL cache) and parse structured items/skills/passives."""
     validated_url = _validate_mobalytics_url(url)
     cache_key = cache.make_key("moba_build_v1", validated_url)
-    cached = await cache.get(cache_key)
+    cached_raw: object = await cache.get(cache_key)
+    cached = _as_str_dict(cached_raw)
     if cached is not None:
-        return {**cached, "cached": True}
+        cached_build: dict[str, object] = {**cached, "cached": True}
+        return BuildDict(cached_build)
 
     async with httpx.AsyncClient(
         timeout=30.0,
@@ -378,4 +529,6 @@ async def fetch_and_parse_mobalytics_build(url: str) -> dict[str, Any]:
 
     parsed = parse_mobalytics_html(html, validated_url)
     await cache.set(cache_key, parsed)
-    return {**parsed, "cached": False}
+    fresh_build: dict[str, object] = dict(parsed)
+    fresh_build["cached"] = False
+    return BuildDict(fresh_build)
