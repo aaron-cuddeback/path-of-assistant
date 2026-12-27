@@ -43,35 +43,22 @@ import {
 import {
   AttachedBuildElement,
   CharacterMemory,
-  ChatComparison,
   ClientLogState,
   MobalyticsBuild,
   ModelMode,
   ParsedPoEItem,
   SessionSummary,
-  SourceCitation,
   OverlayComparisonResult,
   OverlayLocalChangeResponse,
   SourcesMode,
   PassivePlan,
-  StoredMessage,
   TreeLayoutData,
   askAboutComparison,
-  createSession,
-  deleteSession,
   getOverlayEventsUrl,
   getOverlayState,
   getSession,
-  importPoB2Build,
-  launchInGameOverlay,
   listSessions,
-  parseMobalyticsBuild,
-  parsePoE2Items,
   stopChatTurn,
-  streamChat,
-  syncLocalPoB2Build,
-  undoOverlayLocalChanges,
-  updateSession,
   openTradeLink,
 } from "@/lib/api";
 import BuildMemoryModal from "./BuildMemoryModal";
@@ -97,252 +84,39 @@ import {
 } from "@/lib/passiveTreeLookup";
 import { usePassiveRespec } from "@/lib/usePassiveRespec";
 import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
-import { errorText, serverText, statLabel } from "@/lib/translate";
-
-interface UIMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  attachedElements?: AttachedBuildElement[];
-  images?: string[];
-  statuses?: string[];
-  sources?: SourceCitation[];
-  comparisons?: ChatComparison[];
-  passivePlan?: PassivePlan | null;
-  isStreaming?: boolean;
-  error?: string;
-}
-
-function toUIMessage(m: StoredMessage): UIMessage {
-  return {
-    id: m.id,
-    role: m.role,
-    content: m.content,
-    sources: m.sources || [],
-    comparisons: m.comparisons || [],
-    passivePlan: m.passive_plan,
-    statuses: m.statuses || [],
-  };
-}
-
-/** A message that is nothing but a build link or a PoB2 share code: it is imported, not asked about. */
-function isBuildSource(text: string): boolean {
-  return (
-    /^(https?:\/\/)?(www\.)?(mobalytics\.gg|pobb\.in|pastebin\.com)\/\S+$/i.test(text) ||
-    /^eN[\w+/=-]{300,}$/.test(text)
-  );
-}
-
-type WorkspaceTab = "equipment" | "skills" | "tree";
-
-const EMPTY_MEMORY: CharacterMemory = {
-  class_name: "",
-  ascendancy: "",
-  level_or_stage: "",
-  main_skills: [],
-  equipped_items: [],
-  passive_nodes: [],
-  notes: "",
-};
-
-function domainBadgeClass(domain: string): string {
-  if (domain.includes("mobalytics")) {
-    return "border-[#6b2f5c]/50 bg-[#23101f] text-[#e0a8d4]";
-  }
-  if (domain.includes("poe2db")) {
-    return "border-[#385470]/50 bg-[#101821] text-[#9cc4e4]";
-  }
-  return "border-[#5c4324]/60 bg-[#19120b] text-[#e2b66d]";
-}
-
-function summarizeMemory(
-  mem: CharacterMemory | undefined,
-  t: ReturnType<typeof useI18n>["t"],
-  locName: (name: string) => string
-): string {
-  if (!mem) return "";
-  const parts: string[] = [];
-  if (mem.ascendancy) parts.push(locName(mem.ascendancy));
-  else if (mem.class_name) parts.push(locName(mem.class_name));
-  const itemCount = mem.equipped_items?.length || 0;
-  const nodeCount = mem.passive_nodes?.length || 0;
-  if (itemCount > 0) parts.push(t("nav.items_n", { n: itemCount }));
-  if (nodeCount > 0) parts.push(t("nav.nodes_n", { n: nodeCount }));
-  return parts.join(" • ");
-}
-
-/** The titles the app gives itself, in the UI language. Stored titles stay English. */
-function shownTitle(title: string, t: ReturnType<typeof useI18n>["t"]): string {
-  if (title === "General") return t("nav.general");
-  if (title === "New Build Session") return t("nav.new_session");
-  return title.replace(/ — New Chat$/, () => ` — ${t("nav.new_chat")}`);
-}
-
-const ITEM_CLASS_PREFIXES = ["Item Class:", "Eşya Sınıfı:"];
-const RARITY_PREFIXES = [
-  "Rarity:",
-  "Nadirlik:",
-  "Seltenheit:",
-  "Rareté:",
-  "Rareza:",
-  "Raridade:",
-  "Редкость:",
-];
-
-const RARITY_NORMALIZE: Record<string, string> = {
-  nadir: "Rare",
-  eşsiz: "Unique",
-  benzersiz: "Unique",
-  büyülü: "Magic",
-  sihirli: "Magic",
-  normal: "Normal",
-  "para birimi": "Currency",
-  mücevher: "Gem",
-  taş: "Gem",
-};
-
-function isPoeItemText(text: string): boolean {
-  if (!text.includes("--------")) return false;
-  return (
-    RARITY_PREFIXES.some((p) => text.includes(p)) ||
-    ITEM_CLASS_PREFIXES.some((p) => text.includes(p))
-  );
-}
-
-function splitPoeItemChunks(rawText: string): string[] {
-  const normalized = rawText.replace(/\r\n/g, "\n").trim();
-  if (!normalized) return [];
-  const parts = normalized
-    .split(/(?=(?:^|\n)(?:Item Class|Eşya Sınıfı):)/)
-    .map((p) => p.trim())
-    .filter((p) => p && isPoeItemText(p));
-  return parts.length > 0 ? parts : isPoeItemText(normalized) ? [normalized] : [];
-}
-
-function quickParseItemPreview(rawText: string): ParsedPoEItem {
-  const firstSection = rawText.replace(/\r\n/g, "\n").split("--------")[0] || "";
-  const lines = firstSection
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  let item_class = "";
-  let rarity = "";
-  const rest: string[] = [];
-  for (const line of lines) {
-    const clsPrefix = ITEM_CLASS_PREFIXES.find((p) => line.startsWith(p));
-    const rarPrefix = RARITY_PREFIXES.find((p) => line.startsWith(p));
-    if (clsPrefix) {
-      item_class = line.slice(clsPrefix.length).trim();
-    } else if (rarPrefix) {
-      const rawRar = line.slice(rarPrefix.length).trim();
-      rarity = RARITY_NORMALIZE[rawRar.toLowerCase()] || rawRar;
-    } else {
-      rest.push(line);
-    }
-  }
-  const name = rest[0] || item_class || "PoE 2 Item";
-  const base_type = rest[1] || rest[0] || item_class || "";
-  return {
-    item_class: item_class || undefined,
-    rarity: rarity || undefined,
-    name,
-    base_type: base_type || undefined,
-  };
-}
-
-function rarityTheme(rarity?: string): {
-  border: string;
-  bg: string;
-  title: string;
-  badge: string;
-} {
-  const r = (rarity || "").toLowerCase();
-  if (r === "unique") {
-    return {
-      border: "border-[#9c5221]/80",
-      bg: "bg-[#1a0f09]",
-      title: "text-[#e99552]",
-      badge: "border-[#9c5221]/50 bg-[#2a150b] text-[#e99552]",
-    };
-  }
-  if (r === "rare") {
-    return {
-      border: "border-[#8a6a2e]/80",
-      bg: "bg-[#171209]",
-      title: "text-[#f3dca4]",
-      badge: "border-[#7a5828]/50 bg-[#241b0c] text-[#dfba78]",
-    };
-  }
-  if (r === "magic") {
-    return {
-      border: "border-[#3c568f]/80",
-      bg: "bg-[#0d1220]",
-      title: "text-[#9bb8ff]",
-      badge: "border-[#3c568f]/50 bg-[#131d36] text-[#9bb8ff]",
-    };
-  }
-  return {
-    border: "border-[#543a33]/80",
-    bg: "bg-[#140d0c]",
-    title: "text-[#ebe2d8]",
-    badge: "border-[#4a312c]/60 bg-[#1e1312] text-[#c7b8b2]",
-  };
-}
-
-function formatPastedItemStatBadge(parsed?: ParsedPoEItem): string | null {
-  if (!parsed) return null;
-  if (parsed.dps?.total_dps) {
-    return `${Math.round(parsed.dps.total_dps)} DPS`;
-  }
-  if (parsed.resistances?.total_elemental_res) {
-    return `${serverText("Resistances")} ${parsed.resistances.total_elemental_res}%`;
-  }
-  if (parsed.defences) {
-    const entries = Object.entries(parsed.defences);
-    if (entries.length > 0) {
-      const [k, v] = entries[0];
-      return `${v} ${k === "energy_shield" ? "ES" : statLabel(k)}`;
-    }
-  }
-  if (parsed.item_level) {
-    return `${serverText("Item Level")} ${parsed.item_level}`;
-  }
-  return null;
-}
-
-const MIN_CHAT_WIDTH = 380;
-const DEFAULT_CHAT_WIDTH = 430;
-const ABSOLUTE_MAX_CHAT_WIDTH = 620;
-const MIN_BUILD_STAGE_WIDTH = 560;
-const SIDEBAR_WIDTH = 240;
-const RESIZE_HANDLE_WIDTH = 6;
-
-function computeMaxChatWidth(sidebarOpen: boolean): number {
-  if (typeof window === "undefined") return 560;
-  const available =
-    window.innerWidth - (sidebarOpen ? SIDEBAR_WIDTH : 0) - RESIZE_HANDLE_WIDTH;
-  const byRemainingStage = available - MIN_BUILD_STAGE_WIDTH;
-  return Math.max(
-    MIN_CHAT_WIDTH,
-    Math.min(ABSOLUTE_MAX_CHAT_WIDTH, byRemainingStage)
-  );
-}
-
-interface EnvGroup {
-  envKey: string;
-  envTitle: string;
-  isBuildEnv: boolean;
-  sessions: SessionSummary[];
-}
-
-// Rendering every message in a long session at once (hundreds of turns)
-// makes the whole app jank. Only render the most recent window, and grow
-// it as the user scrolls up toward older history.
-const MESSAGE_WINDOW_SIZE = 60;
-const NO_PASSIVES: string[] = [];
-const MAX_ATTACHED_IMAGES = 4;
-const MAX_IMAGE_DATA_URL_CHARS = 12_000_000;
+import {
+  type EnvGroup,
+  type UIMessage,
+  type WorkspaceTab,
+  DEFAULT_CHAT_WIDTH,
+  EMPTY_MEMORY,
+  MAX_ATTACHED_IMAGES,
+  MAX_IMAGE_DATA_URL_CHARS,
+  MESSAGE_WINDOW_SIZE,
+  MIN_CHAT_WIDTH,
+  NO_PASSIVES,
+  computeMaxChatWidth,
+  domainBadgeClass,
+  formatPastedItemStatBadge,
+  isPoeItemText,
+  normalizeEnvTitle,
+  rarityTheme,
+  shownTitle,
+  summarizeMemory,
+} from "./_ChatInterfaceHelpers";
+import {
+  type ChatActionContext,
+  attachPastedItemTextAction,
+  createNewSessionInEnvAction,
+  deleteSessionAction,
+  importBuildAction,
+  launchOverlayAction,
+  loadSessionAction,
+  saveMemoryAction,
+  sendMessageAction,
+  syncLocalPoBAction,
+  undoLocalChangesAction,
+} from "./_ChatInterfaceActions";
 
 export default function ChatInterface() {
   const { lang, t, ts } = useI18n();
@@ -429,8 +203,7 @@ export default function ChatInterface() {
     const map = new Map<string, EnvGroup>();
     for (const s of sessions) {
       const key = s.env_key || "general";
-      const title =
-        s.env_title && s.env_title !== "Genel / Serbest" ? s.env_title : "General";
+      const title = normalizeEnvTitle(s.env_title);
       if (!map.has(key)) {
         map.set(key, {
           envKey: key,
@@ -439,7 +212,8 @@ export default function ChatInterface() {
           sessions: [],
         });
       }
-      map.get(key)!.sessions.push(s);
+      const group = map.get(key);
+      if (group) group.sessions.push(s);
     }
     return Array.from(map.values());
   }, [sessions]);
@@ -619,236 +393,33 @@ export default function ChatInterface() {
       .catch(() => {});
   }, []);
 
-  const loadSession = async (sid: string) => {
-    if (isStreaming) detachStream();
-    try {
-      const detail = await getSession(sid);
-      setActiveSessionId(detail.id);
-      setActiveEnvKey(detail.env_key || "general");
-      setActiveEnvTitle(
-        detail.env_title && detail.env_title !== "Genel / Serbest"
-          ? detail.env_title
-          : "General"
-      );
-      setActiveTitle(detail.title);
-      setActiveMemory(detail.character_memory || EMPTY_MEMORY);
-      setLoadedBuild(detail.loaded_build || null);
-      setBuildStageOpen(Boolean(detail.loaded_build));
-      setMobaUrl(detail.loaded_build?.url || "");
-      setActiveVariantIdx(0);
-      setAttachedElements([]);
-      setAttachedImages([]);
-      setImageNotice(null);
-      setMessages(
-        (detail.messages || []).map(toUIMessage)
-      );
-      setVisibleCount(MESSAGE_WINDOW_SIZE);
-    } catch {
-      // Yoksay
-    }
-  };
+  const loadSession = (sid: string) => loadSessionAction(getActionCtx(), sid);
 
-  const handleNewSessionInEnv = async (
-    envKey = "general",
-    envTitle = "General"
-  ) => {
-    if (isStreaming) detachStream();
-    try {
-      const created = await createSession(
-        envKey === "general" ? "New Build Session" : `${envTitle} — New Chat`,
-        undefined,
-        envKey,
-        envTitle
-      );
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setActiveEnvKey(created.env_key || envKey);
-      setActiveEnvTitle(created.env_title || envTitle);
-      setActiveTitle(created.title);
-      setActiveMemory(created.character_memory || EMPTY_MEMORY);
-      setLoadedBuild(created.loaded_build || null);
-      setBuildStageOpen(Boolean(created.loaded_build));
-      setMobaUrl(created.loaded_build?.url || "");
-      setActiveVariantIdx(0);
-      setAttachedElements([]);
-      setAttachedImages([]);
-      setImageNotice(null);
-      setMessages([]);
-      setVisibleCount(MESSAGE_WINDOW_SIZE);
-      setInput("");
-    } catch {
-      setActiveSessionId(null);
-      setMessages([]);
-    }
-  };
+  const handleNewSessionInEnv = (envKey = "general", envTitle = "General") =>
+    createNewSessionInEnvAction(getActionCtx(), envKey, envTitle);
 
-  const handleDeleteSession = async (e: React.MouseEvent, sid: string) => {
+  const handleDeleteSession = (e: React.MouseEvent, sid: string) => {
     e.stopPropagation();
-    try {
-      await deleteSession(sid);
-      const remaining = sessions.filter((s) => s.id !== sid);
-      setSessions(remaining);
-      if (activeSessionId === sid) {
-        if (remaining.length > 0) {
-          await loadSession(remaining[0].id);
-        } else {
-          setActiveSessionId(null);
-          setActiveEnvKey("general");
-          setActiveEnvTitle("General");
-          setActiveTitle("New Build Session");
-          setActiveMemory(EMPTY_MEMORY);
-          setLoadedBuild(null);
-          setMessages([]);
-        }
-      }
-    } catch {
-      // Yoksay
-    }
+    return deleteSessionAction(getActionCtx(), sid);
   };
 
-  const handleSaveMemory = async (newTitle: string, newMemory: CharacterMemory) => {
-    const sid = activeSessionId;
-    if (!sid) {
-      const created = await createSession(newTitle, newMemory, activeEnvKey, activeEnvTitle);
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setActiveTitle(created.title);
-      setActiveMemory(created.character_memory);
-      return;
-    }
-    const updated = await updateSession(sid, {
-      title: newTitle,
-      character_memory: newMemory,
-    });
-    setActiveTitle(updated.title);
-    setActiveMemory(updated.character_memory);
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === updated.id
-          ? {
-              ...s,
-              title: updated.title,
-              character_memory: updated.character_memory,
-              updated_at: updated.updated_at,
-            }
-          : s
-      )
-    );
-  };
+  const handleSaveMemory = (newTitle: string, newMemory: CharacterMemory) =>
+    saveMemoryAction(getActionCtx(), newTitle, newMemory);
 
-  const handleLaunchOverlay = async () => {
-    setOverlayLaunching(true);
-    setMobaError(null);
-    try {
-      const res = await launchInGameOverlay();
-      setOverlayStatus(t(res.already_running ? "nav.overlay_active" : "nav.overlay_launched"));
-      window.setTimeout(() => {
-        setOverlayStatus(null);
-      }, 4000);
-    } catch (err) {
-      setMobaError(errorText("err.overlay_launch", err));
-    } finally {
-      setOverlayLaunching(false);
-    }
-  };
+  const handleLaunchOverlay = () => launchOverlayAction(getActionCtx());
 
   // Discard items equipped from the overlay, the chat or the paste dialog
   const [undoingLocal, setUndoingLocal] = useState(false);
-  const handleUndoLocalChanges = async () => {
-    const sid = activeSessionId;
-    if (!sid || undoingLocal) return;
-    setUndoingLocal(true);
-    setMobaError(null);
-    try {
-      const res = await undoOverlayLocalChanges(sid);
-      if (activeSessionIdRef.current === sid) setLoadedBuild(res.loaded_build);
-    } catch (err) {
-      setMobaError(errorText("err.undo", err));
-    } finally {
-      setUndoingLocal(false);
-    }
-  };
+  const handleUndoLocalChanges = () => undoLocalChangesAction(getActionCtx());
 
-  const handleSyncLocalPoB = async () => {
-    if (mobaLoading) return;
-    const localChanges = loadedBuild?.local_changes?.length ?? 0;
-    if (
-      localChanges > 0 &&
-      !window.confirm(t("local.refresh_confirm", { n: localChanges }))
-    ) {
-      return;
-    }
-    setMobaLoading(true);
-    setMobaError(null);
-    try {
-      const parsed = await syncLocalPoB2Build(activeSessionId);
-      setLoadedBuild(parsed);
-      setBuildStageOpen(true);
-      setActiveVariantIdx(0);
-      setWorkspaceTab("equipment");
-      setAttachedElements([]);
-
-      if (parsed.session) {
-        const s = parsed.session;
-        setActiveSessionId(s.id);
-        setActiveEnvKey(s.env_key || parsed.url);
-        setActiveEnvTitle(s.env_title || parsed.title);
-        setActiveTitle(s.title);
-        setActiveMemory(s.character_memory || EMPTY_MEMORY);
-        setMessages(
-          (s.messages || []).map(toUIMessage)
-        );
-        setSessions((prev) => [s, ...prev.filter((item) => item.id !== s.id)]);
-      }
-    } catch (err) {
-      setMobaError(errorText("err.refresh", err));
-    } finally {
-      setMobaLoading(false);
-    }
-  };
+  const handleSyncLocalPoB = () => syncLocalPoBAction(getActionCtx());
 
   const handleLoadMobalytics = async (e?: React.FormEvent) => {
     e?.preventDefault();
     await importBuild(mobaUrl);
   };
 
-  const importBuild = async (source: string): Promise<boolean> => {
-    const clean = source.trim();
-    if (!clean || mobaLoading) return false;
-    setMobaLoading(true);
-    setMobaError(null);
-    try {
-      const isMobalytics = clean.toLowerCase().includes("mobalytics.gg");
-      const parsed = isMobalytics
-        ? await parseMobalyticsBuild(clean, activeSessionId)
-        : await importPoB2Build(clean, activeSessionId);
-      setLoadedBuild(parsed);
-      setBuildStageOpen(true);
-      setActiveVariantIdx(0);
-      setWorkspaceTab("equipment");
-      setAttachedElements([]);
-
-      // Switch immediately to the new/isolated Environment session returned by backend
-      if (parsed.session) {
-        const s = parsed.session;
-        setActiveSessionId(s.id);
-        setActiveEnvKey(s.env_key || parsed.url);
-        setActiveEnvTitle(s.env_title || parsed.title);
-        setActiveTitle(s.title);
-        setActiveMemory(s.character_memory || EMPTY_MEMORY);
-        setMessages(
-          (s.messages || []).map(toUIMessage)
-        );
-        setSessions((prev) => [s, ...prev.filter((item) => item.id !== s.id)]);
-      }
-      return true;
-    } catch (err) {
-      setMobaError(errorText("err.import", err));
-      return false;
-    } finally {
-      setMobaLoading(false);
-    }
-  };
+  const importBuild = (source: string) => importBuildAction(getActionCtx(), source);
 
   const attachElement = (el: AttachedBuildElement) => {
     setAttachedElements((prev) => {
@@ -942,205 +513,8 @@ export default function ChatInterface() {
   };
 
   // ``onlyElement``: a one-click question about one thing; the draft and its attachments are kept
-  const sendMessage = async (textOverride?: string, onlyElement?: AttachedBuildElement) => {
-    const rawContent = (textOverride ?? input).trim();
-    if (
-      (!rawContent && attachedElements.length === 0 && attachedImages.length === 0) ||
-      isStreaming
-    ) {
-      return;
-    }
-
-    if (!onlyElement && !attachedElements.length && !attachedImages.length && isBuildSource(rawContent)) {
-      if (await importBuild(rawContent)) setInput("");
-      return;
-    }
-
-    const currentImages = onlyElement ? [] : [...attachedImages];
-    const currentAttached = onlyElement ? [onlyElement] : [...attachedElements];
-    const pastedAttached = currentAttached.filter((e) => e.data?.source === "pasted_item");
-    const buildAttached = currentAttached.filter(
-      (e) => e.data?.source !== "pasted_item" && e.data?.source !== "overlay_compare"
-    );
-    const attachedNames = buildAttached.map((e) => `${e.name} (${shownSubtitle(e.subtitle)})`).join(", ");
-
-    let content = rawContent;
-    if (!content) {
-      if (pastedAttached.length > 0 && buildAttached.length === 0) {
-        content =
-          pastedAttached.length >= 2
-            ? t("chat.q_compare_items")
-            : t("chat.q_analyze_item");
-      } else if (buildAttached.length > 0) {
-        content = t("chat.q_why_used", { names: attachedNames });
-      } else if (currentImages.length > 0) {
-        content = t("chat.q_screenshot");
-      }
-    }
-
-    const displayContent =
-      buildAttached.length > 0 && rawContent && pastedAttached.length === 0
-        ? `[${t("chat.selected", { names: attachedNames })}]\n${rawContent}`
-        : content;
-
-    let sid = activeSessionId;
-    if (!sid) {
-      try {
-        const created = await createSession(
-          "New Build Session",
-          undefined,
-          activeEnvKey,
-          activeEnvTitle
-        );
-        sid = created.id;
-        setActiveSessionId(created.id);
-        setActiveTitle(created.title);
-        setActiveMemory(created.character_memory || EMPTY_MEMORY);
-        setSessions((prev) => [created, ...prev]);
-      } catch {
-        sid = null;
-      }
-    }
-
-    const userMsg: UIMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: displayContent,
-      attachedElements: currentAttached.length > 0 ? currentAttached : undefined,
-      images: currentImages.length > 0 ? currentImages : undefined,
-    };
-    const assistantId = crypto.randomUUID();
-    const assistantPlaceholder: UIMessage = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      statuses: [],
-      sources: [],
-      isStreaming: true,
-    };
-
-    const nextHistory = [...messages, userMsg];
-    followChatRef.current = true; // show the answer even when the chat was scrolled up
-    setMessages([...nextHistory, assistantPlaceholder]);
-    if (!onlyElement) {
-      setInput("");
-      setAttachedElements([]);
-      setAttachedImages([]);
-      setImageNotice(null);
-    }
-    setIsStreaming(true);
-
-    const activeVariant =
-      loadedBuild?.variants?.[activeVariantIdx] || loadedBuild?.variants?.[0] || null;
-    const loadedBuildContext =
-      loadedBuild && activeVariant
-        ? {
-            title: loadedBuild.title,
-            url: loadedBuild.url,
-            tags: loadedBuild.tags,
-            guide_notes: loadedBuild.guide_notes,
-            pob_stats: loadedBuild.pob_stats,
-            pob_config: loadedBuild.pob_config,
-            active_variant_title: activeVariant.title,
-            items: activeVariant.items,
-            swap_items: activeVariant.swap_items,
-            skills: activeVariant.skills,
-            passives: activeVariant.passives,
-          }
-        : null;
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    turnIdRef.current = assistantId;
-
-    try {
-      await streamChat(
-        nextHistory.map((m) => ({ role: m.role, content: m.content })),
-        mode,
-        sourcesMode,
-        (event) => {
-          if (event.type === "build_updated") {
-            // The assistant equipped the compared item this turn: show the new build right away
-            if (event.session_id === activeSessionIdRef.current) {
-              setLoadedBuild(event.loaded_build || null);
-              setActiveMemory(event.character_memory || EMPTY_MEMORY);
-            }
-            return;
-          }
-
-          if (event.type === "passive_plan" && sid === activeSessionIdRef.current) {
-            markPlanOnTree(event.plan);
-          }
-
-          if (event.type === "session_updated") {
-            const s = event.session;
-            setActiveTitle(s.title);
-            setActiveMemory(s.character_memory || EMPTY_MEMORY);
-            setSessions((prev) => {
-              const others = prev.filter((item) => item.id !== s.id);
-              return [s, ...others];
-            });
-            return;
-          }
-
-          setMessages((prev) =>
-            prev.map((msg) => {
-              if (msg.id !== assistantId) return msg;
-
-              if (event.type === "status") {
-                const existing = msg.statuses || [];
-                if (existing[existing.length - 1] === event.label) return msg;
-                return { ...msg, statuses: [...existing, event.label] };
-              }
-              if (event.type === "token") {
-                return { ...msg, content: msg.content + event.text };
-              }
-              if (event.type === "comparisons") {
-                return { ...msg, comparisons: event.comparisons };
-              }
-              if (event.type === "passive_plan") {
-                return { ...msg, passivePlan: event.plan };
-              }
-              if (event.type === "citations") {
-                return { ...msg, sources: event.sources };
-              }
-              if (event.type === "done") {
-                return { ...msg, isStreaming: false };
-              }
-              if (event.type === "error") {
-                return { ...msg, isStreaming: false, error: event.message };
-              }
-              return msg;
-            })
-          );
-        },
-        controller.signal,
-        sid,
-        currentAttached,
-        loadedBuildContext,
-        currentImages,
-        assistantId
-      );
-    } catch (err) {
-      if ((err as Error)?.name !== "AbortError") {
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? {
-                  ...msg,
-                  isStreaming: false,
-                  error:
-                    err instanceof Error ? err.message : t("err.server"),
-                }
-              : msg
-          )
-        );
-      }
-    } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
-    }
-  };
+  const sendMessage = (textOverride?: string, onlyElement?: AttachedBuildElement) =>
+    sendMessageAction(getActionCtx(), textOverride, onlyElement);
 
   const handleItemEquipped = (res: OverlayLocalChangeResponse) => {
     if (activeSessionIdRef.current === res.session_id) setLoadedBuild(res.loaded_build);
@@ -1164,71 +538,8 @@ export default function ChatInterface() {
     }
   };
 
-  const attachPastedItemText = (rawItemText: string) => {
-    const chunks = splitPoeItemChunks(rawItemText);
-    if (chunks.length === 0) return;
-
-    const newCards = chunks.map((chunk) => {
-      const preview = quickParseItemPreview(chunk);
-      const cardId = crypto.randomUUID();
-      const subtitleParts = [preview.rarity, preview.base_type !== preview.name ? preview.base_type : preview.item_class].filter(Boolean);
-      const card: AttachedBuildElement = {
-        kind: "item",
-        name: preview.name || preview.base_type || "PoE 2 Item",
-        subtitle: subtitleParts.join(" • ") || "PoE 2 Item",
-        data: {
-          source: "pasted_item",
-          card_id: cardId,
-          raw_text: chunk,
-          parsed: preview,
-          parsing: true,
-        },
-      };
-      return { cardId, chunk, card };
-    });
-
-    setAttachedElements((prev) => [...prev, ...newCards.map((c) => c.card)]);
-    textareaRef.current?.focus();
-
-    for (const { cardId, chunk } of newCards) {
-      parsePoE2Items(chunk)
-        .then((items) => {
-          const parsed = items[0];
-          if (!parsed) return;
-          const subtitleParts = [
-            parsed.rarity,
-            parsed.base_type && parsed.base_type !== parsed.name
-              ? parsed.base_type
-              : parsed.item_class,
-          ].filter(Boolean);
-          setAttachedElements((prev) =>
-            prev.map((el) =>
-              el.data?.card_id === cardId
-                ? {
-                    ...el,
-                    name: parsed.name || parsed.base_type || el.name,
-                    subtitle: subtitleParts.join(" • ") || el.subtitle,
-                    data: {
-                      ...el.data,
-                      parsed,
-                      parsing: false,
-                    },
-                  }
-                : el
-            )
-          );
-        })
-        .catch(() => {
-          setAttachedElements((prev) =>
-            prev.map((el) =>
-              el.data?.card_id === cardId
-                ? { ...el, data: { ...el.data, parsing: false } }
-                : el
-            )
-          );
-        });
-    }
-  };
+  const attachPastedItemText = (rawItemText: string) =>
+    attachPastedItemTextAction(getActionCtx(), rawItemText);
 
   const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
@@ -1404,16 +715,73 @@ export default function ChatInterface() {
   );
 
   const loadedBuildId = /([0-9a-f]{40})\.xml$/.exec(loadedBuild?.pob_xml_path ?? "")?.[1];
+  const restoredPlanSessionRef = useRef<string | null>(null);
   // Opening a chat puts its latest plan back on the tree, as long as it is for the loaded build
   useEffect(() => {
+    if (!activeSessionId) {
+      restoredPlanSessionRef.current = null;
+      return;
+    }
+    if (restoredPlanSessionRef.current === activeSessionId) return;
+    restoredPlanSessionRef.current = activeSessionId;
     const last = messages.findLast((m) => m.passivePlan)?.passivePlan;
     if (last?.build_id && last.build_id === loadedBuildId) showPassivePlan(last);
-    // Only when the chat changes: a plan the user closed stays closed
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSessionId]);
+  }, [activeSessionId, messages, loadedBuildId, showPassivePlan]);
   const planIsStale = Boolean(passivePlan?.build_id) && passivePlan?.build_id !== loadedBuildId;
 
   const activePassiveHighlight = hoveredPassive ?? pinnedPassive;
+
+  function getActionCtx(): ChatActionContext {
+    return {
+      sessions,
+      activeSessionId,
+      activeEnvKey,
+      activeEnvTitle,
+      loadedBuild,
+      activeVariantIdx,
+      messages,
+      input,
+      mode,
+      sourcesMode,
+      isStreaming,
+      mobaLoading,
+      undoingLocal,
+      attachedElements,
+      attachedImages,
+      abortRef,
+      turnIdRef,
+      followChatRef,
+      activeSessionIdRef,
+      textareaRef,
+      setSessions,
+      setActiveSessionId,
+      setActiveEnvKey,
+      setActiveEnvTitle,
+      setActiveTitle,
+      setActiveMemory,
+      setLoadedBuild,
+      setBuildStageOpen,
+      setMobaUrl,
+      setMobaLoading,
+      setMobaError,
+      setOverlayLaunching,
+      setOverlayStatus,
+      setUndoingLocal,
+      setActiveVariantIdx,
+      setWorkspaceTab,
+      setAttachedElements,
+      setAttachedImages,
+      setImageNotice,
+      setMessages,
+      setVisibleCount,
+      setInput,
+      setIsStreaming,
+      detachStream,
+      markPlanOnTree,
+      shownSubtitle,
+      t,
+    };
+  }
 
   return (
     <div className="vaal-bg flex h-screen overflow-hidden">
@@ -2390,7 +1758,8 @@ export default function ChatInterface() {
                       {msg.statuses && msg.statuses.length > 0 && (
                         <div className="mb-2.5 space-y-1">
                           {msg.statuses.map((st, idx) => {
-                            const isLatest = msg.isStreaming && idx === msg.statuses!.length - 1;
+                            const statuses = msg.statuses;
+                            const isLatest = Boolean(msg.isStreaming && statuses && idx === statuses.length - 1);
                             return (
                               <div
                                 key={`${st}-${idx}`}
