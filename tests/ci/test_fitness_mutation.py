@@ -491,7 +491,7 @@ def test_f11_workflow_hash_lockfile_valid_and_tamper(tmp_path: Path, load_script
 
 
 def _assert_f11_lockfile_payload_error(
-    tmp_path: Path, fitness_checks: ModuleType, label: str, payload: str, expected: str
+    tmp_path: Path, fitness_checks: ModuleType, label: str, payload: str, *, expected: str
 ) -> None:
     l_root = tmp_path / f"lock_{label}"
     _write_locked_workflow_repo(l_root, {"ci.yml": _GOOD_WORKFLOW_BYTES})
@@ -532,7 +532,7 @@ def test_f11_workflow_hash_lockfile_dir_and_json_errors(tmp_path: Path, load_scr
         ("bad_key", '{"workflows": {"../evil.yml": "' + "0" * 64 + '"}}', "invalid workflow lockfile key"),
         ("case_dup", json.dumps({"workflows": {".github/workflows/ci.yml": "0" * 64, ".github/workflows/CI.yml": "0" * 64}}), "duplicate case-folded"),
     ]:
-        _assert_f11_lockfile_payload_error(tmp_path, fitness_checks, label, payload, expected)
+        _assert_f11_lockfile_payload_error(tmp_path, fitness_checks, label, payload, expected=expected)
 
 
 def test_f11_workflow_hash_lockfile_symlinks(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
@@ -769,6 +769,7 @@ def _prepare_mutated_snapshot(
     load_script: Callable[[str], ModuleType],
     rel_path: str,
     mutation: str | tuple[str, str],
+    *,
     tamper_keys: tuple[str, ...],
 ) -> tuple[Path, Path]:
     ratchet_mod = load_script("check_diagnostic_ratchet")
@@ -801,7 +802,7 @@ def test_f08_rejects_non_string_allowed_release_prefix(
             "ALLOWED_RELEASE_PREFIXES: tuple[str, ...] = (",
             "ALLOWED_RELEASE_PREFIXES: tuple[object, ...] = (123, ",
         ),
-        (),
+        tamper_keys=(),
     )
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, out
@@ -812,7 +813,7 @@ def test_f08_rejects_non_string_allowed_release_prefix(
 
 
 @pytest.mark.parametrize(
-    "rel_path, snippet, tamper_key",
+    "case",
     [
         ("backend/app/security/http_guard.py", "\n# noqa: BLE001\n", "escape|backend/app/security/http_guard.py|py_suppression"),
         ("backend/app/security/http_guard.py", "\n# ruff: noqa: S603\n", "escape|backend/app/security/http_guard.py|py_suppression"),
@@ -830,11 +831,10 @@ def test_f08_rejects_non_string_allowed_release_prefix(
 def test_f10_tcb_zero_debt_ignores_tampered_baseline(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
-    rel_path: str,
-    snippet: str,
-    tamper_key: str,
+    case: tuple[str, str, str],
 ) -> None:
-    snap, _ = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, (tamper_key,))
+    rel_path, snippet, tamper_key = case
+    snap, _ = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, tamper_keys=(tamper_key,))
     rc, out, _elapsed = _run_fitness(snap)
     assert rc == 1, out
     expected = f"FAIL F10_escape_ceilings: TCB zero-debt escape violated: {tamper_key} 1 > 0"
@@ -842,7 +842,7 @@ def test_f10_tcb_zero_debt_ignores_tampered_baseline(
 
 
 @pytest.mark.parametrize(
-    "case_id, code, expected_hits",
+    "case",
     [
         ("os_posix_spawn", "import os\nos.posix_spawn('/bin/true', ['/bin/true'], {})\n", [(2, "os.posix_spawn")]),
         ("os_posix_spawnp", "import os\nos.posix_spawnp('true', ['true'], {})\n", [(2, "os.posix_spawnp")]),
@@ -895,14 +895,14 @@ def test_f10_tcb_zero_debt_ignores_tampered_baseline(
         ("prune_os_only_environ", "import os\nx = os.environ.get('PATH')\n", []),
         ("importlib_non_exec_mod", "import importlib\nimportlib.import_module('json')\n", []),
     ],
+    ids=lambda c: c[0],
 )
 def test_f03_catches_expanded_exec_bypasses(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
-    case_id: str,
-    code: str,
-    expected_hits: list[tuple[int, str]],
+    case: tuple[str, str, list[tuple[int, str]]],
 ) -> None:
+    case_id, code, expected_hits = case
     fitness_checks = load_script("fitness_checks")
     target = tmp_path / "sample.py"
     target.write_text(code, encoding="utf-8")
@@ -1000,7 +1000,7 @@ def test_zero_debt_ratchet_catches_all_tcb_mutations(
 ) -> None:
     case_id, rel_path, snippet, expected_lines = case
     tamper_keys = tuple(line.split(": ", 1)[0].removeprefix("  TCB_ZERO_DEBT ") for line in expected_lines)
-    snap, baseline_path = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, tamper_keys)
+    snap, baseline_path = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, tamper_keys=tamper_keys)
     ratchet_script = REPO / "scripts" / "check_diagnostic_ratchet.py"
     proc = subprocess.run(
         [sys.executable, str(ratchet_script), "--check", "--root", str(snap), "--baseline", str(baseline_path), "--python", sys.executable],
@@ -1120,7 +1120,7 @@ _LONG_BRANCHING_FUNC = (
 
 
 @pytest.mark.parametrize(
-    "case_id, rel_path, snippet, expected_tokens",
+    "case",
     [
         (
             "past_worker_if_ladder_ccn",
@@ -1153,14 +1153,13 @@ _LONG_BRANCHING_FUNC = (
             ("backend/app/updater.py", "_past_monolithic_updater", "code lines", "ceiling 59"),
         ),
     ],
+    ids=lambda c: c[0],
 )
 def test_f13_catches_real_past_shape_and_signature_mistakes(
     tmp_path: Path,
-    case_id: str,
-    rel_path: str,
-    snippet: str,
-    expected_tokens: tuple[str, ...],
+    case: tuple[str, str, str, tuple[str, ...]],
 ) -> None:
+    case_id, rel_path, snippet, expected_tokens = case
     snap = tmp_path / "snap"
     _copy_repo_light(snap)
     target = snap / rel_path

@@ -557,8 +557,14 @@ def _make_trace_spec(states: list[TraceState], *, check_transitions: bool = True
     return tla, _TRACE_CFG_TEXT
 
 
-def _run_tlc(java_bin: Path, tla_jar: Path, tla_dir: Path, module: str, cfg_path: Path) -> TlcResult:
-    meta_dir = tla_dir / f"meta_{module}"
+@dataclass(frozen=True)
+class _TlcRunTarget:
+    module: str
+    cfg_path: Path
+
+
+def _run_tlc(java_bin: Path, tla_jar: Path, tla_dir: Path, target: _TlcRunTarget) -> TlcResult:
+    meta_dir = tla_dir / f"meta_{target.module}"
     meta_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         [
@@ -572,8 +578,8 @@ def _run_tlc(java_bin: Path, tla_jar: Path, tla_dir: Path, module: str, cfg_path
             "-metadir",
             str(meta_dir),
             "-config",
-            str(cfg_path),
-            module,
+            str(target.cfg_path),
+            target.module,
         ],
         cwd=str(tla_dir),
         capture_output=True,
@@ -882,6 +888,7 @@ def _assert_real_child_outcome(
     spy: _SandboxSpy,
     caught_exc: BaseException | None,
     exc_str: str,
+    *,
     end_state: TraceState,
 ) -> bool:
     if spy.popen_matches != [True]:
@@ -931,7 +938,7 @@ def _record_real_child_case(repo_root: Path, spec: _RealChildSpec) -> tuple[list
         )
         caught_exc, exc_str, end_state = _run_real_child_boot(eng, hooks, patch_env, spec)
 
-    leaked = _assert_real_child_outcome(spec, spy, caught_exc, exc_str, end_state)
+    leaked = _assert_real_child_outcome(spec, spy, caught_exc, exc_str, end_state=end_state)
     _assert_no_lingering_children(spec.name, created_dirs, hooks.spawned_procs)
     return states, exc_str, leaked, end_state.backed_off
 
@@ -1249,6 +1256,7 @@ def _assert_attach_error_result(
     pool: _FakeProcPool,
     closed_jobs: list[int | None],
     end_state: TraceState,
+    *,
     eng: _EnginePublic,
 ) -> bool:
     if spy.popen_matches != [True]:
@@ -1286,7 +1294,7 @@ def _record_attach_job_runtime_error_backoff(repo_root: Path) -> tuple[list[Trac
             end_state = _snapshot(eng, _SnapCtx("stopped", "idle", 0), spy)
             states.append(end_state)
 
-    leaked = _assert_attach_error_result(spy, pool, closed_jobs, end_state, eng)
+    leaked = _assert_attach_error_result(spy, pool, closed_jobs, end_state, eng=eng)
     _assert_clean_temp_dirs(created_dirs, "attach_job_runtime_error_backoff")
     return states, eng.last_error, leaked, end_state.backed_off
 
@@ -1301,6 +1309,7 @@ def _assert_mid_request_retry_result(
     hooks: _FakeLifecycleHooks,
     closed_jobs: list[int | None],
     end_state: TraceState,
+    *,
     created_dirs: list[Path],
 ) -> bool:
     if spy.popen_matches != [True, True]:
@@ -1344,7 +1353,7 @@ def _record_mid_request_crash_retry(repo_root: Path) -> tuple[list[TraceState], 
             end_state = _snapshot(eng, _SnapCtx("stopped", hooks.st.caller_step, hooks.st.spawn_count), spy)
             states.append(end_state)
 
-    leaked = _assert_mid_request_retry_result(spy, hooks, closed_jobs, end_state, created_dirs)
+    leaked = _assert_mid_request_retry_result(spy, hooks, closed_jobs, end_state, created_dirs=created_dirs)
     return states, eng.last_error, leaked, end_state.backed_off
 
 
@@ -1385,7 +1394,7 @@ def _check_trace(java_bin: Path, tla_jar: Path, tla_dir: Path, case: _TraceCase)
     (tla_dir / "TraceCheck.tla").write_text(tla_txt, encoding="utf-8")
     cfg_path = tla_dir / "TraceCheck.cfg"
     cfg_path.write_text(cfg_txt, encoding="utf-8")
-    res = _run_tlc(java_bin, tla_jar, tla_dir, "TraceCheck", cfg_path)
+    res = _run_tlc(java_bin, tla_jar, tla_dir, _TlcRunTarget("TraceCheck", cfg_path))
     meta_dir = tla_dir / "meta_TraceCheck"
     if meta_dir.exists():
         shutil.rmtree(meta_dir)
@@ -1502,7 +1511,7 @@ def run_verification(repo_root: Path, tla_jar: Path, java_bin: Path) -> Verifica
         cfg_copy = tla_dir / f"{EXPECTED_MODULE}.cfg"
         cfg_copy.write_text(cfg_text, encoding="utf-8")
 
-        model_res = _run_tlc(java_bin, tla_jar, tla_dir, EXPECTED_MODULE, cfg_copy)
+        model_res = _run_tlc(java_bin, tla_jar, tla_dir, _TlcRunTarget(EXPECTED_MODULE, cfg_copy))
         if not model_res.passed:
             raise RuntimeError(f"TLC model check failed rc={model_res.rc}: {model_res.summary}")
 

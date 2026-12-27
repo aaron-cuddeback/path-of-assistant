@@ -264,7 +264,7 @@ def _atomic_write_data_file(root: Path, rel: str, src_bytes: bytes) -> Path:
         if sys.platform != "win32":
             os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, dest)
-    except BaseException:
+    except (OSError, ValueError, TypeError, KeyboardInterrupt, SystemExit):
         tmp_path.unlink(missing_ok=True)
         raise
     return dest

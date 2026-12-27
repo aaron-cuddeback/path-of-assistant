@@ -78,6 +78,38 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
         _stop_child(proc)
 
 
+def _read_rpc_response(stdout: object, mid: int) -> dict:
+    assert isinstance(stdout, object) and hasattr(stdout, "readline")
+    while True:
+        ln = stdout.readline()
+        if not ln:
+            raise RuntimeError("EOF from stdio MCP server")
+        data = json.loads(ln)
+        if data.get("id") == mid:
+            return data
+
+
+def _mcp_rpc(
+    proc: subprocess.Popen[str],
+    mid: int | None,
+    method: str,
+    *,
+    params: dict | None = None,
+) -> dict | None:
+    msg: dict = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        msg["id"] = mid
+    if params is not None:
+        msg["params"] = params
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    if mid is None:
+        return None
+    return _read_rpc_response(proc.stdout, mid)
+
+
 def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[dict]]:
     tmp = Path(tempfile.mkdtemp(prefix="poa_mcp_char_"))
     proc = subprocess.Popen(
@@ -89,35 +121,20 @@ def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[d
         stderr=subprocess.PIPE,
         text=True,
     )
-
-    def rpc(mid: int | None, method: str, params: dict | None = None) -> dict | None:
-        msg: dict = {"jsonrpc": "2.0", "method": method}
-        if mid is not None:
-            msg["id"] = mid
-        if params is not None:
-            msg["params"] = params
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(msg) + "\n")
-        proc.stdin.flush()
-        if mid is None:
-            return None
-        while True:
-            ln = proc.stdout.readline()
-            if not ln:
-                raise RuntimeError("EOF from stdio MCP server")
-            data = json.loads(ln)
-            if data.get("id") == mid:
-                return data
-
     try:
-        rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "char", "version": "1.0"}})
-        rpc(None, "notifications/initialized")
-        tools_resp = rpc(2, "tools/list")
+        _mcp_rpc(
+            proc,
+            1,
+            "initialize",
+            params={"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "char", "version": "1.0"}},
+        )
+        _mcp_rpc(proc, None, "notifications/initialized")
+        tools_resp = _mcp_rpc(proc, 2, "tools/list")
         assert tools_resp is not None
         tool_names = sorted(t["name"] for t in tools_resp["result"]["tools"])
         results = []
         for idx, (name, args) in enumerate(calls, 3):
-            r = rpc(idx, "tools/call", {"name": name, "arguments": args})
+            r = _mcp_rpc(proc, idx, "tools/call", params={"name": name, "arguments": args})
             assert r is not None
             results.append(r["result"])
         return tool_names, results

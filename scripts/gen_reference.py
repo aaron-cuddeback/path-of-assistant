@@ -274,6 +274,7 @@ def _append_security_sections(
     lines: list[str],
     native_rows: list[tuple[str, list[str]]],
     domain_rows: list[tuple[str, str, list[str]]],
+    *,
     excluded: list[str],
     protected: list[str],
 ) -> None:
@@ -318,8 +319,8 @@ def generate_markdown(root: Path) -> str:
         lines,
         _collect_native_hooks(root, tracked, raw_map),
         _collect_domains(root, tracked, raw_map),
-        excluded,
-        protected,
+        excluded=excluded,
+        protected=protected,
     )
     return "\n".join(lines)
 
