@@ -983,9 +983,14 @@ def _require_chat_session(session_id: str | None, store: _StorePort) -> JsonDict
     return session
 
 
-def _chat_compare_cb(session_id: str | None, session: JsonDict | None, compare_fn: Callable[..., object], judge_fn: Callable[..., object]) -> Callable[..., object]:
+def _chat_compare_cb(
+    session_id: str | None,
+    session: JsonDict | None,
+    compare_fn: Callable[[str, list[str]], Awaitable[list[JsonDict]]],
+    judge_fn: Callable[[list[str]], Awaitable[list[JsonDict]]],
+) -> Callable[[list[str]], Awaitable[list[JsonDict]]]:
     if session_id and session and session.get("loaded_build"):
-        def _compare_cb(texts: list[str]) -> object:
+        def _compare_cb(texts: list[str]) -> Awaitable[list[JsonDict]]:
             return compare_fn(session_id, texts)
 
         return _compare_cb
@@ -1006,9 +1011,16 @@ async def prepare_chat_turn(
     store: _StorePort,
     enrich_fn: Callable[[JsonDict | None], Awaitable[JsonDict | None]],
     chat_build_fn: Callable[[JsonDict | None, JsonDict | None], JsonDict | None],
-    compare_fn: Callable[..., object],
-    judge_fn: Callable[..., object],
-) -> tuple[JsonDict | None, str | None, Callable[..., object], object, object, str]:
+    compare_fn: Callable[[str, list[str]], Awaitable[list[JsonDict]]],
+    judge_fn: Callable[[list[str]], Awaitable[list[JsonDict]]],
+) -> tuple[
+    JsonDict | None,
+    str | None,
+    Callable[[list[str]], Awaitable[list[JsonDict]]],
+    dict[str, dict[str, object]],
+    list[dict[str, object]],
+    str,
+]:
     session = _require_chat_session(session_id, store)
     chat_build = await enrich_fn(chat_build_fn(loaded_build, session))
     compare_items = _chat_compare_cb(session_id, session, compare_fn, judge_fn)

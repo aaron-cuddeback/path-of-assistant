@@ -24,7 +24,7 @@ def respec_for_session(session_id: str, options: dict[str, Any], api_base: str |
 def stored_build_xml(build: str) -> str | dict[str, Any]:
     """The XML of a stored build, or the answer that says why there is none.
 
-    ``build`` is the ``pob_xml_path`` of an imported build or just its 40-character file name.
+    ``build`` is the ``pob_xml_path`` of an imported build or just its 40- or 64-character hex file name.
     """
     build_id = PurePosixPath(build.strip().replace("\\", "/")).stem.lower()
     if not BUILD_ID_RE.match(build_id):

@@ -531,6 +531,17 @@ def test_build_release_win32_and_wait_lock(
         pass
     assert calls == [(1, 1), (2, 1)]
 
+    calls.clear()
+    empty_lock = tmp_path / "win_race.lock"
+
+    def _raise_perm(_fd: int, _data: bytes) -> int:
+        raise PermissionError(errno.EACCES, "locked by peer")
+
+    monkeypatch.setattr(br.os, "write", _raise_perm)
+    with br._exclusive_file_lock(empty_lock, timeout_s=0.1):
+        pass
+    assert calls == [(1, 1), (2, 1)]
+
 
 def test_build_release_cli_platforms(
     tmp_path: Path,

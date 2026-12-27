@@ -148,7 +148,12 @@ GEMS = [
 
 def test_supports_follow_pob2s_type_rules(monkeypatch):
     monkeypatch.setattr(pob_gems, "load_gems", lambda: GEMS)
-    names = lambda **kw: [g["name"] for g in pob_gems.search_gems(**kw)["gems"]]  # noqa: E731
+
+    def names(**kw: object) -> list[object]:
+        gems = pob_gems.search_gems(**kw)["gems"]
+        assert isinstance(gems, list)
+        return [g["name"] for g in gems]
+
     assert names(for_skill="lightning arrow") == ["Rapid Attacks I", "Either", "Not Spells"]
     assert names(for_skill="Spark") == ["Either", "No Attacks"]
     assert names(query="attack speed", kind="support") == ["Rapid Attacks I"]
@@ -162,7 +167,12 @@ def test_a_skill_from_a_weapon_or_item_takes_supports_but_is_no_gem_to_find(monk
     same_name = {"name": "Spark", "support": False, "types": ["Attack"], "from_item": True}
     item_support = {"name": "Of An Item", "support": True, "require": [], "from_item": True}
     monkeypatch.setattr(pob_gems, "load_gems", lambda: [bow_shot, same_name, item_support, *GEMS])
-    names = lambda **kw: [g["name"] for g in pob_gems.search_gems(**kw)["gems"]]  # noqa: E731
+
+    def names(**kw: object) -> list[object]:
+        gems = pob_gems.search_gems(**kw)["gems"]
+        assert isinstance(gems, list)
+        return [g["name"] for g in gems]
+
     assert names(for_skill="Bow Shot") == ["Rapid Attacks I", "Either", "Not Spells"]
     assert names(for_skill="Spark") == ["Either", "No Attacks"]  # the gem, not the item's skill
     assert names(name="Bow Shot") == names(name="Of An Item") == []
@@ -172,7 +182,12 @@ def test_a_skill_from_the_passive_tree_takes_supports_but_is_no_gem_to_find(monk
     tree_skill = {"name": "Time Stop", "support": False, "types": ["Spell", "Projectile"], "from_tree": True}
     same_name = {"name": "Spark", "support": False, "types": ["Attack"], "from_tree": True}
     monkeypatch.setattr(pob_gems, "load_gems", lambda: [tree_skill, same_name, *GEMS])
-    names = lambda **kw: [g["name"] for g in pob_gems.search_gems(**kw)["gems"]]  # noqa: E731
+
+    def names(**kw: object) -> list[object]:
+        gems = pob_gems.search_gems(**kw)["gems"]
+        assert isinstance(gems, list)
+        return [g["name"] for g in gems]
+
     assert names(for_skill="Time Stop") == ["Either", "No Attacks"]
     assert names(for_skill="Spark") == ["Either", "No Attacks"]  # the gem, not the tree's skill
     assert names(name="Time Stop") == []
