@@ -8,18 +8,32 @@ Based on the Item Analyzer contributed by homiz400-tech (pull request 14).
 from __future__ import annotations
 
 import re
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
+from app._advice_types import as_dict as _as_dict
+from app._advice_types import as_dict_list as _as_dict_list
+from app._advice_types import as_float as _as_float
+from app._advice_types import as_int as _as_int
+from app._advice_types import as_str_list as _as_str_list
+from app._advice_types import is_obj_mapping as _is_obj_mapping
+from app._advice_types import opt_float as _opt_float
+from app._advice_types import opt_int as _opt_int
 from app.item_compare import POB_TO_PAPERDOLL_ALL_SETS
+
+TryMods = Callable[[str, list[list[str]]], Sequence[Mapping[str, object] | None] | None]
+ModFamilyKey = tuple[str, str, tuple[str, ...]]
 
 _NUMBER = r"\d+(?:\.\d+)?"
 RANGE = re.compile(rf"(-?)\((-?{_NUMBER})-(-?{_NUMBER})\)")
 _VALUE = re.compile(rf"-?\(-?{_NUMBER}--?{_NUMBER}\)|-?{_NUMBER}")
 
 # Most prefixes + suffixes a finished item can have: flasks and charms are magic at best
-_MAX_MODS = {"Flask": 2, "Charm": 2}
+_MAX_MODS: dict[str, int] = {"Flask": 2, "Charm": 2}
 # PoB2 does not count flasks and charms as always on, so it cannot tell what their mods give
 SKIP_TYPES = frozenset(_MAX_MODS)
+_UNIQUE_RARITIES = frozenset({"UNIQUE", "RELIC"})
+_STRONG_RATINGS = frozenset({"Excellent", "Good"})
 _DEFAULT_MAX_MODS = 6
 # How many good mods make a full score: few items found while levelling have more than 4, so the
 # bar starts there and rises to a finished item by the endgame
@@ -30,60 +44,153 @@ _ENDGAME_FROM = 80
 _UNMEASURED_WEIGHT = 0.25
 # A mod whose tier PoB2's data cannot tell (crafted, or two mods added together) counts as average
 _UNKNOWN_QUALITY = 0.5
-_RATINGS = ((0.7, "Excellent"), (0.5, "Good"), (0.33, "OK"), (0.17, "Weak"), (0.0, "Very weak"))
+_RATINGS: tuple[tuple[float, str], ...] = (
+    (0.7, "Excellent"),
+    (0.5, "Good"),
+    (0.33, "OK"),
+    (0.17, "Weak"),
+    (0.0, "Very weak"),
+)
 
 # (stat, label, decimals, suffix); DPS is added separately because its stat depends on the build
-_IMPACT_STATS = (
-    ("TotalEHP", "Effective HP", 0, ""), ("Life", "Life", 0, ""), ("EnergyShield", "Energy Shield", 0, ""),
-    ("Mana", "Mana", 0, ""), ("Spirit", "Spirit", 0, ""), ("Armour", "Armour", 0, ""),
-    ("Evasion", "Evasion", 0, ""), ("FireResist", "Fire res", 0, "%"), ("ColdResist", "Cold res", 0, "%"),
-    ("LightningResist", "Lightning res", 0, "%"), ("ChaosResist", "Chaos res", 0, "%"),
-    ("LifeRegen", "Life regen/s", 1, ""), ("ManaRegen", "Mana regen/s", 1, ""),
+_IMPACT_STATS: tuple[tuple[str, str, int, str], ...] = (
+    ("TotalEHP", "Effective HP", 0, ""),
+    ("Life", "Life", 0, ""),
+    ("EnergyShield", "Energy Shield", 0, ""),
+    ("Mana", "Mana", 0, ""),
+    ("Spirit", "Spirit", 0, ""),
+    ("Armour", "Armour", 0, ""),
+    ("Evasion", "Evasion", 0, ""),
+    ("FireResist", "Fire res", 0, "%"),
+    ("ColdResist", "Cold res", 0, "%"),
+    ("LightningResist", "Lightning res", 0, "%"),
+    ("ChaosResist", "Chaos res", 0, "%"),
+    ("LifeRegen", "Life regen/s", 1, ""),
+    ("ManaRegen", "Mana regen/s", 1, ""),
 )
+
+
+@dataclass(frozen=True)
+class _RateContext:
+    base: Mapping[str, object]
+    level: int
+    dps_stat: str
+    try_mods: TryMods | None
 
 
 def _signature(line: str) -> str:
     return re.sub(r"\s+", " ", _VALUE.sub("#", line.replace(",", ""))).strip().lower()
 
 
+def _roll_bounds(part: str) -> tuple[float, float]:
+    roll = RANGE.fullmatch(part)
+    if not roll:
+        exact = float(part)
+        return (exact, exact)
+    sign = -1.0 if roll[1] else 1.0
+    a, b = sign * float(roll[2]), sign * float(roll[3])
+    return (a, b) if a <= b else (b, a)
+
+
 def _fits(line: str, template: str) -> bool:
     """True when ``line`` is ``template`` with every roll inside its range."""
     if _signature(line) != _signature(template):
         return False
-    for value, part in zip(_VALUE.findall(line.replace(",", "")), _VALUE.findall(template)):
-        roll = RANGE.fullmatch(part)
-        if roll:
-            sign = -1 if roll[1] else 1
-            low, high = sorted((sign * float(roll[2]), sign * float(roll[3])))
-        else:
-            low = high = float(part)
+    values = _VALUE.findall(line.replace(",", ""))
+    parts = _VALUE.findall(template)
+    for value, part in zip(values, parts, strict=False):
+        low, high = _roll_bounds(part)
         if not low <= float(value) <= high:
             return False
     return True
 
 
-def required_level(mod: dict[str, Any]) -> int:
+def required_level(mod: Mapping[str, object]) -> int:
     """Character level needed to wear an item with this mod: 80% of the mod's level, as in PoB2."""
-    return int(mod.get("level") or 0) * 4 // 5
+    return _as_int(mod.get("level")) * 4 // 5
 
 
-def mod_families(mods: list[dict[str, Any]]) -> dict[tuple, list[dict[str, Any]]]:
+def _family(mod: Mapping[str, object]) -> ModFamilyKey:
+    lines = _as_str_list(mod.get("lines"))
+    group = mod.get("group")
+    group_key = "" if group is None else str(group)
+    return (str(mod.get("type") or ""), group_key, tuple(_signature(t) for t in lines))
+
+
+def mod_families(mods: Sequence[Mapping[str, object]]) -> dict[ModFamilyKey, list[dict[str, object]]]:
     """The tiers of each mod: same prefix/suffix, group and text."""
-    families: dict[tuple, list[dict[str, Any]]] = {}
+    families: dict[ModFamilyKey, list[dict[str, object]]] = {}
     for mod in mods:
-        families.setdefault(_family(mod), []).append(mod)
+        entry = dict(mod)
+        families.setdefault(_family(entry), []).append(entry)
     return families
 
 
-def _family(mod: dict[str, Any]) -> tuple:
-    return (mod["type"], mod.get("group"), tuple(_signature(t) for t in mod["lines"]))
+def best_first(family: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    return sorted((dict(m) for m in family), key=lambda m: -_as_int(m.get("level")))
 
 
-def best_first(family: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(family, key=lambda m: -(m.get("level") or 0))
+def _take_mod_lines(mod_lines: list[str], left: list[str]) -> list[str] | None:
+    taken: list[str] = []
+    for template in mod_lines:
+        hit = next((ln for ln in left if ln not in taken and _fits(ln, template)), None)
+        if hit is None:
+            return None
+        taken.append(hit)
+    return taken
 
 
-def match_mods(lines: list[str], mods: list[dict[str, Any]], level: int) -> list[dict[str, Any]]:
+def _build_matched_entry(
+    mod: Mapping[str, object],
+    taken: list[str],
+    family: Sequence[Mapping[str, object]],
+    level: int,
+) -> dict[str, object]:
+    levels = sorted({_as_int(m.get("level")) for m in family}, reverse=True)
+    mod_level = _as_int(mod.get("level"))
+    wearable = {_as_int(m.get("level")) for m in family if required_level(m) <= level}
+    reachable = [lv for lv in levels if lv in wearable or lv <= mod_level]
+    return {
+        "type": mod.get("type"),
+        "affix": str(mod.get("affix") or ""),
+        "lines": taken,
+        "tier": levels.index(mod_level) + 1,
+        "tiers": len(levels),
+        "best_tier": levels.index(reachable[0]) + 1,
+        "quality": round(1 - reachable.index(mod_level) / len(reachable), 3),
+    }
+
+
+def _unmatched_entry(line: str) -> dict[str, object]:
+    return {
+        "type": None,
+        "affix": "",
+        "lines": [line],
+        "tier": None,
+        "tiers": None,
+        "best_tier": None,
+        "quality": None,
+    }
+
+
+def _mod_sort_key(mod: Mapping[str, object]) -> tuple[int, int, str]:
+    lines = _as_str_list(mod.get("lines"))
+    return (-len(lines), -_as_int(mod.get("level")), str(mod.get("id")))
+
+
+def _match_one(
+    mod: Mapping[str, object],
+    left: list[str],
+    used_groups: set[object],
+) -> list[str] | None:
+    mod_lines = _as_str_list(mod.get("lines"))
+    group = mod.get("group")
+    if not mod_lines or group in used_groups:
+        return None
+    return _take_mod_lines(mod_lines, left)
+
+
+def match_mods(lines: list[str], mods: Sequence[Mapping[str, object]], level: int) -> list[dict[str, object]]:
     """Find the prefix/suffix and tier of each explicit line.
 
     Tier 1 is the best tier of that mod on this base. ``best_tier`` is the best one a character of
@@ -91,58 +198,61 @@ def match_mods(lines: list[str], mods: list[dict[str, Any]], level: int) -> list
     """
     families = mod_families(mods)
     left = list(lines)
-    found: list[tuple[int, dict[str, Any]]] = []
-    used_groups: set[Any] = set()
-    ordered = sorted(mods, key=lambda m: (-len(m["lines"]), -(m.get("level") or 0), str(m.get("id"))))
-    for mod in ordered:
-        if not mod["lines"] or mod.get("group") in used_groups:
+    found: list[tuple[int, dict[str, object]]] = []
+    used_groups: set[object] = set()
+    for mod in sorted(mods, key=_mod_sort_key):
+        taken = _match_one(mod, left, used_groups)
+        if taken is None:
             continue
-        taken: list[str] = []
-        for template in mod["lines"]:
-            hit = next((ln for ln in left if ln not in taken and _fits(ln, template)), None)
-            if hit is None:
-                break
-            taken.append(hit)
-        else:
-            family = families[_family(mod)]
-            levels = sorted({m.get("level") or 0 for m in family}, reverse=True)
-            mod_level = mod.get("level") or 0
-            wearable = {m.get("level") or 0 for m in family if required_level(m) <= level}
-            reachable = [lv for lv in levels if lv in wearable or lv <= mod_level]
-            found.append((lines.index(taken[0]), {
-                "type": mod["type"], "affix": mod.get("affix") or "", "lines": taken,
-                "tier": levels.index(mod_level) + 1, "tiers": len(levels),
-                "best_tier": levels.index(reachable[0]) + 1,
-                "quality": round(1 - reachable.index(mod_level) / len(reachable), 3),
-            }))
-            used_groups.add(mod.get("group"))
-            for line in taken:
-                left.remove(line)
+        entry = _build_matched_entry(mod, taken, families[_family(mod)], level)
+        found.append((lines.index(taken[0]), entry))
+        used_groups.add(mod.get("group"))
+        for line in taken:
+            left.remove(line)
     for line in left:
-        found.append((lines.index(line), {
-            "type": None, "affix": "", "lines": [line], "tier": None, "tiers": None,
-            "best_tier": None, "quality": None,
-        }))
-    return [entry for _, entry in sorted(found, key=lambda f: f[0])]
+        found.append((lines.index(line), _unmatched_entry(line)))
+    return [entry for _, entry in sorted(found, key=lambda pair: pair[0])]
 
 
-def removal_impact(base: dict[str, Any], without: dict[str, Any] | None, dps_stat: str) -> list[dict[str, str]] | None:
+def _stat_diff(base: Mapping[str, object], without: Mapping[str, object], key: str) -> float:
+    return _as_float(without.get(key)) - _as_float(base.get(key))
+
+
+def _append_dps_impact(
+    out: list[dict[str, str]],
+    base: Mapping[str, object],
+    without: Mapping[str, object],
+    dps_stat: str,
+) -> None:
+    dps_before = _as_float(base.get(dps_stat))
+    delta = _stat_diff(base, without, dps_stat)
+    if dps_before and abs(delta) / dps_before >= 0.0005:
+        out.append({"label": "DPS", "text": f"{delta / dps_before * 100:+.1f}%"})
+
+
+def _append_stat_impacts(
+    out: list[dict[str, str]],
+    base: Mapping[str, object],
+    without: Mapping[str, object],
+) -> None:
+    for key, label, decimals, suffix in _IMPACT_STATS:
+        diff = round(_stat_diff(base, without, key), decimals)
+        if diff:
+            out.append({"label": label, "text": f"{diff:+,.{decimals}f}{suffix}"})
+
+
+def removal_impact(
+    base: Mapping[str, object],
+    without: Mapping[str, object] | None,
+    dps_stat: str,
+) -> list[dict[str, str]] | None:
     """What the character loses (or gains) without the item; None when PoB2 could not calculate it."""
     if not without:
         return None
-
-    def change(key: str) -> float:
-        return float(without.get(key) or 0) - float(base.get(key) or 0)
-
     out: list[dict[str, str]] = []
-    dps_before = float(base.get(dps_stat) or 0)
-    if dps_before and abs(change(dps_stat)) / dps_before >= 0.0005:
-        out.append({"label": "DPS", "text": f"{change(dps_stat) / dps_before * 100:+.1f}%"})
-    for key, label, decimals, suffix in _IMPACT_STATS:
-        diff = round(change(key), decimals)
-        if diff:
-            out.append({"label": label, "text": f"{diff:+,.{decimals}f}{suffix}"})
-    speed = round(change("MovementSpeedMod") * 100)
+    _append_dps_impact(out, base, without, dps_stat)
+    _append_stat_impacts(out, base, without)
+    speed = round(_stat_diff(base, without, "MovementSpeedMod") * 100)
     if speed:
         out.append({"label": "Move speed", "text": f"{speed:+d}%"})
     return out
@@ -156,32 +266,39 @@ def expected_mods(item_type: str, level: int) -> float:
     return _LEVELING_MODS + (_DEFAULT_MAX_MODS - _LEVELING_MODS) * min(1.0, max(0.0, progress))
 
 
-def _mod_score(mod: dict[str, Any]) -> float:
-    quality = _UNKNOWN_QUALITY if mod["quality"] is None else mod["quality"]
-    return quality if mod.get("used", True) else quality * _UNMEASURED_WEIGHT
+def _mod_score(mod: Mapping[str, object]) -> float:
+    quality_opt = _opt_float(mod.get("quality"))
+    quality = _UNKNOWN_QUALITY if quality_opt is None else quality_opt
+    used = mod.get("used", True)
+    return quality if bool(used) else quality * _UNMEASURED_WEIGHT
 
 
-def _mark_unused_mods(
-    mods: list[dict[str, Any]], lines: list[str], slot: str, base: dict[str, Any], dps_stat: str, try_mods: Any
-) -> None:
+def _build_removal_variants(lines: list[str], mods: Sequence[Mapping[str, object]]) -> list[list[str]]:
+    variants: list[list[str]] = [lines]
+    for mod in mods:
+        mod_lines = frozenset(_as_str_list(mod.get("lines")))
+        variants.append([ln for ln in lines if ln not in mod_lines])
+    return variants
+
+
+def _mark_unused_mods(mods: list[dict[str, object]], lines: list[str], slot: str, ctx: _RateContext) -> None:
     """Set ``used`` to False on each mod whose removal changes nothing PoB2 tracks."""
-    variants = [lines] + [[ln for ln in lines if ln not in m["lines"]] for m in mods]
-    results = try_mods(slot, variants) if try_mods and mods else None
-    # Only trust the rebuilt item when it gives the same character as the real one
-    if not results or not results[0] or removal_impact(base, results[0], dps_stat):
+    if not ctx.try_mods or not mods:
         return
-    for mod, without in zip(mods, results[1:]):
-        mod["used"] = removal_impact(base, without, dps_stat) != []
+    results = ctx.try_mods(slot, _build_removal_variants(lines, mods))
+    # Only trust the rebuilt item when it gives the same character as the real one
+    if not results or not results[0] or removal_impact(ctx.base, results[0], ctx.dps_stat):
+        return
+    for mod, without in zip(mods, results[1:], strict=False):
+        mod["used"] = removal_impact(ctx.base, without, ctx.dps_stat) != []
 
 
-def rate_item(
-    entry: dict[str, Any], base: dict[str, Any], level: int, dps_stat: str, try_mods: Any = None
-) -> dict[str, Any]:
-    impact = removal_impact(base, entry.get("without"), dps_stat)
+def _base_item_result(entry: Mapping[str, object], impact: list[dict[str, str]] | None) -> dict[str, object]:
+    pob_slot = entry.get("slot")
     rarity = str(entry.get("rarity") or "").upper()
-    result: dict[str, Any] = {
-        "slot": POB_TO_PAPERDOLL_ALL_SETS.get(str(entry.get("slot"))),
-        "pob_slot": entry.get("slot"),
+    return {
+        "slot": POB_TO_PAPERDOLL_ALL_SETS.get(str(pob_slot)),
+        "pob_slot": pob_slot,
         "name": entry.get("name") or "",
         "rarity": rarity,
         "rating": None,
@@ -189,48 +306,91 @@ def rate_item(
         "mods": [],
         "impact": impact,
     }
-    if rarity in ("UNIQUE", "RELIC"):
-        result["reasons"] = ["Uniques have fixed mods, so there are no tiers to rate. Judge it by what removing it costs."]
-        return result
 
-    # PoB2 hands empty Lua tables over as [] or {}
-    lines = list(entry.get("explicits") or [])
-    mods = match_mods(lines, list(entry.get("mods") or []), level)
-    if str(entry.get("type")) not in SKIP_TYPES:
-        _mark_unused_mods(mods, lines, str(entry.get("slot")), base, dps_stat, try_mods)
-    result["mods"] = mods
-    limit = _MAX_MODS.get(str(entry.get("type")), _DEFAULT_MAX_MODS)
-    score = min(1.0, sum(map(_mod_score, mods)) / expected_mods(str(entry.get("type")), level))
-    rating = next(name for floor, name in _RATINGS if score >= floor)
 
+def _weakest_mod_reason(mods: Sequence[Mapping[str, object]]) -> str | None:
+    known = [m for m in mods if bool(m.get("used", True)) and _opt_float(m.get("quality")) is not None]
+    if not known:
+        return None
+    weakest = min(known, key=lambda m: _as_float(m.get("quality")))
+    tier = _opt_int(weakest.get("tier")) or 0
+    best_tier = _opt_int(weakest.get("best_tier")) or 0
+    if tier > best_tier:
+        first_line = _as_str_list(weakest.get("lines"))[0]
+        return f"Weakest roll: {first_line} (T{tier}, T{best_tier} can be worn at your level)"
+    return "Every mod with a known tier is the best one you can wear at your level"
+
+
+def _build_reasons(
+    mods: Sequence[Mapping[str, object]],
+    limit: int,
+    impact: list[dict[str, str]] | None,
+    item_type: str,
+) -> list[str]:
     reasons = [f"{min(len(mods), limit)} of {limit} possible mods"]
-    unused = sum(not m.get("used", True) for m in mods)
+    unused = sum(not bool(m.get("used", True)) for m in mods)
     if unused:
         reasons.append(f"{unused} of them change no DPS, defence or resistance in PoB2, so they count for little")
-    known = [m for m in mods if m.get("used", True) and m["quality"] is not None]
-    if known:
-        weakest = min(known, key=lambda m: m["quality"])
-        if weakest["tier"] > weakest["best_tier"]:
-            reasons.append(
-                f"Weakest roll: {weakest['lines'][0]} (T{weakest['tier']}, T{weakest['best_tier']} can be worn at your level)"
-            )
-        else:
-            reasons.append("Every mod with a known tier is the best one you can wear at your level")
-    if impact == [] and str(entry.get("type")) not in SKIP_TYPES:
+    weakest_reason = _weakest_mod_reason(mods)
+    if weakest_reason:
+        reasons.append(weakest_reason)
+    if impact == [] and item_type not in SKIP_TYPES:
         reasons.append("PoB2 sees no change to DPS, defences or resistances without it")
-        if rating in ("Excellent", "Good"):
-            rating = "OK"
-    result.update(rating=rating, reasons=reasons)
+    return reasons
+
+
+def _compute_rating(
+    mods: Sequence[Mapping[str, object]],
+    item_type: str,
+    level: int,
+    impact: list[dict[str, str]] | None,
+) -> str:
+    score = min(1.0, sum(map(_mod_score, mods)) / expected_mods(item_type, level))
+    rating = next(name for floor, name in _RATINGS if score >= floor)
+    if impact == [] and item_type not in SKIP_TYPES and rating in _STRONG_RATINGS:
+        return "OK"
+    return rating
+
+
+def _rate_item_with_ctx(entry: Mapping[str, object], ctx: _RateContext) -> dict[str, object]:
+    without_raw = entry.get("without")
+    without = _as_dict(without_raw) if _is_obj_mapping(without_raw) else None
+    impact = removal_impact(ctx.base, without, ctx.dps_stat)
+    result = _base_item_result(entry, impact)
+    if result["rarity"] in _UNIQUE_RARITIES:
+        result["reasons"] = [
+            "Uniques have fixed mods, so there are no tiers to rate. Judge it by what removing it costs."
+        ]
+        return result
+
+    lines = _as_str_list(entry.get("explicits"))
+    item_type = str(entry.get("type"))
+    mods = match_mods(lines, _as_dict_list(entry.get("mods")), ctx.level)
+    if item_type not in SKIP_TYPES:
+        _mark_unused_mods(mods, lines, str(entry.get("slot")), ctx)
+    result["mods"] = mods
+    result["rating"] = _compute_rating(mods, item_type, ctx.level, impact)
+    result["reasons"] = _build_reasons(mods, _MAX_MODS.get(item_type, _DEFAULT_MAX_MODS), impact, item_type)
     return result
 
 
-def rate_equipped_items(audit: dict[str, Any], try_mods: Any = None) -> dict[str, Any]:
+def rate_item(
+    entry: Mapping[str, object],
+    base: Mapping[str, object],
+    level: int,
+    dps_stat: str,
+    try_mods: TryMods | None = None,
+) -> dict[str, object]:
+    return _rate_item_with_ctx(entry, _RateContext(base=base, level=level, dps_stat=dps_stat, try_mods=try_mods))
+
+
+def rate_equipped_items(audit: Mapping[str, object], try_mods: TryMods | None = None) -> dict[str, object]:
     """Turn a ``pob_engine.audit_items`` result into one rating per paperdoll slot.
 
     ``try_mods(slot, variants)`` lets PoB2 tell which mods do nothing for this build.
     """
-    base = audit.get("base") or {}
-    level = int(audit.get("level") or 1)
+    base = _as_dict(audit.get("base"))
+    level = _as_int(audit.get("level"), 1) or 1
     dps_stat = str(audit.get("dps_stat") or "CombinedDPS")
-    items = [rate_item(s, base, level, dps_stat, try_mods) for s in audit.get("slots") or []]
+    items = [rate_item(s, base, level, dps_stat, try_mods=try_mods) for s in _as_dict_list(audit.get("slots"))]
     return {"level": level, "items": [i for i in items if i["slot"]]}

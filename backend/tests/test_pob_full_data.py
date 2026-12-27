@@ -209,3 +209,154 @@ def test_real_pob2_describes_its_gems():
     assert any("Attack Speed" in line for line in rapid["effects"])
     assert pob_gems.can_support(rapid, arrow) and not pob_gems.can_support(rapid, gems["Spark"])
     json.dumps(gems)
+
+
+class _AdviceFakePob:
+    def __init__(self, supports: tuple[str, ...]) -> None:
+        self.gems: list[str] = ["Lightning Arrow", *supports]
+
+    def _stats(self, gems: list[str]) -> dict[str, float]:
+        multipliers: dict[str, float] = {
+            "Speed I": 1.11,
+            "Speed II": 1.30,
+            "Vampirism": 1.01,
+            "More Damage": 1.20,
+        }
+        dps = 1000.0
+        for name in gems[1:]:
+            dps *= multipliers.get(name, 1.0)
+        return {"CombinedDPS": dps, "Str": 100.0, "ReqStr": 10.0, "SpiritUnreserved": 0.0}
+
+    def skill_details(self, xml: str) -> list[dict[str, object]]:
+        del xml
+        gem_rows: list[dict[str, object]] = [
+            {"name": n, "support": i > 0, "enabled": True} for i, n in enumerate(self.gems)
+        ]
+        return [{"index": 1, "main": True, "enabled": True, "gems": gem_rows, "stats": self._stats(self.gems)}]
+
+    def support_conditions(self, xml: str, group: int) -> list[dict[str, object]]:
+        del xml, group
+        return []
+
+    def try_supports(
+        self,
+        xml: str,
+        group: int,
+        variants: list[list[dict[str, object]]],
+        budget: float,
+    ) -> dict[str, object]:
+        del xml, group, budget
+        results: list[dict[str, float]] = []
+        for variant in variants:
+            gems: list[str | None] = [*self.gems, None]
+            for change in variant:
+                raw_idx = change["index"]
+                assert isinstance(raw_idx, int)
+                raw_gem = change.get("gem")
+                gems[raw_idx - 1] = raw_gem if isinstance(raw_gem, str) else None
+            names = [g for g in gems if g is not None]
+            results.append(self._stats(names))
+        return {"base": self._stats(self.gems), "results": results}
+
+
+def test_load_gems_preserves_all_poa_gems_fields_end_to_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from app import support_advice as advice
+
+    (tmp_path / "Data" / "Skills").mkdir(parents=True)
+    (tmp_path / "Data" / "Gems.lua").write_text("v1", encoding="utf-8")
+    payload: list[dict[str, object]] = [
+        {
+            "id": "LA",
+            "name": "Lightning Arrow",
+            "support": False,
+            "types": ["Attack"],
+            "max_level": 20,
+            "str": 0,
+            "dex": 50,
+            "int": 50,
+        },
+        {
+            "id": "SpeedI",
+            "name": "Speed I",
+            "support": True,
+            "tier": 1,
+            "family": ["Speed"],
+            "effects": ["Supported Skills deal more Damage"],
+            "add_types": ["Duration"],
+            "gems_only": True,
+        },
+        {
+            "id": "SpeedII",
+            "name": "Speed II",
+            "support": True,
+            "tier": 2,
+            "family": ["Speed"],
+            "effects": ["Supported Skills deal more Damage"],
+        },
+        {
+            "id": "Vampirism",
+            "name": "Vampirism",
+            "support": True,
+            "tier": 1,
+            "family": ["Vampirism"],
+            "effects": ["Supported Skills leach"],
+            "not_calculated": ["+10% Uncalculated"],
+            "nothing_calculated": True,
+        },
+        {
+            "id": "MoreDamage",
+            "name": "More Damage",
+            "support": True,
+            "tier": 2,
+            "family": ["MoreDamage"],
+            "effects": ["Supported Skills deal more Damage"],
+        },
+    ]
+    calls: list[int] = []
+
+    def _fake_install() -> Path:
+        return tmp_path
+
+    def _fake_all_gems() -> list[dict[str, object]]:
+        calls.append(1)
+        return payload
+
+    monkeypatch.setattr(pob_gems, "find_pob2_install", _fake_install)
+    monkeypatch.setattr(pob_gems, "CACHE_PATH", tmp_path / "gems.json")
+    monkeypatch.setattr(pob_gems.pob_engine, "all_gems", _fake_all_gems)
+
+    cold = pob_gems.load_gems()
+    cached = pob_gems.load_gems()
+    assert len(calls) == 1
+    assert cold == payload
+    assert cached == payload
+    assert cold is not None
+    speed_i = next(g for g in cold if g["name"] == "Speed I")
+    assert isinstance(speed_i["family"], list)
+    assert speed_i["family"] == ["Speed"]
+    assert speed_i["add_types"] == ["Duration"]
+    assert speed_i["gems_only"] is True
+
+    la_search = pob_gems.search_gems(name="Lightning Arrow")
+    la_gems = la_search["gems"]
+    assert isinstance(la_gems, list)
+    assert la_gems[0]["max_level"] == 20
+    assert la_gems[0]["attribute"] == "Dex/Int"
+
+    speed_search = pob_gems.search_gems(name="Speed I")
+    speed_gems = speed_search["gems"]
+    assert isinstance(speed_gems, list)
+    assert speed_gems[0]["family"] == ["Speed"]
+
+    advice_out = advice.support_advice("<x/>", _AdviceFakePob(("Speed I", "Vampirism")))
+    skills = advice_out["skills"]
+    assert isinstance(skills, list)
+    skill = skills[0]
+    assert isinstance(skill, dict)
+    current = {s["name"]: s for s in skill["current_supports"]}
+    assert current["Vampirism"]["not_calculated"] == ["+10% Uncalculated"]
+    assert current["Vampirism"]["nothing_calculated"] is True
+    swaps = skill["swaps"]
+    assert all(s["take_out"] != "Vampirism" for s in swaps)
+    assert all(s["put_in"] != "Speed II" for s in swaps)
+

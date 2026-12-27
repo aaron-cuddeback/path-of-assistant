@@ -27,8 +27,11 @@ import logging
 import re
 import threading
 from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import NotRequired, TypedDict, TypeGuard
 
 from app.item_text_table import normalise_decimal_commas
 
@@ -45,11 +48,50 @@ _ADVANCED_HEADER_RE = re.compile(r"^\s*\{.*\}\s*$")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*$")
 _ROLL_RANGE_RE = re.compile(r"\(\d+(?:\.\d+)?-\d+(?:\.\d+)?\)")
+_PHYS_RANGE_RE = re.compile(r"\s*(\d+)\s*-\s*(\d+)")
+_HEADER_COLON_SPLIT_RE = re.compile(r"[:：]")
 
 _cache_lock = threading.Lock()
 _cache: dict[str, str] | None = None
 
 Runner = Callable[[str, int], Awaitable[str | None]]
+
+
+class TranslationResult(TypedDict):
+    ok: bool
+    text: str
+    source: NotRequired[str]
+    note: NotRequired[str]
+    cached: NotRequired[bool]
+    error: NotRequired[str]
+    unknown: NotRequired[list[str]]
+    cli_can_help: NotRequired[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class _WeaponSnapshot:
+    phys: tuple[int, int]
+    aps: float | None
+    base: str | None
+    quality: float
+    lines: list[str]
+
+
+def _is_obj_dict(value: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _to_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
 
 
 def is_english_item(text: str) -> bool:
@@ -106,53 +148,86 @@ def clean_reply(reply: str) -> str:
     return "\n".join(lines[start:]).strip()
 
 
+def _number_diff_detail(want: Counter[str], got: Counter[str]) -> str:
+    missing = sorted((want - got).elements())
+    extra = sorted((got - want).elements())
+    detail: list[str] = []
+    if missing:
+        detail.append(f"missing {', '.join(missing)}")
+    if extra:
+        detail.append(f"added {', '.join(extra)}")
+    return "; ".join(detail)
+
+
 def validate_translation(source: str, translated: str) -> list[str]:
     """Reasons to reject a translation; empty when it is safe to give PoB2."""
-    problems: list[str] = []
     if not translated or not is_english_item(translated):
         return ["the reply is not an English Ctrl+C item"]
+    problems: list[str] = []
     if "Rarity:" not in translated:
         problems.append("the 'Rarity:' line is missing")
     if source.count(SECTION_SEP) != translated.count(SECTION_SEP):
         problems.append("the '--------' sections do not match")
     want, got = item_numbers(source), item_numbers(translated)
     if want != got:
-        missing = sorted((want - got).elements())
-        extra = sorted((got - want).elements())
-        detail = []
-        if missing:
-            detail.append(f"missing {', '.join(missing)}")
-        if extra:
-            detail.append(f"added {', '.join(extra)}")
-        problems.append(f"the numbers changed ({'; '.join(detail)})")
+        problems.append(f"the numbers changed ({_number_diff_detail(want, got)})")
     return problems
+
+
+def _parse_phys_range(raw: object) -> tuple[int, int] | None:
+    m = _PHYS_RANGE_RE.match(str(raw or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def _displayed_weapon(text: str) -> tuple[tuple[int, int] | None, float | None, str | None, float]:
     """Physical range, attacks per second, base type and quality shown on an English weapon copy."""
     from app.item_parser import parse_single_item
 
-    parsed = parse_single_item(text)
-    props = parsed.get("properties") or {}
-    phys = None
-    if m := re.match(r"\s*(\d+)\s*-\s*(\d+)", str(props.get("physical_damage") or "")):
-        phys = (int(m.group(1)), int(m.group(2)))
-    aps = props.get("attacks_per_second")
-    return phys, (float(aps) if aps else None), parsed.get("base_type"), float(parsed.get("quality") or 0)
+    parsed: object = parse_single_item(text)
+    if not _is_obj_dict(parsed):
+        return None, None, None, 0.0
+    raw_props = parsed.get("properties")
+    props = raw_props if _is_obj_dict(raw_props) else {}
+    phys = _parse_phys_range(props.get("physical_damage"))
+    raw_aps = _to_float(props.get("attacks_per_second"))
+    aps = raw_aps if raw_aps else None
+    raw_base = parsed.get("base_type")
+    base = raw_base if isinstance(raw_base, str) else None
+    quality = _to_float(parsed.get("quality")) or 0.0
+    return phys, aps, base, quality
 
 
-def _base_fits(base: str, lines: list[str], quality: float, phys: tuple[int, int], aps: float | None) -> bool:
+def _extract_weapon_base_types(raw_bases: object) -> dict[str, str]:
+    if not _is_obj_dict(raw_bases):
+        return {}
+    types: dict[str, str] = {}
+    for name, info in raw_bases.items():
+        if not isinstance(name, str):
+            continue
+        raw_type = info.get("type") if _is_obj_dict(info) else None
+        types[name] = raw_type if isinstance(raw_type, str) else ""
+    return types
+
+
+def _base_fits(base: str, snapshot: _WeaponSnapshot) -> bool:
     from app.weapon_dps import weapon_dps_from_base
 
-    calc = weapon_dps_from_base(base, lines, quality)
-    if not calc or "physical_min" not in calc:
+    calc: object = weapon_dps_from_base(base, snapshot.lines, snapshot.quality)
+    if not _is_obj_dict(calc):
         return False
-    if abs(calc["physical_min"] - phys[0]) > 1 or abs(calc["physical_max"] - phys[1]) > 1:
+    pmin = _to_float(calc.get("physical_min"))
+    pmax = _to_float(calc.get("physical_max"))
+    if pmin is None or pmax is None:
         return False
-    return aps is None or abs(calc["attacks_per_second"] - aps) <= 0.011
+    if abs(pmin - snapshot.phys[0]) > 1 or abs(pmax - snapshot.phys[1]) > 1:
+        return False
+    if snapshot.aps is None:
+        return True
+    calc_aps = _to_float(calc.get("attacks_per_second"))
+    return calc_aps is not None and abs(calc_aps - snapshot.aps) <= 0.011
 
 
-def _known_base_in(name: str, bases: dict[str, Any]) -> str | None:
+def _known_base_in(name: str, bases: Mapping[str, str]) -> str | None:
     """The weapon base in a header line: 'Heavy Gemini Bow of Skill' -> 'Gemini Bow'.
 
     Magic items have one name line with the base between the affixes. The longest match wins, so
@@ -164,31 +239,17 @@ def _known_base_in(name: str, bases: dict[str, Any]) -> str | None:
     return max(found, key=len, default=None)
 
 
-def verify_weapon_base(text: str) -> tuple[str, str | None, str | None]:
-    """Check a translated weapon's base type against the damage the item itself displays.
+def _find_fitting_bases(bases: Mapping[str, str], wanted_type: str | None, snapshot: _WeaponSnapshot) -> list[str]:
+    candidates = [name for name, wtype in bases.items() if wanted_type is None or wtype == wanted_type]
+    return list(filter(partial(_base_fits, snapshot=snapshot), candidates))
 
-    The base's damage plus the item's local mods must reproduce the shown physical damage
-    and attack speed. A wrong base that fits nothing is rejected; when exactly one base of
-    the same weapon type fits, it is swapped in. Returns ``(text, note, problem)``.
-    Non-weapons and weapons without a physical damage line pass unchanged.
-    """
-    from app.weapon_dps import load_weapon_bases
 
-    bases = load_weapon_bases()
-    phys, aps, base, quality = _displayed_weapon(text)
-    if not phys or not bases:
-        return text, None, None
-    base = _known_base_in(base or "", bases) or base
-    # '5(4-6)' -> '5': advanced-copy roll ranges are not part of the mod value
-    lines = [_ROLL_RANGE_RE.sub("", ln) for ln in text.split("\n")]
-    if base and base in bases and _base_fits(base, lines, quality, phys, aps):
-        return text, None, None
-
-    wanted_type = (bases.get(base or "") or {}).get("type")
-    fits = [
-        name for name, info in bases.items()
-        if (wanted_type is None or info.get("type") == wanted_type) and _base_fits(name, lines, quality, phys, aps)
-    ]
+def _resolve_weapon_mismatch(
+    text: str,
+    base: str | None,
+    bases: Mapping[str, str],
+    fits: list[str],
+) -> tuple[str, str | None, str | None]:
     if len(fits) == 1 and base and base in text:
         fixed = fits[0]
         note = f"Base type changed from '{base}' to '{fixed}' to match the damage the item shows."
@@ -196,6 +257,34 @@ def verify_weapon_base(text: str) -> tuple[str, str | None, str | None]:
     if base and base not in bases and not fits:
         return text, None, None  # a base we have no data for: leave it to PoB2
     return text, None, f"the base type '{base}' does not match the damage the item shows"
+
+
+def _build_weapon_snapshot(text: str, bases: Mapping[str, str]) -> _WeaponSnapshot | None:
+    phys, aps, raw_base, quality = _displayed_weapon(text)
+    if not phys:
+        return None
+    base = _known_base_in(raw_base or "", bases) or raw_base
+    # '5(4-6)' -> '5': advanced-copy roll ranges are not part of the mod value
+    lines = [_ROLL_RANGE_RE.sub("", ln) for ln in text.split("\n")]
+    return _WeaponSnapshot(phys=phys, aps=aps, base=base, quality=quality, lines=lines)
+
+
+def verify_weapon_base(text: str) -> tuple[str, str | None, str | None]:
+    """Check a translated weapon's base type against the damage the item itself displays."""
+    from app.weapon_dps import load_weapon_bases
+
+    bases = _extract_weapon_base_types(load_weapon_bases())
+    if not bases:
+        return text, None, None
+    snapshot = _build_weapon_snapshot(text, bases)
+    if snapshot is None:
+        return text, None, None
+    base = snapshot.base
+    if base and base in bases and _base_fits(base, snapshot):
+        return text, None, None
+    wanted_type = bases.get(base or "") or None
+    fits = _find_fitting_bases(bases, wanted_type, snapshot)
+    return _resolve_weapon_mismatch(text, base, bases, fits)
 
 
 def _known_line_count(source: str, language: str) -> int:
@@ -208,6 +297,44 @@ def _known_line_count(source: str, language: str) -> int:
     return sum(1 for sec in table.translate_lines(source) for ln in sec if ln.known)
 
 
+def _candidate_languages(source: str) -> list[str]:
+    from app.item_text_table import CJK_LANGUAGES, CJK_RE, available_languages
+
+    has_cjk = bool(CJK_RE.search(source))
+    languages = available_languages()
+    return [lang for lang in languages if (lang in CJK_LANGUAGES) == has_cjk]
+
+
+def _extract_header_labels(source: str) -> list[str]:
+    header_lines = [ln.strip() for ln in source.split(SECTION_SEP, 1)[0].split("\n") if ln.strip()][:2]
+    return [
+        _HEADER_COLON_SPLIT_RE.split(ln, maxsplit=1)[0].strip().lower()
+        for ln in header_lines
+        if ":" in ln or "：" in ln
+    ]
+
+
+def _header_matching_languages(languages: list[str], header_labels: list[str]) -> list[str]:
+    from app.item_text_table import load_table
+
+    loaded = tuple(zip(languages, map(load_table, languages), strict=True))
+    return [
+        lang
+        for lang, table in loaded
+        if table is not None and any(table.labels.get(lbl) in ("Item Class", "Rarity") for lbl in header_labels)
+    ]
+
+
+def _best_language_by_lines(source: str, candidates: list[str]) -> str | None:
+    counts = tuple(map(partial(_known_line_count, source), candidates))
+    best: str | None = None
+    best_known = 0
+    for language, known in zip(candidates, counts, strict=True):
+        if known > best_known:
+            best, best_known = language, known
+    return best
+
+
 def detect_language(item_text: str) -> str | None:
     """Client language of a non-English Ctrl+C copy.
 
@@ -215,49 +342,25 @@ def detect_language(item_text: str) -> str | None:
     table that knows the most lines when the header is missing or shared. Ties keep the first
     language alphabetically, so the result is stable. None when no table recognises the copy.
     """
-    from app.item_text_table import CJK_LANGUAGES, _CJK_RE, available_languages, load_table
-
     source = strip_advanced_headers(item_text)
     if not source or is_english_item(source):
         return None
-    has_cjk = bool(_CJK_RE.search(source))
-    languages = [
-        lang for lang in available_languages()
-        if (lang in CJK_LANGUAGES) == has_cjk
-    ]
+    languages = _candidate_languages(source)
     if not languages:
         return None
-    header_lines = [ln.strip() for ln in source.split(SECTION_SEP, 1)[0].split("\n") if ln.strip()][:2]
-    header_labels = [
-        re.split(r"[:：]", ln, maxsplit=1)[0].strip().lower()
-        for ln in header_lines
-        if ":" in ln or "：" in ln
-    ]
+    header_labels = _extract_header_labels(source)
     candidates = languages
     if header_labels:
-        header_matches = [
-            lang
-            for lang in languages
-            if (table := load_table(lang)) is not None
-            and any(table.labels.get(lbl) in ("Item Class", "Rarity") for lbl in header_labels)
-        ]
+        header_matches = _header_matching_languages(languages, header_labels)
         if len(header_matches) == 1:
             return header_matches[0]
         if header_matches:
             candidates = header_matches
-    best, best_known = None, 0
-    for language in candidates:
-        known = _known_line_count(source, language)
-        if known > best_known:
-            best, best_known = language, known
-    return best
+    return _best_language_by_lines(source, candidates)
 
 
 def _with_known_lines(source: str, translated: str, language: str | None) -> str:
-    """The AI CLI's answer with every line the game text table knows taken from the table.
-
-    The CLI is only needed for the unknown lines; a base type it made up is one PoB2 cannot read.
-    """
+    """The AI CLI's answer with every line the game text table knows taken from the table."""
     if not language:
         return translated
     from app.item_text_table import load_table
@@ -267,17 +370,21 @@ def _with_known_lines(source: str, translated: str, language: str | None) -> str
 
 
 def _cache_key(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _load_cache() -> dict[str, str]:
     global _cache
     if _cache is None:
         try:
-            data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-            _cache = data if isinstance(data, dict) else {}
+            data: object = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             _cache = {}
+        else:
+            if _is_obj_dict(data):
+                _cache = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+            else:
+                _cache = {}
     return _cache
 
 
@@ -307,118 +414,159 @@ def _cache_put(key: str, value: str, note: str | None = None) -> None:
             logger.info("Could not save item translation cache: %s", exc)
 
 
-def translate_item_offline(item_text: str, language: str | None = None) -> dict[str, Any]:
-    """Translate with the game's own text table (instant, no LLM).
+def _ok_result(text: str, source: str, note: str | None = None) -> TranslationResult:
+    result: TranslationResult = {"ok": True, "text": text, "source": source}
+    if note:
+        result["note"] = note
+    return result
 
-    ``language`` names the client language explicitly; None detects it from the copy itself
-    (the table that recognises the most lines wins). ``{"ok": True, "text": ...}`` only when
-    every line is known and the checks pass;
-    otherwise ``{"ok": False, "unknown": [lines], "error": ..., "cli_can_help": bool}``.
-    ``cli_can_help`` is False when another translator could not do better: the game's own
-    table named the base type exactly and that base does not give the damage shown.
-    """
+
+def _failure_result(error: str, unknown: list[str] | None = None, cli_can_help: bool = True) -> TranslationResult:
+    return {
+        "ok": False,
+        "text": "",
+        "unknown": unknown if unknown is not None else [],
+        "error": error,
+        "cli_can_help": cli_can_help,
+    }
+
+
+def _verify_offline_candidate(
+    source: str,
+    translated: str,
+    base_types: Mapping[str, str],
+) -> tuple[str, str | None, list[str], bool]:
+    problems = validate_translation(source, translated)
+    if problems:
+        return translated, None, problems, True
+    checked, note, base_problem = verify_weapon_base(translated)
+    if not base_problem:
+        return checked, note, [], True
+    header = source.split(SECTION_SEP, 1)[0].split("\n")
+    # The table knows this exact base name, so a second translator has nothing to correct
+    cli_can_help = not any(ln.strip().lower() in base_types for ln in header)
+    return checked, note, [base_problem], cli_can_help
+
+
+def translate_item_offline(item_text: str, language: str | None = None) -> TranslationResult:
+    """Translate with the game's own text table (instant, no LLM)."""
     from app.item_text_table import load_table
 
     source = strip_advanced_headers(item_text)
     if is_english_item(source):
-        return {"ok": True, "text": source, "source": "english"}
-    language = language or detect_language(source)
-    table = load_table(language) if language else None
+        return _ok_result(source, "english")
+    resolved_lang = language or detect_language(source)
+    table = load_table(resolved_lang) if resolved_lang else None
     if table is None:
-        return {"ok": False, "unknown": [], "error": "No game text table knows this item.", "cli_can_help": True}
+        return _failure_result("No game text table knows this item.")
     translated, unknown = table.translate(source)
     if unknown:
-        return {
-            "ok": False,
-            "unknown": unknown,
-            "error": f"{len(unknown)} line(s) not in the game text table.",
-            "cli_can_help": True,
-        }
-    problems = validate_translation(source, translated)
-    note = None
-    cli_can_help = True
-    if not problems:
-        translated, note, base_problem = verify_weapon_base(translated)
-        if base_problem:
-            problems.append(base_problem)
-            header = source.split(SECTION_SEP, 1)[0].split("\n")
-            # The table knows this exact base name, so a second translator has nothing to correct
-            cli_can_help = not any(ln.strip().lower() in table.base_types for ln in header)
+        return _failure_result(f"{len(unknown)} line(s) not in the game text table.", unknown=unknown)
+    checked, note, problems, cli_can_help = _verify_offline_candidate(source, translated, table.base_types)
     if problems:
-        return {"ok": False, "unknown": [], "error": "; ".join(problems), "cli_can_help": cli_can_help}
-    return {"ok": True, "text": translated, "source": "game data", **({"note": note} if note else {})}
+        return _failure_result("; ".join(problems), cli_can_help=cli_can_help)
+    return _ok_result(checked, "game data", note=note)
 
 
 def english_text_for_metrics(item_text: str, language: str | None = None) -> str | None:
-    """English text to read an item's life / resistance mods from, without starting the AI CLI.
-
-    None for an English item (nothing to do). Otherwise the full translation when there is one
-    (game text table, or an earlier AI CLI answer in the cache), else the lines the table does
-    know with the rest left as copied: the stat patterns work line by line, so every translated
-    line counts. ``language`` names the client language explicitly; None detects it.
-    """
+    """English text to read an item's life / resistance mods from, without starting the AI CLI."""
     from app.item_text_table import load_table
 
     source = strip_advanced_headers(item_text)
     if not source or is_english_item(source):
         return None
-    language = language or detect_language(source)
-    table = load_table(language) if language else None
+    resolved_lang = language or detect_language(source)
+    table = load_table(resolved_lang) if resolved_lang else None
     partial: str | None = None
     if table is not None:
         partial, unknown = table.translate(source)
         if not unknown:
             return partial
     hit = _cache_get(_cache_key(source))
-    return _with_known_lines(source, hit, language) if hit else partial
+    return _with_known_lines(source, hit, resolved_lang) if hit else partial
 
 
-async def translate_item_to_english(item_text: str, runner: Runner | None = None) -> dict[str, Any]:
-    """Return ``{"ok": True, "text": <English item>, "cached": bool, "source": ...}`` or ``{"ok": False, "error": ...}``.
+def _lookup_cached_translation(source: str, language: str | None) -> tuple[str, TranslationResult | None]:
+    key = _cache_key(source)
+    hit = _cache_get(key)
+    if not hit:
+        return key, None
+    repaired = _with_known_lines(source, hit, language)  # also repairs answers cached before this check
+    note = _cache_get(_note_key(key))
+    result: TranslationResult = {"ok": True, "text": repaired, "cached": True, "source": "ai cli"}
+    if note:
+        result["note"] = note
+    return key, result
 
-    ``source`` is ``english`` (nothing to do), ``game data`` (the game's own text table) or
-    ``ai cli``; ``note`` is set when the weapon base type was corrected.
-    """
+
+def _verify_cli_reply(source: str, reply: str, language: str | None) -> tuple[str, str | None, list[str]]:
+    translated = normalise_decimal_commas(clean_reply(reply))
+    problems = validate_translation(source, translated)
+    if problems:
+        return translated, None, problems
+    corrected = _with_known_lines(source, translated, language)
+    checked, note, base_problem = verify_weapon_base(corrected)
+    return checked, note, ([base_problem] if base_problem else [])
+
+
+async def _resolve_runner(runner: Runner | None) -> Runner:
+    if runner is not None:
+        return runner
+    from app.agent import run_cli_oneshot
+
+    return run_cli_oneshot
+
+
+def _from_offline_result(offline: TranslationResult) -> TranslationResult | None:
+    if offline.get("ok"):
+        note = offline.get("note")
+        result: TranslationResult = {"ok": True, "text": offline["text"], "cached": False, "source": "game data"}
+        if note:
+            result["note"] = note
+        return result
+    if offline.get("cli_can_help") is False:
+        return {"ok": False, "text": "", "error": f"Translation failed the checks: {offline.get('error')}."}
+    return None
+
+
+def _finish_cli_translation(
+    source: str,
+    reply: str,
+    language: str | None,
+    key: str,
+) -> TranslationResult:
+    translated, note, problems = _verify_cli_reply(source, reply, language)
+    if problems:
+        logger.info("Rejected item translation: %s", "; ".join(problems))
+        return {"ok": False, "text": "", "error": "Translation failed the checks: " + "; ".join(problems) + "."}
+    if note:
+        logger.info("Item translation: %s", note)
+    _cache_put(key, translated, note)
+    result: TranslationResult = {"ok": True, "text": translated, "cached": False, "source": "ai cli"}
+    if note:
+        result["note"] = note
+    return result
+
+
+async def translate_item_to_english(item_text: str, runner: Runner | None = None) -> TranslationResult:
+    """Return ``{"ok": True, "text": <English item>, "cached": bool, "source": ...}`` or ``{"ok": False, "error": ...}``."""
     source = strip_advanced_headers(item_text)
     if not source:
-        return {"ok": False, "error": "Empty item text."}
+        return {"ok": False, "text": "", "error": "Empty item text."}
     if is_english_item(source):
         return {"ok": True, "text": source, "cached": False, "source": "english"}
 
     language = detect_language(source)
-    offline = translate_item_offline(source, language)
-    if offline.get("ok"):
-        note = offline.get("note")
-        return {"ok": True, "text": offline["text"], "cached": False, "source": "game data", **({"note": note} if note else {})}
-    if offline.get("cli_can_help") is False:
-        return {"ok": False, "error": "Translation failed the checks: " + str(offline.get("error")) + "."}
+    offline_outcome = _from_offline_result(translate_item_offline(source, language))
+    if offline_outcome is not None:
+        return offline_outcome
 
-    key = _cache_key(source)
-    hit = _cache_get(key)
-    if hit:
-        hit = _with_known_lines(source, hit, language)  # also repairs answers cached before this check
-        note = _cache_get(_note_key(key))
-        return {"ok": True, "text": hit, "cached": True, "source": "ai cli", **({"note": note} if note else {})}
+    key, cached = _lookup_cached_translation(source, language)
+    if cached is not None:
+        return cached
 
-    if runner is None:
-        from app.agent import run_cli_oneshot
-
-        runner = run_cli_oneshot
-    reply = await runner(build_prompt(source), TRANSLATE_TIMEOUT_S)
+    active_runner = await _resolve_runner(runner)
+    reply = await active_runner(build_prompt(source), TRANSLATE_TIMEOUT_S)
     if not reply:
-        return {"ok": False, "error": "The AI CLI did not answer the translation request."}
-    translated = normalise_decimal_commas(clean_reply(reply))
-    problems = validate_translation(source, translated)
-    note = None
-    if not problems:
-        translated = _with_known_lines(source, translated, language)
-        translated, note, base_problem = verify_weapon_base(translated)
-        if base_problem:
-            problems.append(base_problem)
-    if problems:
-        logger.info("Rejected item translation: %s", "; ".join(problems))
-        return {"ok": False, "error": "Translation failed the checks: " + "; ".join(problems) + "."}
-    if note:
-        logger.info("Item translation: %s", note)
-    _cache_put(key, translated, note)
-    return {"ok": True, "text": translated, "cached": False, "source": "ai cli", **({"note": note} if note else {})}
+        return {"ok": False, "text": "", "error": "The AI CLI did not answer the translation request."}
+    return _finish_cli_translation(source, reply, language, key)

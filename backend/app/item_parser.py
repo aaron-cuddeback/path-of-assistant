@@ -1,10 +1,33 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import Required, TypedDict
 
 SECTION_SEP = "--------"
+
+
+class ParsedItem(TypedDict, total=False):
+    error: str
+    item_class: str | None
+    rarity: str | None
+    name: str | None
+    base_type: str | None
+    item_level: int | None
+    quality: int
+    sockets: int
+    empty_sockets: int
+    properties: dict[str, str | float | bool]
+    dps: Required[dict[str, float | None]]
+    defences: dict[str, float]
+    resistances: dict[str, int]
+    highlights: dict[str, int]
+    mods: list[str]
+    rune_mods: list[str]
+    english_text: str
+    translation_note: str
+    untranslated_lines: list[str]
 
 RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)")
 NUMBER_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
@@ -49,13 +72,31 @@ RES_PATTERNS = {
 }
 
 
+def _extract_res_value(match: re.Match[str]) -> int | None:
+    last_idx = match.lastindex
+    if last_idx is None:
+        return None
+    raw = match.group(last_idx)
+    return int(raw) if raw is not None else None
+
+
+def _add_res_match(key: str, pattern: re.Pattern[str], mod: str, totals: dict[str, int]) -> None:
+    match = pattern.search(mod)
+    if not match:
+        return
+    amount = _extract_res_value(match)
+    if amount is None:
+        return
+    targets = ("fire", "cold", "lightning") if key == "all_elemental" else (key,)
+    for elem in targets:
+        totals[elem] += amount
+
+
 def add_mod_resistances(mod: str, totals: dict[str, int]) -> None:
     """Add what one mod gives or takes to ``totals`` (fire, cold, lightning, chaos)."""
     for key, pattern in RES_PATTERNS.items():
-        m = pattern.search(mod)
-        if m:
-            for elem in ("fire", "cold", "lightning") if key == "all_elemental" else (key,):
-                totals[elem] += int(m.group(m.lastindex))
+        _add_res_match(key, pattern, mod, totals)
+
 
 ITEM_CLASS_PREFIXES = (
     "Item Class:",
@@ -137,6 +178,7 @@ DEFENCE_PREFIX_MAP = {
     "Spirit:": "spirit",
     "Ruh:": "spirit",
 }
+_DEFENCE_PREFIXES = tuple(DEFENCE_PREFIX_MAP.keys())
 
 # Mod lines that are listed but not added to the character's own stats
 UNCOUNTED_MOD_PREFIXES = (
@@ -153,6 +195,55 @@ HIGHLIGHT_PATTERNS = {
     "spirit": re.compile(r"\+(\d+) to Spirit", re.IGNORECASE),
     "movement_speed": re.compile(r"(\d+)% increased Movement Speed", re.IGNORECASE),
 }
+
+NOT_AN_ITEM_MESSAGE = (
+    "This is not Path of Exile 2 item text. Hover the item in game, press Ctrl+C and paste the copied text."
+)
+
+# A 'Label: value' line whose value has a number: 'Item Level: 79', 'Stack Size: 3/20'
+_NUMERIC_LABEL_RE = re.compile(r"^[^:：]{1,40}[:：].*\d")
+_COLONS = (":", "：")
+_HEADER_SPLIT_RE = re.compile(r"[:：]")
+_RUNE_SUFFIX_RE = re.compile(r"\((?:rune|r[uü]n)\)\s*$", re.IGNORECASE)
+_RUNE_STRIP_RE = re.compile(r"\s*\((?:rune|r[uü]n)\)\s*$", re.IGNORECASE)
+_SOCKET_WORD_RE = re.compile(r"[A-Za-z]+")
+# A question mark, or the Turkish question particle as a word of its own ("takayım mı", "iyi mi")
+_QUESTION_RE = re.compile(r"\?|\bm[ıiuü](?:y[ıiuü][mz]|s[ıiuü]n(?:[ıiuü]z)?)?\b", re.IGNORECASE)
+
+_DAMAGE_RULES: tuple[tuple[tuple[str, ...], str, bool], ...] = (
+    (("Physical Damage:", "Fiziksel Hasar:"), "physical_damage", False),
+    (("Fire Damage:", "Ateş Hasarı:"), "fire_damage", True),
+    (("Cold Damage:", "Soğuk Hasarı:"), "cold_damage", True),
+    (("Lightning Damage:", "Yıldırım Hasarı:"), "lightning_damage", True),
+    (("Elemental Damage:", "Elemental Hasar:"), "elemental_damage", True),
+    (("Chaos Damage:", "Kaos Hasarı:"), "chaos_damage", True),
+)
+_CRIT_PREFIXES = (
+    "Critical Hit Chance:",
+    "Critical Strike Chance:",
+    "Kritik Vuruş Şansı:",
+)
+_META_PREFIXES = (
+    "Requirements:",
+    "Requires:",
+    "Gerektirdiği:",
+    "Gereksinimler:",
+    "Level:",
+    "Seviye:",
+    "Str:",
+    "Dex:",
+    "Int:",
+    "Note:",
+    "Not:",
+)
+_FLAG_WORDS = frozenset({
+    "corrupted",
+    "unidentified",
+    "mirrored",
+    "yozlaşmış",
+    "tanımlanmamış",
+    "aynalanmış",
+})
 
 
 def _avg_ranges(text: str) -> float:
@@ -187,14 +278,12 @@ def is_poe_item_text(text: str) -> bool:
     )
 
 
-NOT_AN_ITEM_MESSAGE = (
-    "This is not Path of Exile 2 item text. Hover the item in game, press Ctrl+C and paste the copied text."
-)
-
-
-# A 'Label: value' line whose value has a number: 'Item Level: 79', 'Stack Size: 3/20'
-_NUMERIC_LABEL_RE = re.compile(r"^[^:：]{1,40}[:：].*\d")
-_COLONS = (":", "：")
+def _merge_label_map(labels: dict[str, str], item_class: set[str], rarity: set[str]) -> None:
+    for local, english in labels.items():
+        if english == "Item Class":
+            item_class.add(local.lower())
+        elif english == "Rarity":
+            rarity.add(local.lower())
 
 
 @lru_cache(maxsize=1)
@@ -206,17 +295,14 @@ def _known_header_labels() -> tuple[tuple[str, ...], tuple[str, ...]]:
     item_class = {p.rstrip(":").lower() for p in ITEM_CLASS_PREFIXES}
     rarity = {p.rstrip(":").lower() for p in RARITY_PREFIXES}
     try:
-        from app.item_text_table import DATA_DIR, load_table
+        from app.item_text_table import available_languages, load_table
 
-        for path in sorted(DATA_DIR.glob("item_text_*.json")):
-            table = load_table(path.stem[len("item_text_"):])
-            for local, english in (table.labels if table else {}).items():
-                if english == "Item Class":
-                    item_class.add(local.lower())
-                elif english == "Rarity":
-                    rarity.add(local.lower())
-    except Exception:  # a missing or broken table leaves the built-in labels
-        pass
+        tables = tuple(map(load_table, available_languages()))
+    except (ImportError, OSError, ValueError):
+        tables = ()
+    for table in tables:
+        if table is not None:
+            _merge_label_map(table.labels, item_class, rarity)
     return tuple(sorted(item_class)), tuple(sorted(rarity))
 
 
@@ -224,11 +310,52 @@ def _has_label(line: str, labels: tuple[str, ...]) -> bool:
     """True when the line is '<one of the labels>: <value>'."""
     low = line.lower()
     for label in labels:
-        if low.startswith(label):
-            rest = low[len(label):].lstrip()
-            if rest[:1] in _COLONS and rest[1:].strip():
-                return True
+        if not low.startswith(label):
+            continue
+        rest = low[len(label):].lstrip()
+        if rest[:1] in _COLONS and rest[1:].strip():
+            return True
     return False
+
+
+def _match_known_header(
+    header: list[str],
+    item_class_labels: tuple[str, ...],
+    rarity_labels: tuple[str, ...],
+) -> bool | None:
+    if _has_label(header[0], item_class_labels):
+        has_second_label = _has_label(header[1], rarity_labels) or bool(_HEADER_LABEL_RE.match(header[1]))
+        return len(header) > (2 if has_second_label else 1)
+    if _has_label(header[0], rarity_labels):
+        return True
+    if _has_label(header[1], rarity_labels) and _HEADER_LABEL_RE.match(header[0]):
+        return len(header) > 2
+    return None
+
+
+def _has_numeric_body_line(sections: list[str]) -> bool:
+    for part in sections[1:]:
+        if any(_NUMERIC_LABEL_RE.match(ln.strip()) for ln in part.split("\n")):
+            return True
+    return False
+
+
+def _has_unknown_header_shape(header: list[str], sections: list[str]) -> bool:
+    if len(header) < 3 or len(header) > 4 or len(sections) < 3:
+        return False
+    return bool(_HEADER_LABEL_RE.match(header[0]) and _HEADER_LABEL_RE.match(header[1]))
+
+
+def _looks_like_unknown_copy(header: list[str], sections: list[str]) -> bool:
+    if not _has_unknown_header_shape(header, sections):
+        return False
+    if any(colon in ln for ln in header[2:] for colon in _COLONS):
+        return False
+    return _has_numeric_body_line(sections)
+
+
+def _extract_header_lines(sections: list[str]) -> list[str]:
+    return [ln.strip() for ln in sections[0].split("\n") if ln.strip()]
 
 
 def looks_like_item_copy(text: str) -> bool:
@@ -247,221 +374,217 @@ def looks_like_item_copy(text: str) -> bool:
     if not text or SECTION_SEP not in text:
         return False
     sections = text.replace("\r\n", "\n").split(SECTION_SEP)
-    header = [ln.strip() for ln in sections[0].split("\n") if ln.strip()]
-    if len(header) < 2 or any("://" in ln for ln in header[:2]):
+    header = _extract_header_lines(sections)
+    if len(header) < 2 or "://" in header[0] or "://" in header[1]:
         return False
     item_class_labels, rarity_labels = _known_header_labels()
-    if _has_label(header[0], item_class_labels):
-        labels = 2 if _has_label(header[1], rarity_labels) or _HEADER_LABEL_RE.match(header[1]) else 1
-        return len(header) > labels
-    if _has_label(header[0], rarity_labels):
-        return True
-    if _has_label(header[1], rarity_labels) and _HEADER_LABEL_RE.match(header[0]):
-        return len(header) > 2
-    # Unknown language: nothing but the exact shape of the game's copy
-    if not (3 <= len(header) <= 4 and len(sections) >= 3):
-        return False
-    if not all(_HEADER_LABEL_RE.match(ln) for ln in header[:2]):
-        return False
-    if any(colon in ln for ln in header[2:] for colon in _COLONS):
-        return False
-    return any(_NUMERIC_LABEL_RE.match(ln.strip()) for part in sections[1:] for ln in part.split("\n"))
+    known = _match_known_header(header, item_class_labels, rarity_labels)
+    if known is not None:
+        return known
+    return _looks_like_unknown_copy(header, sections)
 
 
-def parse_single_item(raw_text: str) -> dict[str, Any]:
-    """Deterministically parse a single PoE 2 Ctrl+C item block and compute exact DPS & key stats."""
+def _new_prop_dict() -> dict[str, str | float | bool]:
+    return {}
+
+
+def _new_float_dict() -> dict[str, float]:
+    return {}
+
+
+def _new_str_list() -> list[str]:
+    return []
+
+
+@dataclass
+class _ItemParseState:
+    quality: int = 0
+    item_level: int | None = None
+    sockets: int | None = None
+    properties: dict[str, str | float | bool] = field(default_factory=_new_prop_dict)
+    defences: dict[str, float] = field(default_factory=_new_float_dict)
+    mods: list[str] = field(default_factory=_new_str_list)
+    damage_avgs: dict[str, float] = field(default_factory=_new_float_dict)
+    aps: float | None = None
+    crit_chance: float | None = None
+
+
+def _split_item_sections(raw_text: str) -> list[list[str]]:
     cleaned = raw_text.strip().replace("\r\n", "\n")
-    sections = [
-        [
+    sections: list[list[str]] = []
+    for part in cleaned.split(SECTION_SEP):
+        if not part.strip():
+            continue
+        lines = [
             strip_advanced_copy(line)
             for line in part.strip().split("\n")
             if line.strip() and not ADVANCED_HEADER_RE.match(line)
         ]
-        for part in cleaned.split(SECTION_SEP)
-        if part.strip()
-    ]
+        sections.append(lines)
+    return sections
 
-    if not sections:
-        return {"error": "Empty item text."}
 
-    result: dict[str, Any] = {
-        "item_class": None,
-        "rarity": None,
-        "name": None,
-        "base_type": None,
-        "item_level": None,
-        "quality": 0,
-        "properties": {},
-        "dps": {},
-        "defences": {},
-        "resistances": {},
-        "highlights": {},
-        "mods": [],
-    }
+def _parse_header_names(remaining: list[str]) -> tuple[str | None, str | None]:
+    if len(remaining) >= 2:
+        return remaining[0], remaining[1]
+    if len(remaining) == 1:
+        return remaining[0], remaining[0]
+    return None, None
 
-    # Section 0: Header (Item Class, Rarity, Name, Base Type)
-    header = sections[0]
+
+def _parse_header(header: list[str]) -> tuple[str | None, str | None, str | None, str | None]:
     item_class_labels, rarity_labels = _known_header_labels()
-    remaining_header: list[str] = []
+    item_class: str | None = None
+    rarity: str | None = None
+    remaining: list[str] = []
     for line in header:
         if _has_label(line, item_class_labels):
-            result["item_class"] = re.split(r"[:：]", line, maxsplit=1)[1].strip()
+            item_class = _HEADER_SPLIT_RE.split(line, maxsplit=1)[1].strip()
         elif _has_label(line, rarity_labels):
-            raw_rarity = re.split(r"[:：]", line, maxsplit=1)[1].strip()
-            result["rarity"] = RARITY_NORMALIZE.get(raw_rarity.lower(), raw_rarity)
+            raw_rarity = _HEADER_SPLIT_RE.split(line, maxsplit=1)[1].strip()
+            rarity = RARITY_NORMALIZE.get(raw_rarity.lower(), raw_rarity)
         else:
-            remaining_header.append(line)
+            remaining.append(line)
+    name, base_type = _parse_header_names(remaining)
+    return item_class, rarity, name, base_type
 
-    if len(remaining_header) >= 2:
-        result["name"] = remaining_header[0]
-        result["base_type"] = remaining_header[1]
-    elif len(remaining_header) == 1:
-        result["name"] = remaining_header[0]
-        result["base_type"] = remaining_header[0]
 
-    phys_avg = 0.0
-    fire_avg = 0.0
-    cold_avg = 0.0
-    lightning_avg = 0.0
-    untyped_ele_avg = 0.0
-    chaos_avg = 0.0
-    aps: float | None = None
-    crit_chance: float | None = None
+def _apply_damage_line(line: str, state: _ItemParseState) -> bool:
+    for prefixes, key, accumulate in _DAMAGE_RULES:
+        if not line.startswith(prefixes):
+            continue
+        avg = _avg_ranges(line)
+        state.damage_avgs[key] = (state.damage_avgs.get(key, 0.0) + avg) if accumulate else avg
+        state.properties[key] = line.split(":", 1)[1].strip()
+        return True
+    return False
 
-    # Parse remaining sections
-    for section in sections[1:]:
-        is_meta_section = False
-        section_mods: list[str] = []
 
-        for line in section:
-            if line.startswith(("Quality:", "Kalite:")):
-                val = _extract_first_float(line)
-                if val is not None:
-                    result["quality"] = int(val)
-                is_meta_section = True
-            elif line.startswith(("Physical Damage:", "Fiziksel Hasar:")):
-                phys_avg = _avg_ranges(line)
-                result["properties"]["physical_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Fire Damage:", "Ateş Hasarı:")):
-                fire_avg += _avg_ranges(line)
-                result["properties"]["fire_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Cold Damage:", "Soğuk Hasarı:")):
-                cold_avg += _avg_ranges(line)
-                result["properties"]["cold_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Lightning Damage:", "Yıldırım Hasarı:")):
-                lightning_avg += _avg_ranges(line)
-                result["properties"]["lightning_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Elemental Damage:", "Elemental Hasar:")):
-                untyped_ele_avg += _avg_ranges(line)
-                result["properties"]["elemental_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Chaos Damage:", "Kaos Hasarı:")):
-                chaos_avg += _avg_ranges(line)
-                result["properties"]["chaos_damage"] = line.split(":", 1)[1].strip()
-                is_meta_section = True
-            elif line.startswith(("Attacks per Second:", "Saniye Başına Saldırı:")):
-                aps = _extract_first_float(line.split(":", 1)[1])
-                if aps is not None:
-                    result["properties"]["attacks_per_second"] = aps
-                is_meta_section = True
-            elif line.startswith(
-                (
-                    "Critical Hit Chance:",
-                    "Critical Strike Chance:",
-                    "Kritik Vuruş Şansı:",
-                )
-            ):
-                crit_chance = _extract_first_float(line.split(":", 1)[1])
-                if crit_chance is not None:
-                    result["properties"]["critical_hit_chance_pct"] = crit_chance
-                is_meta_section = True
-            elif line.startswith(tuple(DEFENCE_PREFIX_MAP.keys())):
-                label_prefix = next(
-                    p for p in DEFENCE_PREFIX_MAP if line.startswith(p)
-                )
-                raw_val = line.split(":", 1)[1]
-                num = _extract_first_float(raw_val)
-                if num is not None:
-                    result["defences"][DEFENCE_PREFIX_MAP[label_prefix]] = num
-                is_meta_section = True
-            elif line.startswith(("Item Level:", "Eşya Seviyesi:")):
-                val = _extract_first_float(line)
-                if val is not None:
-                    result["item_level"] = int(val)
-                is_meta_section = True
-            elif line.startswith(("Sockets:", "Yuvalar:", "Yuva:")):
-                raw_sockets = line.split(":", 1)[1].strip()
-                if raw_sockets:
-                    result["sockets"] = len(re.findall(r"[A-Za-z]+", raw_sockets))
-                is_meta_section = True
-            elif line.startswith(
-                (
-                    "Requirements:",
-                    "Requires:",
-                    "Gerektirdiği:",
-                    "Gereksinimler:",
-                    "Level:",
-                    "Seviye:",
-                    "Str:",
-                    "Dex:",
-                    "Int:",
-                    "Note:",
-                    "Not:",
-                )
-            ):
-                is_meta_section = True
-            elif line.lower() in {
-                "corrupted",
-                "unidentified",
-                "mirrored",
-                "yozlaşmış",
-                "tanımlanmamış",
-                "aynalanmış",
-            }:
-                result["properties"][line.lower()] = True
-                is_meta_section = True
-            else:
-                section_mods.append(line)
+def _apply_aps_line(line: str, state: _ItemParseState) -> None:
+    aps = _extract_first_float(line.split(":", 1)[1])
+    if aps is not None:
+        state.aps = aps
+        state.properties["attacks_per_second"] = aps
 
-        if not is_meta_section and section_mods:
-            # Skip pure flavor text sections on Unique items (usually quoted or no numbers & after mods)
-            result["mods"].extend(section_mods)
 
-    # Exact deterministic weapon DPS calculations (including per-element breakdown)
-    ele_avg = fire_avg + cold_avg + lightning_avg + untyped_ele_avg
-    if aps and (phys_avg > 0 or ele_avg > 0 or chaos_avg > 0):
-        pdps = round(phys_avg * aps, 2)
-        edps = round(ele_avg * aps, 2)
-        cdps = round(chaos_avg * aps, 2)
-        total_dps = round(pdps + edps + cdps, 2)
-        dps_block: dict[str, Any] = {
-            "physical_dps": pdps,
-            "elemental_dps": edps,
-            "chaos_dps": cdps,
-            "total_dps": total_dps,
-            "attacks_per_second": aps,
-            "critical_hit_chance_pct": crit_chance,
-        }
-        if fire_avg > 0:
-            dps_block["fire_dps"] = round(fire_avg * aps, 2)
-        if cold_avg > 0:
-            dps_block["cold_dps"] = round(cold_avg * aps, 2)
-        if lightning_avg > 0:
-            dps_block["lightning_dps"] = round(lightning_avg * aps, 2)
-        result["dps"] = dps_block
+def _apply_crit_line(line: str, state: _ItemParseState) -> None:
+    crit = _extract_first_float(line.split(":", 1)[1])
+    if crit is not None:
+        state.crit_chance = crit
+        state.properties["critical_hit_chance_pct"] = crit
 
-    # Aggregate resistances & key highlights from mods, and separate rune mods for UI display
+
+def _apply_weapon_stat_line(line: str, state: _ItemParseState) -> bool:
+    if line.startswith(("Quality:", "Kalite:")):
+        val = _extract_first_float(line)
+        state.quality = int(val) if val is not None else state.quality
+        return True
+    if line.startswith(("Attacks per Second:", "Saniye Başına Saldırı:")):
+        _apply_aps_line(line, state)
+        return True
+    if line.startswith(_CRIT_PREFIXES):
+        _apply_crit_line(line, state)
+        return True
+    return False
+
+
+def _apply_defence_line(line: str, state: _ItemParseState) -> bool:
+    if not line.startswith(_DEFENCE_PREFIXES):
+        return False
+    label_prefix = next(p for p in DEFENCE_PREFIX_MAP if line.startswith(p))
+    num = _extract_first_float(line.split(":", 1)[1])
+    if num is not None:
+        state.defences[DEFENCE_PREFIX_MAP[label_prefix]] = num
+    return True
+
+
+def _apply_meta_line(line: str, state: _ItemParseState) -> bool:
+    if line.startswith(("Item Level:", "Eşya Seviyesi:")):
+        val = _extract_first_float(line)
+        if val is not None:
+            state.item_level = int(val)
+        return True
+    if line.startswith(("Sockets:", "Yuvalar:", "Yuva:")):
+        raw_sockets = line.split(":", 1)[1].strip()
+        if raw_sockets:
+            state.sockets = len(_SOCKET_WORD_RE.findall(raw_sockets))
+        return True
+    if line.startswith(_META_PREFIXES):
+        return True
+    low = line.lower()
+    if low in _FLAG_WORDS:
+        state.properties[low] = True
+        return True
+    return False
+
+
+def _consume_section_line(line: str, state: _ItemParseState) -> bool:
+    if _apply_weapon_stat_line(line, state):
+        return True
+    if _apply_damage_line(line, state):
+        return True
+    if _apply_defence_line(line, state):
+        return True
+    return _apply_meta_line(line, state)
+
+
+def _parse_one_section(section: list[str], state: _ItemParseState) -> None:
+    is_meta_section = False
+    section_mods: list[str] = []
+    for line in section:
+        if _consume_section_line(line, state):
+            is_meta_section = True
+        else:
+            section_mods.append(line)
+    if not is_meta_section and section_mods:
+        # Skip pure flavor text sections on Unique items (usually quoted or no numbers & after mods)
+        state.mods.extend(section_mods)
+
+
+def _parse_body_sections(sections: list[list[str]], state: _ItemParseState) -> None:
+    for section in sections:
+        _parse_one_section(section, state)
+
+
+def _build_dps_block(state: _ItemParseState) -> dict[str, float | None]:
+    aps = state.aps
+    phys_avg = state.damage_avgs.get("physical_damage", 0.0)
+    fire_avg = state.damage_avgs.get("fire_damage", 0.0)
+    cold_avg = state.damage_avgs.get("cold_damage", 0.0)
+    lightning_avg = state.damage_avgs.get("lightning_damage", 0.0)
+    ele_avg = fire_avg + cold_avg + lightning_avg + state.damage_avgs.get("elemental_damage", 0.0)
+    chaos_avg = state.damage_avgs.get("chaos_damage", 0.0)
+    if not aps or max(phys_avg, ele_avg, chaos_avg) <= 0:
+        return {}
+    pdps, edps, cdps = round(phys_avg * aps, 2), round(ele_avg * aps, 2), round(chaos_avg * aps, 2)
+    dps_block: dict[str, float | None] = {
+        "physical_dps": pdps,
+        "elemental_dps": edps,
+        "chaos_dps": cdps,
+        "total_dps": round(pdps + edps + cdps, 2),
+        "attacks_per_second": aps,
+        "critical_hit_chance_pct": state.crit_chance,
+    }
+    for avg_val, key in ((fire_avg, "fire_dps"), (cold_avg, "cold_dps"), (lightning_avg, "lightning_dps")):
+        if avg_val > 0:
+            dps_block[key] = round(avg_val * aps, 2)
+    return dps_block
+
+
+def _collect_highlights(mod: str, highlights: dict[str, int]) -> None:
+    for stat_key, pattern in HIGHLIGHT_PATTERNS.items():
+        match = pattern.search(mod)
+        if match:
+            highlights[stat_key] = highlights.get(stat_key, 0) + int(match.group(1))
+
+
+def _collect_mod_stats(mods: list[str]) -> tuple[dict[str, int], dict[str, int], list[str]]:
     res_totals = {"fire": 0, "cold": 0, "lightning": 0, "chaos": 0}
     highlights: dict[str, int] = {}
     rune_mods: list[str] = []
-
-    for mod in result["mods"]:
-        if re.search(r"\((?:rune|r[uü]n)\)\s*$", mod, re.IGNORECASE):
-            cleaned_rune = re.sub(r"\s*\((?:rune|r[uü]n)\)\s*$", "", mod, flags=re.IGNORECASE).strip()
+    for mod in mods:
+        if _RUNE_SUFFIX_RE.search(mod):
+            cleaned_rune = _RUNE_STRIP_RE.sub("", mod).strip()
             if cleaned_rune:
                 rune_mods.append(cleaned_rune)
         if mod.startswith(UNCOUNTED_MOD_PREFIXES):
@@ -469,36 +592,81 @@ def parse_single_item(raw_text: str) -> dict[str, Any]:
             # that grants Bonded modifiers, so it is listed but not counted. PoB2 knows the character.
             continue
         add_mod_resistances(mod, res_totals)
+        _collect_highlights(mod, highlights)
+    return res_totals, highlights, rune_mods
 
-        for stat_key, pattern in HIGHLIGHT_PATTERNS.items():
-            m = pattern.search(mod)
-            if m:
-                highlights[stat_key] = highlights.get(stat_key, 0) + int(m.group(1))
 
-    non_zero_res = {k: v for k, v in res_totals.items() if v}
-    if non_zero_res:
-        non_zero_res["total_elemental_res"] = (
+def _non_zero_resistances(res_totals: dict[str, int]) -> dict[str, int]:
+    non_zero = {k: v for k, v in res_totals.items() if v}
+    if non_zero:
+        non_zero["total_elemental_res"] = (
             res_totals["fire"] + res_totals["cold"] + res_totals["lightning"]
         )
-        result["resistances"] = non_zero_res
+    return non_zero
 
+
+def _strip_empty_sections(result: ParsedItem) -> None:
+    if not result.get("properties"):
+        result.pop("properties", None)
+    if not result.get("defences"):
+        result.pop("defences", None)
+    if not result.get("resistances"):
+        result.pop("resistances", None)
+    if not result.get("highlights"):
+        result.pop("highlights", None)
+
+
+def _finalize_parsed_item(
+    result: ParsedItem,
+    state: _ItemParseState,
+) -> ParsedItem:
+    if state.sockets is not None:
+        result["sockets"] = state.sockets
+    res_totals, highlights, rune_mods = _collect_mod_stats(state.mods)
+    non_zero_res = _non_zero_resistances(res_totals)
+    if non_zero_res:
+        result["resistances"] = non_zero_res
+    result["dps"] = _build_dps_block(state)
     if highlights:
         result["highlights"] = highlights
     if rune_mods:
         result["rune_mods"] = rune_mods
-    if result.get("sockets"):
-        result["empty_sockets"] = max(0, int(result["sockets"]) - len(rune_mods))
-
-    # Clean empty dicts so tool output stays compact for Claude
-    for key in ("properties", "dps", "defences", "resistances", "highlights"):
-        if not result[key]:
-            result.pop(key, None)
-
+    if state.sockets:
+        result["empty_sockets"] = max(0, state.sockets - len(rune_mods))
+    _strip_empty_sections(result)
     return result
 
 
-# A question mark, or the Turkish question particle as a word of its own ("takayım mı", "iyi mi")
-_QUESTION_RE = re.compile(r"\?|\bm[ıiuü](?:y[ıiuü][mz]|s[ıiuü]n(?:[ıiuü]z)?)?\b", re.IGNORECASE)
+def parse_single_item(raw_text: str) -> ParsedItem:
+    """Deterministically parse a single PoE 2 Ctrl+C item block and compute exact DPS & key stats."""
+    sections = _split_item_sections(raw_text)
+    if not sections:
+        return {"error": "Empty item text.", "dps": {}}
+    item_class, rarity, name, base_type = _parse_header(sections[0])
+    state = _ItemParseState()
+    _parse_body_sections(sections[1:], state)
+    result: ParsedItem = {
+        "item_class": item_class,
+        "rarity": rarity,
+        "name": name,
+        "base_type": base_type,
+        "item_level": state.item_level,
+        "quality": state.quality,
+        "properties": state.properties,
+        "dps": {},
+        "defences": state.defences,
+        "resistances": {},
+        "highlights": {},
+        "mods": state.mods,
+    }
+    return _finalize_parsed_item(result, state)
+
+
+def _find_typed_end(lines: list[str], last_sep: int) -> int:
+    end = len(lines)
+    if all(line.strip() for line in lines[: last_sep + 2]):
+        end = next((i for i in range(last_sep + 1, len(lines)) if not lines[i].strip()), end)
+    return next((i for i in range(last_sep + 1, end) if _QUESTION_RE.search(lines[i])), end)
 
 
 def split_typed_text(item_text: str) -> tuple[str, str]:
@@ -512,45 +680,39 @@ def split_typed_text(item_text: str) -> tuple[str, str]:
     last_sep = max((i for i, line in enumerate(lines) if line.strip() == SECTION_SEP), default=-1)
     if last_sep < 0:
         return "\n".join(lines), ""
-    end = len(lines)
-    if all(line.strip() for line in lines[: last_sep + 2]):
-        end = next((i for i in range(last_sep + 1, len(lines)) if not lines[i].strip()), end)
-    end = next((i for i in range(last_sep + 1, end) if _QUESTION_RE.search(lines[i])), end)
+    end = _find_typed_end(lines, last_sep)
     return "\n".join(lines[:end]).strip(), "\n".join(lines[end:]).strip()
 
 
-def parse_poe2_items_with_text(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+def _split_item_chunks(normalized: str) -> list[str]:
+    # Split when multiple items are pasted sequentially (any known Item Class header label)
+    item_class_labels, _ = _known_header_labels()
+    escaped = "|".join(re.escape(lbl) for lbl in sorted(item_class_labels, key=len, reverse=True))
+    split_pattern = rf"(?=(?:^|\n)(?:{escaped})\s*[:：])"
+    return re.split(split_pattern, normalized, flags=re.IGNORECASE)
+
+
+def _parse_chunk(raw_chunk: str) -> tuple[str, ParsedItem] | None:
+    chunk, _typed = split_typed_text(raw_chunk)
+    if not chunk or not is_poe_item_text(chunk):
+        return None
+    parsed = parse_single_item(chunk)
+    return None if "error" in parsed else (chunk, parsed)
+
+
+def parse_poe2_items_with_text(raw_text: str) -> list[tuple[str, ParsedItem]]:
     """``(item text, parsed item)`` for each PoE 2 Ctrl+C item block pasted together."""
     normalized = raw_text.replace("\r\n", "\n").strip()
     if not normalized:
         return []
-
-    # Split when multiple items are pasted sequentially (any known Item Class header label)
-    item_class_labels, _ = _known_header_labels()
-    split_pattern = (
-        r"(?=(?:^|\n)(?:"
-        + "|".join(re.escape(lbl) for lbl in sorted(item_class_labels, key=len, reverse=True))
-        + r")\s*[:：])"
-    )
-    chunks = re.split(split_pattern, normalized, flags=re.IGNORECASE)
-    items: list[tuple[str, dict[str, Any]]] = []
-    for chunk in chunks:
-        chunk, _typed = split_typed_text(chunk)
-        if not chunk or not is_poe_item_text(chunk):
-            continue
-        parsed = parse_single_item(chunk)
-        if "error" not in parsed:
-            items.append((chunk, parsed))
-
+    items = [entry for chunk in _split_item_chunks(normalized) if (entry := _parse_chunk(chunk)) is not None]
     if not items and is_poe_item_text(normalized):
-        text, _typed = split_typed_text(normalized)
-        parsed = parse_single_item(text)
-        if "error" not in parsed:
-            items.append((text, parsed))
-
+        fallback = _parse_chunk(normalized)
+        if fallback is not None:
+            items.append(fallback)
     return items
 
 
-def parse_poe2_items(raw_text: str) -> list[dict[str, Any]]:
+def parse_poe2_items(raw_text: str) -> list[ParsedItem]:
     """Parse one or more PoE 2 Ctrl+C item blocks pasted together."""
     return [parsed for _text, parsed in parse_poe2_items_with_text(raw_text)]

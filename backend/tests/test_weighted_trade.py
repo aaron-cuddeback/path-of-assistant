@@ -16,7 +16,14 @@ from app import pob_parser
 from app.agent import _trade_url_is_tool_shaped
 from app.pob_engine import BACKEND_DIR, PobEngine, find_pob2_install, pob_engine
 from app.tools.trade import build_trade_query, withhold_unknown_league
-from app.weighted_trade import MAX_STAT_FILTERS, STAT_WEIGHTS, build_trade_link, pob_slot, slot_trade_link, weighted_filters
+from app.weighted_trade import (
+    MAX_STAT_FILTERS,
+    STAT_WEIGHTS,
+    build_trade_link,
+    pob_slot,
+    slot_trade_link,
+    weighted_filters,
+)
 
 LIFE, FIRE, SPIRIT_A, SPIRIT_B = "explicit.stat_1", "explicit.stat_2", "explicit.stat_3", "explicit.stat_4"
 MANY = [f"explicit.stat_{n}" for n in range(100, 140)]
@@ -68,7 +75,7 @@ def _answer(mods, minimum=50.0, category="accessory.ring", level=60):
 
 def _link(monkeypatch, answer, slot="Ring 1", extra=None, fallback=FALLBACK):
     monkeypatch.setattr(pob_engine, "trade_weights", lambda *_a: answer)
-    return asyncio.run(slot_trade_link("<xml/>", slot, extra or {}, fallback, _build_link))
+    return asyncio.run(slot_trade_link("<xml/>", slot, extra or {}, fallback, build_link=_build_link))
 
 
 def test_weighted_query_has_the_format_of_pob2_and_of_the_other_links(monkeypatch):
@@ -167,10 +174,10 @@ def test_no_pob2_a_crash_and_a_flask_fall_back_too(monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(pob_engine, "trade_weights", crash)
-    out = asyncio.run(slot_trade_link("<xml/>", "Ring 1", {}, FALLBACK, _build_link))
+    out = asyncio.run(slot_trade_link("<xml/>", "Ring 1", {}, FALLBACK, build_link=_build_link))
     assert out["weighted_unavailable"]["code"] == "engine_error" and out["url"]
     # Not even asked
-    out = asyncio.run(slot_trade_link("<xml/>", "Flask 1", {}, FALLBACK, _build_link))
+    out = asyncio.run(slot_trade_link("<xml/>", "Flask 1", {}, FALLBACK, build_link=_build_link))
     assert out["weighted_unavailable"]["code"] == "unsupported_slot"
 
 
