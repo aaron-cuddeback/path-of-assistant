@@ -577,7 +577,7 @@ def apply_english_metrics(item: dict[str, object], english_text: str) -> None:
     if "error" in english_item:
         return
     if not item.get("name") and english_item.get("name"):
-        item["name"] = english_item["name"]
+        item["name"] = english_item.get("name", "")
     _copy_english_scalars(item, english_item)
     _copy_english_dicts(item, english_item)
 

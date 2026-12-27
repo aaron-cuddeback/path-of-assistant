@@ -443,22 +443,6 @@ def resolve_stat(
     return _ts.resolve_stat(text, stats_data, stat_type, prefer_local=prefer_local, item_class=item_class)
 
 
-def _fold_word(word: str) -> str:
-    """'resistances' -> 'resistance', so singular and plural compare equal ('less' stays)."""
-    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
-
-
-def _stat_words(norm: str) -> frozenset[str]:
-    return frozenset(_fold_word(w) for w in _WORD_RE.findall(norm))
-
-
-def _query_words(norm: str) -> frozenset[str]:
-    words: list[str] = []
-    for word in _WORD_RE.findall(norm):
-        words.extend(_ABBREVIATIONS.get(word, word).split())
-    return frozenset(_fold_word(w) for w in words)
-
-
 def resolve_category(category: str, filters_data: object) -> str | None:
     """Map 'Two Hand Sword', '2h sword' or 'weapon.twosword' to a trade category option."""
     return _tq.resolve_category(category, filters_data)
@@ -479,26 +463,6 @@ def cached_league() -> str:
     entry = _data_cache.get("leagues") or _read_disk_cache(DATA_CACHE_PATH)[0].get("leagues")
     league = pick_default_league(entry[1]) if entry else "Standard"
     return "" if league == "Standard" else league
-
-
-def _num(value: Number) -> Number:
-    """Keep URLs tidy: 12.0 -> 12."""
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
-
-
-def _range(min_value: Number | None = None, max_value: Number | None = None) -> dict[str, Number] | None:
-    value: dict[str, Number] = {}
-    if min_value is not None:
-        value["min"] = _num(min_value)
-    if max_value is not None:
-        value["max"] = _num(max_value)
-    return value or None
-
-
-def _has_non_ascii_letter(text: str) -> bool:
-    return any(ord(ch) > 127 and ch.isalpha() for ch in text)
 
 
 def build_trade_query(spec: Mapping[str, object], data: Mapping[str, object]) -> dict[str, object]:
