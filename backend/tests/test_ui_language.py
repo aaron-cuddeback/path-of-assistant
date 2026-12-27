@@ -4,7 +4,7 @@ from pathlib import Path
 from app.mobalytics_parser import SLOT_LABELS
 from app.passive_tree import get_passive_tree
 
-CHAT_UI = Path(__file__).resolve().parents[2] / "frontend/src/components/ChatInterface.tsx"
+CHAT_UI = Path(__file__).resolve().parents[2] / "frontend/src/components/_ChatInterfacePane.tsx"
 
 
 def test_slot_labels_are_english():

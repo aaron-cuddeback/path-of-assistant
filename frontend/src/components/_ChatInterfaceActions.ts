@@ -38,7 +38,7 @@ import {
 
 type StateSetter<T> = Dispatch<SetStateAction<T>>;
 
-export interface RefBox<T> {
+interface RefBox<T> {
   current: T;
 }
 
