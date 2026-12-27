@@ -8,13 +8,12 @@ import random
 import sys
 import xml.etree.ElementTree as ET
 
-import pytest
-from fastapi.testclient import TestClient
-
 import app.main as main_mod
 import app.passive_respec as respec
+import pytest
 from app.passive_respec import Plan, RespecError, Tree, find_plan, passive_respec
 from app.pob_engine import PobEngine, find_pob2_install
+from fastapi.testclient import TestClient
 
 BASE = {
     "CombinedDPS": 1000.0, "TotalEHP": 1000.0, "FireResist": 75, "ColdResist": 40, "LightningResist": 75,
@@ -472,6 +471,7 @@ def test_api_says_why_there_is_no_result(monkeypatch, session_build):
 def test_cli_asks_the_app_for_a_session_and_calculates_a_stored_build_itself(monkeypatch, tmp_path, capsys):
     from app import pob_parser
     from app.tools import passive_respec_tool
+
     from scripts import poe2_tool
 
     calls = []

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-
 from app import mobalytics_parser
 from app.mobalytics_parser import (
     MOBALYTICS_BLOCKED_MESSAGE,
@@ -146,11 +145,8 @@ def test_extract_slug_label_variants() -> None:
     assert _extract_slug_label("  body-armour  ") == "Body Armour"
 
 
-def test_extract_item_handles_weapon_sets_stats_mods_and_runes() -> None:
-    assert _extract_item("helmet", "not-a-dict") is None
-    assert _extract_item("helmet", {"stats": []}) is None
-
-    weapon_set1 = {
+def _weapon_set1_payload() -> dict[str, object]:
+    return {
         "set1": {
             "uniqueItem": {
                 "slug": "storm-blade",
@@ -178,7 +174,13 @@ def test_extract_item_handles_weapon_sets_stats_mods_and_runes() -> None:
             ],
         }
     }
-    item = _extract_item("mainHand", weapon_set1)
+
+
+def test_extract_item_handles_weapon_set1_stats_mods_and_runes() -> None:
+    assert _extract_item("helmet", "not-a-dict") is None
+    assert _extract_item("helmet", {"stats": []}) is None
+
+    item = _extract_item("mainHand", _weapon_set1_payload())
     assert item is not None
     assert item["slot"] == "mainHand"
     assert item["slot_label"] == "Main Hand"
@@ -197,6 +199,8 @@ def test_extract_item_handles_weapon_sets_stats_mods_and_runes() -> None:
     ]
     assert item["runes"] == ["Iron Rune", "Storm Rune", "Soul Core"]
 
+
+def test_extract_item_handles_weapon_set2_and_flat_slots() -> None:
     set2_item = _extract_item(
         "offHand",
         {
@@ -312,14 +316,15 @@ def test_parse_mobalytics_html_errors() -> None:
     with pytest.raises(json.JSONDecodeError):
         parse_mobalytics_html("<script>window.__PRELOADED_STATE__ = {broken};</script>", BUILD_URL)
 
-    empty_state = {"poe2State": {"apollo": {"graphqlV2": {"queries": [{"state": {"data": [{}]}}]}}}}
+    empty_state: dict[str, object] = {
+        "poe2State": {"apollo": {"graphqlV2": {"queries": [{"state": {"data": [{}]}}]}}}
+    }
     with pytest.raises(ValueError, match="No valid PoE 2 Mobalytics build document"):
         parse_mobalytics_html(_wrap_preloaded_html(empty_state), BUILD_URL)
 
 
-def test_parse_mobalytics_html_multi_variant_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mobalytics_parser, "get_passive_tree", _fake_passive_tree)
-    doc: dict[str, object] = {
+def _sample_multi_variant_doc() -> dict[str, object]:
+    return {
         "author": {"name": "Guide Author"},
         "seo": {"title": "SEO Frost Lich"},
         "slugifiedName": "slug-fallback",
@@ -357,7 +362,11 @@ def test_parse_mobalytics_html_multi_variant_and_fallbacks(monkeypatch: pytest.M
             }
         },
     }
-    parsed = parse_mobalytics_html(_wrap_preloaded_html(_make_state(doc)), BUILD_URL)
+
+
+def test_parse_mobalytics_html_multi_variant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mobalytics_parser, "get_passive_tree", _fake_passive_tree)
+    parsed = parse_mobalytics_html(_wrap_preloaded_html(_make_state(_sample_multi_variant_doc())), BUILD_URL)
     assert parsed["url"] == BUILD_URL
     assert parsed["title"] == "SEO Frost Lich"
     assert parsed["author"] == "Guide Author"
@@ -376,6 +385,9 @@ def test_parse_mobalytics_html_multi_variant_and_fallbacks(monkeypatch: pytest.M
     assert variants[0]["gem_requirements"] == {"int": 120}
     assert variants[1]["items"] == []
 
+
+def test_parse_mobalytics_html_title_and_variant_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mobalytics_parser, "get_passive_tree", _fake_passive_tree)
     minimal_doc: dict[str, object] = {
         "slugifiedName": "slug-only-title",
         "data": {"buildVariants": {"values": [{"id": "solo"}]}},

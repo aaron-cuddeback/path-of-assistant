@@ -16,7 +16,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app._passive_respec_ops import (
     SHARED,
@@ -59,6 +59,7 @@ MAX_POINTS = 15
 SEARCH_SECONDS = 15.0
 MAX_EVALUATIONS = 3000
 _CHUNK = 60  # variants per engine request, so an overlay compare never waits long
+# How many passives a round tries: ones not measured yet, and the best of those measured before
 _FIRST_CANDIDATES = 350
 _NEW_CANDIDATES = 30
 _KNOWN_CANDIDATES = 70
@@ -66,7 +67,9 @@ _SWAP_SIDE = 10
 _CHECKS_PER_STEP = 8
 _FALLBACK_PLANS = 5
 
+# "No loss" allows for rounding only
 _NO_LOSS_PCT = -0.001
+# With the goal DPS (or EHP), how much of the other one may be given up at most, in percent
 OTHER_STAT_FLOOR_PCT = -2.0
 _TIE_BREAK = 0.05
 _MIN_GAIN = 0.1
@@ -76,23 +79,10 @@ PlanKey = tuple[frozenset[tuple[int, int]], frozenset[int]]
 Candidate = tuple[int, int, tuple[int, ...]]
 
 __all__ = [
-    "GOALS",
-    "MAX_EVALUATIONS",
-    "MAX_POINTS",
-    "MODES",
-    "OTHER_STAT_FLOOR_PCT",
-    "SEARCH_SECONDS",
-    "SHARED",
-    "Plan",
-    "RespecError",
-    "Tree",
-    "dps_stat",
-    "find_plan",
-    "keeps_limits",
-    "passive_respec",
-    "pct",
-    "remember_for_chat",
-    "take_chat_result",
+    "GOALS", "MAX_EVALUATIONS", "MAX_POINTS", "MODES", "OTHER_STAT_FLOOR_PCT",
+    "SEARCH_SECONDS", "SHARED", "Plan", "RespecError", "Tree", "dps_stat",
+    "find_plan", "keeps_limits", "passive_respec", "pct",
+    "remember_for_chat", "take_chat_result",
 ]
 
 
@@ -114,7 +104,7 @@ class Plan:
     """A change of the loaded tree: added passives with their weapon set, in pick order, and refunded ones."""
 
     add: tuple[tuple[int, int], ...] = ()
-    remove: frozenset[int] = frozenset()
+    remove: frozenset[int] = field(default_factory=frozenset)
 
     def with_added(self, path: Iterable[int], mode: int) -> Plan:
         return Plan(self.add + tuple((nid, mode) for nid in path), self.remove)
@@ -254,12 +244,12 @@ class _Search:
         self._try_tree = try_tree
         self._deadline = time.monotonic() + seconds
         self._left = max_evaluations
-        self.known: dict[tuple[PlanKey, int], Stats | None] = {(Plan().key, 0): self.base}
+        self._known: dict[tuple[PlanKey, int], Stats | None] = {(Plan().key, 0): self.base}
         self.evaluations = 0
         self.complete = True
         self.attribute: int | None = None
         self.accepted: list[Plan] = []
-        self.gains: dict[tuple[int, int], float] = {}
+        self._gains: dict[tuple[int, int], float] = {}
 
     def variant(self, plan: Plan, attribute: int | None = None) -> dict[str, object]:
         choice = attribute or self.attribute
@@ -271,7 +261,7 @@ class _Search:
             add.append(entry)
         return {"add": add, "remove": sorted(plan.remove)}
 
-    def ask(self, variants: list[dict[str, object]], weapon_set: int) -> list[Stats | None]:
+    def _ask(self, variants: list[dict[str, object]], weapon_set: int) -> list[Stats | None]:
         out: list[Stats | None] = []
         for start in range(0, len(variants), _CHUNK):
             chunk = variants[start : start + _CHUNK]
@@ -288,16 +278,15 @@ class _Search:
         return out
 
     def stats(self, plans: list[Plan], weapon_set: int = 0) -> list[Stats | None]:
-        new = list({p.key: p for p in plans if (p.key, weapon_set) not in self.known}.values())
+        new = list({p.key: p for p in plans if (p.key, weapon_set) not in self._known}.values())
         if new:
-            answers = self.ask([self.variant(p) for p in new], weapon_set)
-            for plan, answer in zip(new, answers, strict=True):
-                self.known[(plan.key, weapon_set)] = answer
-        return [self.known[(p.key, weapon_set)] for p in plans]
+            for plan, answer in zip(new, self._ask([self.variant(p) for p in new], weapon_set), strict=True):
+                self._known[(plan.key, weapon_set)] = answer
+        return [self._known[(p.key, weapon_set)] for p in plans]
 
+    # -- judging ---------------------------------------------------------------
     def value(self, stats: Stats) -> float:
-        dps = pct(self.base.get(self.dps), stats.get(self.dps))
-        ehp = pct(self.base.get("TotalEHP"), stats.get("TotalEHP"))
+        dps, ehp = pct(self.base.get(self.dps), stats.get(self.dps)), pct(self.base.get("TotalEHP"), stats.get("TotalEHP"))
         if self.goal == "no_loss":
             return dps + ehp
         return dps + _TIE_BREAK * ehp if self.goal == "dps" else ehp + _TIE_BREAK * dps
@@ -305,12 +294,8 @@ class _Search:
     def allowed(self, stats: Stats, base: Stats | None = None, *, other_set: bool = False) -> bool:
         """Whether ``stats`` keeps every limit. ``other_set``: of a weapon set the plan is not made for."""
         return check_allowed_stats(
-            base or self.base,
-            stats,
-            self.dps,
-            self.goal,
-            other_stat_floor_pct=OTHER_STAT_FLOOR_PCT,
-            other_set=other_set,
+            base or self.base, stats, self.dps, self.goal,
+            other_stat_floor_pct=OTHER_STAT_FLOOR_PCT, other_set=other_set,
         )
 
     def allowed_everywhere(self, plan: Plan) -> bool:
@@ -325,12 +310,128 @@ class _Search:
 
     def _allowed_in_other_set(self, plan: Plan, number: int) -> bool:
         if number not in self.other_base:
-            base = self.ask([self.variant(Plan())], number)[0]
+            base = self._ask([self.variant(Plan())], number)[0]
             if not base:
                 raise RespecError("calculation_failed", f"PoB2 could not calculate weapon set {number}.")
             self.other_base[number] = base
         other = self.stats([plan], number)[0]
         return bool(other and self.allowed(other, self.other_base[number], other_set=True))
+
+    def _rank_options(
+        self, options: list[tuple[Plan, int]], now: float, *, min_gain: float, strict: bool, by_total: bool
+    ) -> list[tuple[float, Plan]]:
+        ranked: list[tuple[float, Plan]] = []
+        for (plan, cost), stats in zip(options, self.stats([p for p, _ in options]), strict=True):
+            if not stats or (strict and not self.allowed(stats)):
+                continue
+            gain = self.value(stats) - now
+            if gain >= min_gain:
+                ranked.append((gain if by_total else gain / max(cost, 1), plan))
+        return ranked
+
+    def _best(
+        self, current: Plan, options: list[tuple[Plan, int]], *, min_gain: float, strict: bool, by_total: bool
+    ) -> Plan | None:
+        """The option with the most value gained per point (or in total) that keeps every limit."""
+        if not options:
+            return None
+        now = self.value(self.stats([current])[0] or self.base)
+        ranked = self._rank_options(options, now, min_gain=min_gain, strict=strict, by_total=by_total)
+        ranked.sort(key=lambda r: -r[0])
+        if not strict:
+            return ranked[0][1] if ranked else None
+        return next((plan for _, plan in ranked[:_CHECKS_PER_STEP] if self.allowed_everywhere(plan)), None)
+
+    # -- moves -----------------------------------------------------------------
+    def _pick_attribute_for_mode(self, options: list[dict[str, object]], mode: int) -> bool:
+        near = self.tree.paths(Plan(), mode, MAX_POINTS)
+        nid = min((n for n in near if self.tree.nodes[n].get("attribute")), key=lambda n: len(near[n]), default=None)
+        if nid is None:
+            return False
+        plan = Plan(((nid, mode),))
+        answers = self._ask([self.variant(plan, as_int(o.get("index"))) for o in options], 0)
+        scored = [(self.value(s), -i) for i, s in enumerate(answers) if s]
+        if scored:
+            self.attribute = as_int(options[-max(scored)[1]].get("index"))
+        return True
+
+    def choose_attribute(self, options: list[dict[str, object]], modes: Iterable[int]) -> None:
+        """Travel passives give one attribute of choice: take the one that helps this build most."""
+        if not options:
+            return
+        self.attribute = as_int(options[0].get("index"))
+        for mode in modes:
+            if self._pick_attribute_for_mode(options, mode):
+                return
+
+    def _reachable_for_mode(self, plan: Plan, mode: int, left: int) -> list[Candidate]:
+        if left <= 0:
+            return []
+        return [
+            (nid, mode, path)
+            for nid, path in self.tree.paths(plan, mode, left).items()
+            if self.tree.nodes[nid].get("stats") and not self.tree.nodes[nid].get("granted")
+        ]
+
+    def candidates(self, plan: Plan, points: dict[int, int]) -> list[Candidate]:
+        """(passive, weapon set, path) of what is worth trying next: a bounded number, most promising first."""
+        reach: list[Candidate] = []
+        for mode, left in points.items():
+            reach.extend(self._reachable_for_mode(plan, mode, left))
+        new = [c for c in reach if c[:2] not in self._gains]
+        new.sort(key=lambda c: (self.tree.nodes[c[0]].get("type") != "Notable", len(c[2])))
+        known = [c for c in reach if c[:2] in self._gains]
+        known.sort(key=lambda c: -self._gains[c[:2]] / len(c[2]))
+        return new[: _NEW_CANDIDATES if self._gains else _FIRST_CANDIDATES] + known[:_KNOWN_CANDIDATES]
+
+    def measure(self, plan: Plan, chosen: list[Candidate]) -> list[tuple[Plan, int]]:
+        """``plan`` with each candidate, remembering what it gained."""
+        options = [(plan.with_added(path, mode), len(path)) for _, mode, path in chosen]
+        now = self.value(self.stats([plan])[0] or self.base)
+        for (nid, mode, _), stats in zip(chosen, self.stats([p for p, _ in options]), strict=True):
+            self._gains[nid, mode] = self.value(stats) - now if stats else -math.inf
+        return options
+
+    def spend(self, plan: Plan, points: dict[int, int], *, strict: bool = True, by_total: bool = False) -> Plan:
+        """Take helpful passives, best first, until the points of each pool are used or nothing helps."""
+        points = dict(points)
+        while any(points.values()):
+            options = self.measure(plan, self.candidates(plan, points))
+            best = self._best(plan, options, min_gain=_MIN_GAIN, strict=strict, by_total=by_total)
+            if best is None:
+                return plan
+            points[best.add[-1][1]] -= len(best.add) - len(plan.add)
+            plan = best
+            if strict:
+                self.accepted.append(plan)
+        return plan
+
+    def free_refunds(self, plan: Plan, pools: set[int], limit: int) -> Plan:
+        """Refund passives that do not lower the goal at all."""
+        while (left := limit - len(plan.remove)) > 0:
+            options = [(plan.with_removed(b), 1) for b in self.tree.branches(plan, pools, left)]
+            best = self._best(plan, options, min_gain=_NO_LOSS_PCT, strict=True, by_total=True)
+            if best is None:
+                return plan
+            plan = best
+            self.accepted.append(plan)
+        return plan
+
+    def cheapest_refunds(self, plan: Plan, pools: set[int], limit: int) -> list[Plan]:
+        """``plan`` with more and more of the passives refunded that cost the least per point."""
+        out: list[Plan] = []
+        while (left := limit - len(plan.remove)) > 0:
+            options = [(plan.with_removed(b), len(b)) for b in self.tree.branches(plan, pools, left)]
+            now = self.value(self.stats([plan])[0] or self.base)
+            scored = [
+                ((self.value(s) - now) / cost, -i)
+                for i, ((_, cost), s) in enumerate(zip(options, self.stats([p for p, _ in options]), strict=True)) if s
+            ]
+            if not scored:
+                break
+            plan = options[-max(scored)[1]][0]
+            out.append(plan)
+        return out
 
     def open_points(self, plan: Plan, pools: set[int]) -> dict[int, int]:
         """Refunded points of each pool that the plan has not spent again."""
@@ -339,259 +440,98 @@ class _Search:
             out[mode] -= 1
         return out
 
+    def _swap_sources(self, plan: Plan, pools: set[int], limit: int) -> list[Plan]:
+        branches = self.tree.branches(plan, pools, limit - len(plan.remove))
+        now = self.value(self.stats([plan])[0] or self.base)
+        removals = [plan.with_removed(b) for b in branches]
+        weakest = sorted(
+            ((now - self.value(s)) / max(len(p.remove) - len(plan.remove), 1), i)
+            for i, (p, s) in enumerate(zip(removals, self.stats(removals), strict=True)) if s
+        )
+        sources = [removals[i] for _, i in weakest[:_SWAP_SIDE]] + self.cheapest_refunds(plan, pools, limit)
+        return list({p.key: p for p in sources}.values())
 
-def _best_option(
-    search: _Search,
-    current: Plan,
-    options: list[tuple[Plan, int]],
-    *,
-    min_gain: float,
-    strict: bool,
-    by_total: bool,
-) -> Plan | None:
-    if not options:
-        return None
-    now = search.value(search.stats([current])[0] or search.base)
-    ranked = _rank_options(search, options, now, min_gain=min_gain, strict=strict, by_total=by_total)
-    ranked.sort(key=lambda item: -item[0])
-    if not strict:
-        return ranked[0][1] if ranked else None
-    return next((plan for _, plan in ranked[:_CHECKS_PER_STEP] if search.allowed_everywhere(plan)), None)
-
-
-def _rank_options(
-    search: _Search,
-    options: list[tuple[Plan, int]],
-    now: float,
-    *,
-    min_gain: float,
-    strict: bool,
-    by_total: bool,
-) -> list[tuple[float, Plan]]:
-    ranked: list[tuple[float, Plan]] = []
-    for (plan, cost), stats in zip(options, search.stats([p for p, _ in options]), strict=True):
-        if not stats or (strict and not search.allowed(stats)):
-            continue
-        gain = search.value(stats) - now
-        if gain >= min_gain:
-            ranked.append((gain if by_total else gain / max(cost, 1), plan))
-    return ranked
-
-
-def _choose_attribute(search: _Search, options: list[dict[str, object]], modes: Iterable[int]) -> None:
-    """Travel passives give one attribute of choice: take the one that helps this build most."""
-    if not options:
-        return
-    search.attribute = as_int(options[0].get("index"))
-    for mode in modes:
-        if _pick_best_attribute_for_mode(search, options, mode):
-            return
-
-
-def _pick_best_attribute_for_mode(search: _Search, options: list[dict[str, object]], mode: int) -> bool:
-    near = search.tree.paths(Plan(), mode, MAX_POINTS)
-    nid = min((n for n in near if search.tree.nodes[n].get("attribute")), key=lambda n: len(near[n]), default=None)
-    if nid is None:
-        return False
-    plan = Plan(((nid, mode),))
-    answers = search.ask([search.variant(plan, as_int(o.get("index"))) for o in options], 0)
-    scored = [(search.value(s), -i) for i, s in enumerate(answers) if s]
-    if scored:
-        search.attribute = as_int(options[-max(scored)[1]].get("index"))
-    return True
-
-
-def _reachable_for_mode(search: _Search, plan: Plan, mode: int, left: int) -> list[Candidate]:
-    if left <= 0:
-        return []
-    out: list[Candidate] = []
-    for nid, path in search.tree.paths(plan, mode, left).items():
-        node = search.tree.nodes[nid]
-        if node.get("stats") and not node.get("granted"):
-            out.append((nid, mode, path))
-    return out
-
-
-def _candidates(search: _Search, plan: Plan, points: dict[int, int]) -> list[Candidate]:
-    """(passive, weapon set, path) of what is worth trying next: a bounded number, most promising first."""
-    reach: list[Candidate] = []
-    for mode, left in points.items():
-        reach.extend(_reachable_for_mode(search, plan, mode, left))
-    new = [c for c in reach if c[:2] not in search.gains]
-    new.sort(key=lambda c: (search.tree.nodes[c[0]].get("type") != "Notable", len(c[2])))
-    known = [c for c in reach if c[:2] in search.gains]
-    known.sort(key=lambda c: -search.gains[c[:2]] / len(c[2]))
-    cap_new = _NEW_CANDIDATES if search.gains else _FIRST_CANDIDATES
-    return new[:cap_new] + known[:_KNOWN_CANDIDATES]
-
-
-def _measure(search: _Search, plan: Plan, chosen: list[Candidate]) -> list[tuple[Plan, int]]:
-    options = [(plan.with_added(path, mode), len(path)) for _, mode, path in chosen]
-    now = search.value(search.stats([plan])[0] or search.base)
-    for (nid, mode, _), stats in zip(chosen, search.stats([p for p, _ in options]), strict=True):
-        search.gains[(nid, mode)] = search.value(stats) - now if stats else -math.inf
-    return options
-
-
-def _spend(
-    search: _Search, plan: Plan, points: dict[int, int], *, strict: bool = True, by_total: bool = False
-) -> Plan:
-    remaining = dict(points)
-    while any(remaining.values()):
-        options = _measure(search, plan, _candidates(search, plan, remaining))
-        best = _best_option(search, plan, options, min_gain=_MIN_GAIN, strict=strict, by_total=by_total)
-        if best is None:
-            return plan
-        remaining[best.add[-1][1]] -= len(best.add) - len(plan.add)
-        plan = best
-        if strict:
-            search.accepted.append(plan)
-    return plan
-
-
-def _free_refunds(search: _Search, plan: Plan, pools: set[int], limit: int) -> Plan:
-    while (left := limit - len(plan.remove)) > 0:
-        options = [(plan.with_removed(b), 1) for b in search.tree.branches(plan, pools, left)]
-        best = _best_option(search, plan, options, min_gain=_NO_LOSS_PCT, strict=True, by_total=True)
-        if best is None:
-            return plan
-        plan = best
-        search.accepted.append(plan)
-    return plan
-
-
-def _cheapest_refunds(search: _Search, plan: Plan, pools: set[int], limit: int) -> list[Plan]:
-    out: list[Plan] = []
-    while (left := limit - len(plan.remove)) > 0:
-        options = [(plan.with_removed(b), len(b)) for b in search.tree.branches(plan, pools, left)]
-        now = search.value(search.stats([plan])[0] or search.base)
-        scored = [
-            ((search.value(s) - now) / cost, -i)
-            for i, ((_, cost), s) in enumerate(zip(options, search.stats([p for p, _ in options]), strict=True))
-            if s
+    def _swap_options(self, plan: Plan, source: Plan, pools: set[int]) -> list[tuple[Plan, int]]:
+        cost = len(source.remove) - len(plan.remove)
+        open_points = {k: v for k, v in self.open_points(source, pools).items() if v > 0}
+        usable = [
+            c for c in self.candidates(source, open_points)
+            if self.tree.is_connected(self.tree.taken(plan.with_added(c[2], c[1])))
         ]
-        if not scored:
-            break
-        plan = options[-max(scored)[1]][0]
-        out.append(plan)
-    return out
+        self.measure(plan, usable)
+        usable.sort(key=lambda c: -self._gains[c[:2]] / len(c[2]))
+        return [(source.with_added(path, mode), cost) for _, mode, path in usable[:_SWAP_SIDE]]
 
+    def swaps(self, plan: Plan, pools: set[int], limit: int) -> Plan:
+        """Trade weak passives for better ones while a trade improves the goal."""
+        while limit - len(plan.remove) > 0:
+            options: list[tuple[Plan, int]] = []
+            for source in self._swap_sources(plan, pools, limit):
+                options.extend(self._swap_options(plan, source, pools))
+            best = self._best(plan, options, min_gain=_MIN_GAIN, strict=True, by_total=False)
+            if best is None:
+                return plan
+            plan = best
+            self.accepted.append(plan)
+            plan = self.spend(plan, self.open_points(plan, pools))
+        return plan
 
-def _swap_options_for_source(
-    search: _Search, plan: Plan, source: Plan, pools: set[int]
-) -> list[tuple[Plan, int]]:
-    cost = len(source.remove) - len(plan.remove)
-    open_pts = {k: v for k, v in search.open_points(source, pools).items() if v > 0}
-    usable = [
-        c
-        for c in _candidates(search, source, open_pts)
-        if search.tree.is_connected(search.tree.taken(plan.with_added(c[2], c[1])))
-    ]
-    _measure(search, plan, usable)
-    usable.sort(key=lambda c: -search.gains[c[:2]] / len(c[2]))
-    return [(source.with_added(path, mode), cost) for _, mode, path in usable[:_SWAP_SIDE]]
+    def _drop_needless_refund(self, plan: Plan, pools: set[int]) -> Plan | None:
+        open_points = self.open_points(plan, pools)
+        for nid in reversed(self.tree.remove_order(plan)):
+            kept = Plan(plan.add, plan.remove - {nid})
+            if open_points[self.tree.allocated[nid]] > 0 and self.tree.is_playable(kept) and self.allowed_everywhere(kept):
+                return kept
+        return None
 
+    def without_needless_refunds(self, plan: Plan, pools: set[int]) -> Plan:
+        """Keep a passive when the point its refund frees is not used for anything."""
+        while (kept := self._drop_needless_refund(plan, pools)) is not None:
+            plan = kept
+        return plan
 
-def _collect_swap_sources(search: _Search, plan: Plan, pools: set[int], limit: int) -> list[Plan]:
-    left = limit - len(plan.remove)
-    branches = search.tree.branches(plan, pools, left)
-    now = search.value(search.stats([plan])[0] or search.base)
-    removals = [plan.with_removed(b) for b in branches]
-    weakest = sorted(
-        ((now - search.value(s)) / max(len(p.remove) - len(plan.remove), 1), i)
-        for i, (p, s) in enumerate(zip(removals, search.stats(removals), strict=True))
-        if s
-    )
-    sources = [removals[i] for _, i in weakest[:_SWAP_SIDE]] + _cheapest_refunds(search, plan, pools, limit)
-    return list({p.key: p for p in sources}.values())
+    # -- the two modes -----------------------------------------------------------
+    def _run_respec(self, points: int, pools: set[int]) -> list[Plan]:
+        finals: list[Plan] = []
+        free = self.free_refunds(Plan(), pools, points)
+        plan = self.spend(free, self.open_points(free, pools))
+        plan = self.swaps(plan, pools, points)
+        finals.append(plan if self.goal == "no_loss" else self.without_needless_refunds(plan, pools))
+        for source in self.cheapest_refunds(Plan(), pools, points)[-3:]:
+            alt = self.spend(source, self.open_points(source, pools), strict=False)
+            if self.goal != "no_loss":
+                alt = self.without_needless_refunds(alt, pools)
+            if self.allowed_everywhere(alt):
+                finals.append(alt)
+        return finals
 
+    def _eligible_plans(self, finals: list[Plan]) -> list[tuple[Plan, Stats]]:
+        plans = {p.key: p for p in [*finals, *reversed(self.accepted)] if p.add or p.remove}
+        out: list[tuple[Plan, Stats]] = []
+        for p in plans.values():
+            s = self._known.get((p.key, 0))
+            if s is None or (self.goal != "no_loss" and self.value(s) < _MIN_GAIN):
+                continue
+            out.append((p, s))
+        return out
 
-def _swaps(search: _Search, plan: Plan, pools: set[int], limit: int) -> Plan:
-    while limit - len(plan.remove) > 0:
-        options: list[tuple[Plan, int]] = []
-        for source in _collect_swap_sources(search, plan, pools, limit):
-            options.extend(_swap_options_for_source(search, plan, source, pools))
-        best = _best_option(search, plan, options, min_gain=_MIN_GAIN, strict=True, by_total=False)
-        if best is None:
-            return plan
-        plan = best
-        search.accepted.append(plan)
-        plan = _spend(search, plan, search.open_points(plan, pools))
-    return plan
-
-
-def _drop_one_needless_refund(search: _Search, plan: Plan, pools: set[int]) -> Plan | None:
-    open_pts = search.open_points(plan, pools)
-    for nid in reversed(search.tree.remove_order(plan)):
-        kept = Plan(plan.add, plan.remove - {nid})
-        if open_pts[search.tree.allocated[nid]] > 0 and search.tree.is_playable(kept) and search.allowed_everywhere(kept):
-            return kept
-    return None
-
-
-def _without_needless_refunds(search: _Search, plan: Plan, pools: set[int]) -> Plan:
-    while True:
-        kept = _drop_one_needless_refund(search, plan, pools)
-        if kept is None:
-            return plan
-        plan = kept
-
-
-def _run_respec_mode(search: _Search, points: int, pools: set[int]) -> list[Plan]:
-    finals: list[Plan] = []
-    free = _free_refunds(search, Plan(), pools, points)
-    plan = _spend(search, free, search.open_points(free, pools))
-    plan = _swaps(search, plan, pools, points)
-    finals.append(plan if search.goal == "no_loss" else _without_needless_refunds(search, plan, pools))
-    for source in _cheapest_refunds(search, Plan(), pools, points)[-3:]:
-        alt = _spend(search, source, search.open_points(source, pools), strict=False)
-        if search.goal != "no_loss":
-            alt = _without_needless_refunds(search, alt, pools)
-        if search.allowed_everywhere(alt):
-            finals.append(alt)
-    return finals
-
-
-def _eligible_plans(search: _Search, finals: list[Plan]) -> list[tuple[Plan, Stats]]:
-    plans = {p.key: p for p in [*finals, *reversed(search.accepted)] if p.add or p.remove}
-    scored: list[tuple[Plan, Stats]] = []
-    for plan in plans.values():
-        stats = search.known.get((plan.key, 0))
-        if stats is None:
-            continue
-        if search.goal != "no_loss" and search.value(stats) < _MIN_GAIN:
-            continue
-        scored.append((plan, stats))
-    return scored
-
-
-def _rank_final_plans(search: _Search, finals: list[Plan]) -> list[Plan]:
-    known = _eligible_plans(search, finals)
-    # Among equals the plan that frees more points wins
-    known.sort(key=lambda ps: (-round(search.value(ps[1]), 3), len(ps[0].add) - len(ps[0].remove)))
-    return [plan for plan, _ in known]
-
-
-def _run_search(
-    search: _Search,
-    *,
-    mode: str,
-    points: int,
-    pools: set[int],
-    attributes: list[dict[str, object]],
-) -> list[Plan]:
-    finals: list[Plan] = []
-    try:
-        _choose_attribute(search, attributes, sorted(pools))
-        if mode == "next":
-            pool = max(pools)
-            finals.append(_spend(search, Plan(), {pool: points}))
-            finals.append(_spend(search, Plan(), {pool: points}, by_total=True))
-        else:
-            finals.extend(_run_respec_mode(search, points, pools))
-    except _OutOfBudget:
-        pass  # report the best of what was finished
-    return _rank_final_plans(search, finals)
+    def run(self, mode: str, points: int, pools: set[int], attributes: list[dict[str, object]]) -> list[Plan]:
+        """Plans worth reporting, best first."""
+        finals: list[Plan] = []
+        try:
+            self.choose_attribute(attributes, sorted(pools))
+            if mode == "next":
+                pool = max(pools)
+                finals.append(self.spend(Plan(), {pool: points}))
+                finals.append(self.spend(Plan(), {pool: points}, by_total=True))
+            else:
+                finals.extend(self._run_respec(points, pools))
+        except _OutOfBudget:
+            pass  # report the best of what was finished
+        known = self._eligible_plans(finals)
+        # Among equals the plan that frees more points wins
+        known.sort(key=lambda ps: (-round(self.value(ps[1]), 3), len(ps[0].add) - len(ps[0].remove)))
+        return [p for p, _ in known]
 
 
 def _changes(
@@ -661,25 +601,15 @@ def _build_entries(
         return [], []
     remove = [
         format_plan_entry(
-            search.tree.nodes[nid],
-            _canonical(nid),
-            search.tree.allocated[nid],
-            idx,
-            added=False,
-            choice=choice,
-            no_effect=nid in without_effect,
+            search.tree.nodes[nid], _canonical(nid), search.tree.allocated[nid], idx,
+            added=False, choice=choice, no_effect=nid in without_effect,
         )
         for idx, nid in enumerate(search.tree.remove_order(chosen), 1)
     ]
     add = [
         format_plan_entry(
-            search.tree.nodes[nid],
-            _canonical(nid),
-            node_mode,
-            idx,
-            added=True,
-            choice=choice,
-            no_effect=False,
+            search.tree.nodes[nid], _canonical(nid), node_mode, idx,
+            added=True, choice=choice, no_effect=False,
         )
         for idx, (nid, node_mode) in enumerate(search.tree.add_order(chosen), 1)
     ]
@@ -770,9 +700,7 @@ def find_plan(
         seconds=seconds,
         max_evaluations=max_evaluations,
     )
-    candidates = _run_search(
-        search, mode=mode, points=points, pools=pools, attributes=as_dict_list(state.get("attribute_options"))
-    )
+    candidates = search.run(mode, points, pools, as_dict_list(state.get("attribute_options")))
     applied, chosen = _pick_verified_plan(search, candidates, build_xml, engine)
     return _assemble_result(
         search, state, applied, chosen,

@@ -146,6 +146,12 @@ def _allowed_weapon_sets(
     return allowed
 
 
+def _pick_allowed_set(allowed: Mapping[int, bool], selected: int) -> int:
+    if allowed.get(selected):
+        return selected
+    return next((n for n in (1, 2, 3) if allowed[n]), selected)
+
+
 def calculated_weapon_set(
     selected: int,
     skill_els: Sequence[ET.Element],
@@ -156,10 +162,7 @@ def calculated_weapon_set(
     if not skill_els:
         return selected
     attrib = skill_els[_skill_group_index(main_group, len(skill_els))].attrib
-    allowed = _allowed_weapon_sets(attrib, selected, has_third_set)
-    if allowed.get(selected):
-        return selected
-    return next((n for n in (1, 2, 3) if allowed[n]), selected)
+    return _pick_allowed_set(_allowed_weapon_sets(attrib, selected, has_third_set), selected)
 
 
 def _list_field(item_data: Mapping[str, object], key: str) -> list[str]:
@@ -245,6 +248,10 @@ def _ctrl_c_name(parsed: Mapping[str, object], base_type: str) -> str:
     return base_type if base_type else "Item"
 
 
+def _filter_rune_mods(mods: Sequence[str]) -> list[str]:
+    return [m for m in mods if "(rune)" in m.lower()]
+
+
 def _parse_ctrl_c_item(raw_text: str, lines: Sequence[str]) -> dict[str, object] | None:
     parsed = as_dict(parse_single_item(raw_text))
     if "error" in parsed:
@@ -262,29 +269,48 @@ def _parse_ctrl_c_item(raw_text: str, lines: Sequence[str]) -> dict[str, object]
         "modifiers": mods,
         "quality": _num_field(parsed, "quality"),
         "runes": runes,
-        "rune_mods": [m for m in mods if "(rune)" in m.lower()],
+        "rune_mods": _filter_rune_mods(mods),
         "sockets": sockets,
         "parsed_full": parsed,
     }
 
 
+def _apply_rarity_meta(state: _ItemParseState, value: str) -> None:
+    state.rarity = value.strip().title()
+
+
+def _apply_quality_meta(state: _ItemParseState, value: str) -> None:
+    q = to_number(value.strip().lstrip("+").rstrip("%"))
+    state.quality = q if q is not None else 0
+
+
+def _apply_rune_meta(state: _ItemParseState, value: str) -> None:
+    rune_name = _extract_rune_name(f"Rune:{value}")
+    if rune_name is not None:
+        state.runes.append(rune_name)
+
+
+def _apply_sockets_meta(state: _ItemParseState, value: str) -> None:
+    state.sockets = len(value.split())
+
+
+_ITEM_META_HANDLERS = {
+    "Rarity": _apply_rarity_meta,
+    "Quality": _apply_quality_meta,
+    "Rune": _apply_rune_meta,
+    "Sockets": _apply_sockets_meta,
+}
+
+
 def _apply_item_meta_line(state: _ItemParseState, ln: str) -> bool:
-    if ln.startswith("Rarity:"):
-        state.rarity = ln.split(":", 1)[1].strip().title()
-        return True
-    if ln.startswith("Quality:"):
-        q = to_number(ln.split(":", 1)[1].strip().lstrip("+").rstrip("%"))
-        state.quality = q if q is not None else 0
-        return True
-    if ln.startswith("Rune:"):
-        rune_name = _extract_rune_name(ln)
-        if rune_name is not None:
-            state.runes.append(rune_name)
-        return True
-    if ln.startswith("Sockets:"):
-        state.sockets = len(ln.split(":", 1)[1].split())
-        return True
-    return False
+    if ":" not in ln:
+        return False
+    prefix, value = ln.split(":", 1)
+    handler = _ITEM_META_HANDLERS.get(prefix)
+    if handler is None:
+        return False
+    handler(state, value)
+    return True
 
 
 def _append_item_mod(state: _ItemParseState, ln: str) -> None:
@@ -335,9 +361,13 @@ def _try_ctrl_c_item(raw_text: str, lines: Sequence[str]) -> dict[str, object] |
     return _parse_ctrl_c_item(raw_text, lines)
 
 
+def _item_block_lines(raw_text: str) -> list[str]:
+    return [ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()]
+
+
 def parse_pob_item_block(raw_text: str) -> dict[str, object]:
     """Parse PoB XML <Item> text into our standard item dict."""
-    lines = [ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()]
+    lines = _item_block_lines(raw_text)
     ctrl_c = _try_ctrl_c_item(raw_text, lines)
     if ctrl_c is not None:
         return ctrl_c
@@ -477,14 +507,26 @@ def parse_pob_player_stats(build_el: ET.Element | None) -> dict[str, object]:
     return _build_player_stats_dict(*collected)
 
 
+def _parse_bool_input(raw: str) -> object | None:
+    return True if raw.strip().lower() == "true" else None
+
+
+def _parse_str_input(raw: str) -> object | None:
+    sval = raw.strip()
+    return sval if sval else None
+
+
+_CONFIG_INPUT_PARSERS = {
+    "boolean": _parse_bool_input,
+    "number": to_number,
+    "string": _parse_str_input,
+}
+
+
 def _parse_config_input_value(attrib: Mapping[str, str]) -> object | None:
-    if "boolean" in attrib:
-        return True if attrib["boolean"].strip().lower() == "true" else None
-    if "number" in attrib:
-        return to_number(attrib["number"])
-    if "string" in attrib:
-        sval = attrib["string"].strip()
-        return sval if sval else None
+    for key, parser in _CONFIG_INPUT_PARSERS.items():
+        if key in attrib:
+            return parser(attrib[key])
     return None
 
 
@@ -589,6 +631,19 @@ def _squire_item_for_slot(
     return build_item(found[1], mapped_slot, SQUIRE_SLOT_LABELS[mapped_slot])
 
 
+def _squire_items_from_set(
+    squire_set: ET.Element,
+    items_by_id: Mapping[str, dict[str, object]],
+    slot_map: Mapping[str, str],
+) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for slot_el in squire_set.findall("Slot"):
+        item = _squire_item_for_slot(slot_el, items_by_id, slot_map)
+        if item is not None:
+            out.append(item)
+    return out
+
+
 def _collect_squire_items(
     root: ET.Element,
     items_by_id: Mapping[str, dict[str, object]],
@@ -597,8 +652,7 @@ def _collect_squire_items(
     squire_set = find_squire_item_set(root)
     if squire_set is None:
         return []
-    parsed = [_squire_item_for_slot(s, items_by_id, slot_map) for s in squire_set.findall("Slot")]
-    return [item for item in parsed if item is not None]
+    return _squire_items_from_set(squire_set, items_by_id, slot_map)
 
 
 def parse_items_section(
@@ -662,6 +716,7 @@ def _consume_gem_element(
     gem: ET.Element,
     skill_label: str,
     state: _SkillParseState,
+    *,
     supports: list[dict[str, object]],
 ) -> _SkillParseState:
     gname = _gem_name(gem, skill_label)
@@ -690,7 +745,7 @@ def _assemble_skill_dict(gems: Sequence[ET.Element], skill_label: str, source: s
     state = _SkillParseState()
     supports: list[dict[str, object]] = []
     for idx, gem in enumerate(gems):
-        state = _consume_gem_element(idx, gem, skill_label, state, supports)
+        state = _consume_gem_element(idx, gem, skill_label, state, supports=supports)
     state = _ensure_active_skill(state, supports)
     if not state.active_name:
         return None
@@ -705,6 +760,15 @@ def _assemble_skill_dict(gems: Sequence[ET.Element], skill_label: str, source: s
     }
 
 
+def _parse_skill_candidates(candidates: Sequence[ET.Element]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for sk_el in candidates:
+        item = _parse_single_skill_el(sk_el)
+        if item is not None:
+            out.append(item)
+    return out
+
+
 def parse_skills_section(root: ET.Element) -> tuple[list[dict[str, object]], list[ET.Element]]:
     skills_el = root.find("Skills")
     if skills_el is None:
@@ -712,8 +776,7 @@ def parse_skills_section(root: ET.Element) -> tuple[list[dict[str, object]], lis
     target_ss = active_child_set(skills_el, "SkillSet", skills_el.attrib.get("activeSkillSet"))
     skill_parent = target_ss if target_ss is not None else skills_el
     candidates = skill_parent.findall("Skill")
-    parsed = [_parse_single_skill_el(sk_el) for sk_el in candidates]
-    return [item for item in parsed if item is not None], candidates
+    return _parse_skill_candidates(candidates), candidates
 
 
 def _resolve_active_spec(tree_el: ET.Element) -> ET.Element | None:

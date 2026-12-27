@@ -16,7 +16,7 @@ from app._pob_xml_types import active_child_set, as_dict, as_dict_list, as_str, 
 from app.squire import find_squire_item_set
 
 MAX_NOTES_CHARS = 12000
-BUILD_ID_RE = re.compile(r"^[0-9a-f]{40}$")
+BUILD_ID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _ITEM_TAG_RE = re.compile(r"\{[^}]*\}")
 _ITEM_FACT_RE = re.compile(r"^(Item Level|Quality|Sockets|Catalyst\w*|Radius|Limited to): ")
 # Bookkeeping lines of an item that say nothing about the character
@@ -46,8 +46,12 @@ def _buff_lines(root: ET.Element) -> list[str]:
     return out
 
 
+def _stat_pairs(root: ET.Element) -> list[tuple[str, str]]:
+    return [(p.get("stat") or "", _number(p.get("value"))) for p in root.findall("Build/PlayerStat") if p.get("stat")]
+
+
 def _calculated_stats(root: ET.Element) -> list[str]:
-    stats = [(p.get("stat") or "", _number(p.get("value"))) for p in root.findall("Build/PlayerStat") if p.get("stat")]
+    stats = _stat_pairs(root)
     if not stats:
         return []
     shown = ", ".join(f"{name}={value}" for name, value in stats if value not in ("0", "-0"))
@@ -133,11 +137,15 @@ def _add_squire_slots(used: dict[str | None, str], squire_set: ET.Element) -> No
             used.setdefault(iid, f"Squire {slot_el.get('name') or ''}".strip())
 
 
+def _is_item_prop(line: str) -> bool:
+    return bool(_ITEM_FACT_RE.match(line)) or line in ("Corrupted", "Mirrored")
+
+
 def _format_one_equipped_fact(slot: str, lines: Sequence[str] | None) -> str | None:
     if not lines or len(lines) < 2:
         return None
     has_base = len(lines) > 2 and ":" not in lines[2] and lines[0].upper().endswith(("RARE", "UNIQUE"))
-    props = [ln for ln in lines[2:] if _ITEM_FACT_RE.match(ln) or ln in ("Corrupted", "Mirrored")]
+    props = [ln for ln in lines[2:] if _is_item_prop(ln)]
     base_part = [lines[2]] if has_base else []
     return f"- {slot}: " + "; ".join([lines[1], *base_part, *props])
 
@@ -163,6 +171,14 @@ def _format_spare_items(used: dict[str | None, str], by_id: dict[str | None, lis
     return out
 
 
+def _worn_slot_labels(item_set: ET.Element, by_id: dict[str | None, list[str]]) -> list[str]:
+    return [
+        f"{s.get('name')}: {by_id[s.get('itemId')][1]}"
+        for s in item_set.findall("Slot")
+        if len(by_id.get(s.get("itemId")) or []) > 1
+    ]
+
+
 def _format_other_item_sets(
     items_el: ET.Element,
     by_id: dict[str | None, list[str]],
@@ -173,11 +189,7 @@ def _format_other_item_sets(
     for other in items_el.findall("ItemSet"):
         if other is active or other is squire_set:
             continue
-        worn = [
-            f"{s.get('name')}: {by_id[s.get('itemId')][1]}"
-            for s in other.findall("Slot")
-            if len(by_id.get(s.get("itemId")) or []) > 1
-        ]
+        worn = _worn_slot_labels(other, by_id)
         label = other.get("title") or other.get("id")
         out.append(f"- Other item set, not in use ({label}): " + ("; ".join(worn) or "empty"))
     return out
@@ -230,6 +242,11 @@ def _format_inactive_skill(group: ET.Element, skill: ET.Element, in_use: bool) -
     return f"- {where}: " + ", ".join(_gem_text(g) for g in gems)
 
 
+def _group_inactive_skills(group: ET.Element, in_use: bool) -> list[str]:
+    entries = [_format_inactive_skill(group, sk, in_use) for sk in group.findall("Skill")]
+    return [entry for entry in entries if entry is not None]
+
+
 def _skill_sets(root: ET.Element) -> list[str]:
     """Skill groups the summary does not show in full: switched off, or in another skill set."""
     skills_el = root.find("Skills")
@@ -239,8 +256,7 @@ def _skill_sets(root: ET.Element) -> list[str]:
     active = _active(skills_el, "SkillSet", skills_el.get("activeSkillSet"))
     for group in skills_el.findall("SkillSet") or [skills_el]:
         in_use = group is active or group is skills_el
-        entries = [_format_inactive_skill(group, sk, in_use) for sk in group.findall("Skill")]
-        out.extend(entry for entry in entries if entry is not None)
+        out.extend(_group_inactive_skills(group, in_use))
     return ["\n### Skills in PoB2 that are not in use", *out] if out else []
 
 
@@ -354,6 +370,11 @@ def stored_build_xml(build_id: str) -> tuple[str, dict[str, object] | None]:
         return "", {"error": "That PoB2 build is not stored here."}
 
 
+def _find_section_name(parts: Mapping[str, str], section: str) -> str | None:
+    target = section.strip().lower()
+    return next((name for name in parts if name.lower() == target), None)
+
+
 def build_section(build_id: str, section: str | None = None) -> dict[str, object]:
     """One top-level part of a stored PoB2 build file as it is, or the list of parts."""
     xml_text, error = stored_build_xml(build_id)
@@ -366,8 +387,7 @@ def build_section(build_id: str, section: str | None = None) -> dict[str, object
     parts = {el.tag: ET.tostring(el, encoding="unicode").strip() for el in root}
     if not section:
         return {"sections": {name: len(text) for name, text in parts.items()}}
-    target = section.strip().lower()
-    wanted = next((name for name in parts if name.lower() == target), None)
+    wanted = _find_section_name(parts, section)
     if not wanted:
         return {"error": f"No section '{section}'.", "sections": list(parts)}
     return {"section": wanted, "xml": parts[wanted]}

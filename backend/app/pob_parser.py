@@ -11,13 +11,14 @@ import xml.etree.ElementTree as ET
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Protocol
 
 import httpx
 
 from app._pob_xml_icons import apply_resolved_icons, collect_variant_items, fetch_all_icon_urls
 from app._pob_xml_icons import reuse_icons as _reuse_icons_impl
 from app._pob_xml_local import (
+    build_fetch_url,
     collect_local_pob2_builds,
     linux_documents_dirs,
     read_existing_file,
@@ -108,40 +109,22 @@ async def _resolve_raw_code(code_or_url: str) -> tuple[str, str]:
     """Resolve a pobb.in / pastebin URL or raw PoB2 base64 code into (raw_code, source_url)."""
     raw = code_or_url.strip()
     if raw.startswith(("http://", "https://")):
-        parsed = urlparse(raw)
-        hostname = (parsed.hostname or "").lower()
-        host = hostname[4:] if hostname.startswith("www.") else hostname
-        if parsed.scheme != "https" or host not in ALLOWED_POB_HOSTS:
-            raise ValueError(
-                "Only pobb.in and pastebin.com links are supported."
-            )
-
-        # Always rebuild the fetch URL from a fixed scheme+host; never reuse
-        # the user-supplied URL, even for an already-allowlisted host.
-        if host == "pobb.in":
-            path_id = parsed.path.strip("/").split("/")[0]
-            if not path_id:
-                raise ValueError("Invalid pobb.in link.")
-            fetch_url = f"https://pobb.in/{path_id}/raw"
-        else:
-            path_id = parsed.path.strip("/").split("/")[-1]
-            if not path_id:
-                raise ValueError("Invalid pastebin.com link.")
-            fetch_url = f"https://pastebin.com/raw/{path_id}"
-
-        async with httpx.AsyncClient(
-            timeout=20.0,
-            follow_redirects=False,
-            headers={"User-Agent": "PoE2BuildAssistant/1.0"},
-        ) as client:
-            try:
-                async with client.stream("GET", fetch_url) as resp:
-                    text = await read_limited_response(resp, MAX_POB_LINK_RESPONSE_BYTES)
-            except httpx.HTTPError as exc:
-                raise ValueError("Could not fetch the PoB2 link.") from exc
-            return text, raw
-
+        fetch_url = build_fetch_url(raw, ALLOWED_POB_HOSTS)
+        return await _fetch_pob_url(fetch_url), raw
     return raw, ""
+
+
+async def _fetch_pob_url(fetch_url: str) -> str:
+    async with httpx.AsyncClient(
+        timeout=20.0,
+        follow_redirects=False,
+        headers={"User-Agent": "PoE2BuildAssistant/1.0"},
+    ) as client:
+        try:
+            async with client.stream("GET", fetch_url) as resp:
+                return await read_limited_response(resp, MAX_POB_LINK_RESPONSE_BYTES)
+        except httpx.HTTPError as exc:
+            raise ValueError("Could not fetch the PoB2 link.") from exc
 
 
 MAX_DECOMPRESSED_XML_BYTES = 20 * 1024 * 1024  # 20MB is far beyond any real PoB2 build
@@ -173,18 +156,27 @@ def decode_pob_xml(raw_code: str) -> str:
 _parse_pob_item_block = _parse_pob_item_block_impl
 
 
+class _StatPicker(Protocol):
+    def __call__(self, *keys: str) -> int | float | None: ...
+
+
+def _stat_picker(raw_stats: Mapping[str, int | float]) -> _StatPicker:
+    def pick(*keys: str) -> int | float | None:
+        for k in keys:
+            if k in raw_stats:
+                return raw_stats[k]
+        return None
+
+    return pick
+
+
 def _parse_pob_player_stats(build_el: ET.Element | None) -> dict[str, object]:
     """Extract PoB2's datamined/calculated <PlayerStat> values directly from <Build>."""
     collected = collect_raw_player_stats(build_el)
     if collected is None:
         return {}
     raw_stats, dps, dps_source = collected
-
-    def pick(*keys: str) -> int | float | None:
-        for k in keys:
-            if k in raw_stats:
-                return raw_stats[k]
-        return None
+    pick = _stat_picker(raw_stats)
 
     structured: dict[str, object] = {
         "offence": {
@@ -380,7 +372,7 @@ def cache_build_xml(xml_text: str, cache_dir: Path | None = None) -> str | None:
     target_dir = cache_dir or BUILD_XML_CACHE_DIR
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        path = target_dir / f"{hashlib.sha1(xml_text.encode('utf-8')).hexdigest()}.xml"
+        path = target_dir / f"{hashlib.sha256(xml_text.encode('utf-8')).hexdigest()}.xml"
         if not path.exists():
             path.write_text(xml_text, encoding="utf-8")
         return str(path)

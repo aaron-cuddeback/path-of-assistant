@@ -60,11 +60,7 @@ def as_float(val: object) -> float:
 
 
 def as_int(val: object, default: int = 0) -> int:
-    if isinstance(val, bool):
-        return int(val)
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float):
+    if isinstance(val, (bool, int, float)):
         return int(val)
     if isinstance(val, str) and val:
         return int(val)
@@ -174,19 +170,23 @@ def _add_node_links(
             links[other].add(nid)
 
 
+def _collect_mode_nodes(seen: set[int], taken: dict[int, int], mode: int) -> set[int]:
+    return {nid for nid in seen if taken[nid] == mode}
+
+
 def connected_for_mode(
     starts: set[int],
     links: dict[int, set[int]],
     taken: dict[int, int],
     mode: int,
 ) -> set[int]:
-    seen = {nid for nid in starts if nid in taken}
+    seen = set(starts & taken.keys())
     queue: deque[int] = deque(seen)
     allowed_modes = (SHARED, mode)
     while queue:
         curr = queue.popleft()
         _visit_mode_neighbors(links[curr], taken, allowed_modes, seen=seen, queue=queue)
-    return {nid for nid in seen if taken[nid] == mode}
+    return _collect_mode_nodes(seen, taken, mode)
 
 
 def _visit_mode_neighbors(
@@ -222,6 +222,14 @@ def is_path_source(
     return node.get("type") != "AscendClassStart"
 
 
+def _is_available_node(
+    other: int, node: NodeDict, found: dict[int, tuple[int, ...]], taken: dict[int, int]
+) -> bool:
+    if other in found or other in taken:
+        return False
+    return not node.get("alloc")
+
+
 def can_step_to(
     other: int,
     node: NodeDict,
@@ -230,7 +238,7 @@ def can_step_to(
     taken: dict[int, int],
     mode: int,
 ) -> bool:
-    if other in found or other in taken or node.get("alloc"):
+    if not _is_available_node(other, node, found, taken):
         return False
     # Keystones and jewel sockets are always shared: a weapon set cannot path through them
     return mode == SHARED or not node.get("global_only")
@@ -240,17 +248,41 @@ def _row_key(row: RowDict) -> tuple[str, str]:
     return (as_str(row.get("stat")), as_str(row.get("label")))
 
 
+def _present_sides(
+    key: tuple[str, str], old: dict[tuple[str, str], RowDict], new: dict[tuple[str, str], RowDict]
+) -> list[RowDict]:
+    return [side[key] for side in (old, new) if key in side]
+
+
 def _both_hidden(
     key: tuple[str, str], old: dict[tuple[str, str], RowDict], new: dict[tuple[str, str], RowDict]
 ) -> bool:
-    sides = [side[key] for side in (old, new) if key in side]
-    return bool(sides) and all(bool(item.get("hidden")) for item in sides)
+    sides = _present_sides(key, old, new)
+    if not sides:
+        return False
+    return all(bool(item.get("hidden")) for item in sides)
 
 
 def _skip_change(stat_name: str, label: str, diff: float, *, hidden: set[str], seen: set[str]) -> bool:
     if stat_name in hidden or stat_name.startswith("Req"):
         return True
     return abs(diff) <= 0.001 or label in seen
+
+
+def _side_value(mapping: dict[tuple[str, str], RowDict], key: tuple[str, str]) -> float:
+    row = mapping.get(key)
+    return as_float(row.get("value")) if row else 0.0
+
+
+def _make_change_item(row: RowDict, label: str, was: float, now: float) -> dict[str, object]:
+    better = (now > was) == (row.get("better") != "lower")
+    return {
+        "label": label,
+        "before": round(was, 2),
+        "after": round(now, 2),
+        "percent": bool(row.get("percent")),
+        "better": better,
+    }
 
 
 def _row_change_entry(
@@ -264,43 +296,46 @@ def _row_change_entry(
     if _both_hidden(key, old, new):
         return None
     row = old.get(key) or new[key]
-    was = as_float((old.get(key) or {}).get("value"))
-    now = as_float((new.get(key) or {}).get("value"))
+    was, now = _side_value(old, key), _side_value(new, key)
     label = as_str(row.get("label"))
     if _skip_change(key[0], label, now - was, hidden=hidden, seen=seen):
         return None
     seen.add(label)
-    better = (now > was) == (row.get("better") != "lower")
-    return {"label": label, "before": round(was, 2), "after": round(now, 2), "percent": bool(row.get("percent")), "better": better}
+    return _make_change_item(row, label, was, now)
+
+
+def _row_map(rows: Sequence[RowDict]) -> dict[tuple[str, str], RowDict]:
+    return {_row_key(r): r for r in rows}
 
 
 def compute_changes(
     before: Sequence[RowDict], after: Sequence[RowDict], hidden: set[str]
 ) -> list[dict[str, object]]:
     """Every other stat of PoB2's side bar the plan changes, what gets worse first."""
-    old = {_row_key(r): r for r in before}
-    new = {_row_key(r): r for r in after}
-    keys = [*old, *(k for k in new if k not in old)]
+    old, new = _row_map(before), _row_map(after)
     out: list[dict[str, object]] = []
     seen: set[str] = set()
-    for key in keys:
+    for key in {**old, **new}:
         entry = _row_change_entry(key, old, new, hidden=hidden, seen=seen)
         if entry is not None:
             out.append(entry)
     return sorted(out, key=lambda item: bool(item["better"]))
 
 
+def _format_summary_group(result: dict[str, object], key: str, verb: str, sep: str) -> str | None:
+    items = as_dict_list(result.get(key))
+    if not items:
+        return None
+    names = sep.join(as_str(n.get("name")) for n in items)
+    return f"{verb} {len(items)}: {names}"
+
+
 def _summary_parts(result: dict[str, object]) -> list[str]:
-    parts: list[str] = []
-    removed = as_dict_list(result.get("remove"))
-    if removed:
-        names = ", ".join(as_str(n.get("name")) for n in removed)
-        parts.append(f"refund {len(removed)}: {names}")
-    added = as_dict_list(result.get("add"))
-    if added:
-        names = " -> ".join(as_str(n.get("name")) for n in added)
-        parts.append(f"take {len(added)}: {names}")
-    return parts
+    parts = [
+        _format_summary_group(result, "remove", "refund", ", "),
+        _format_summary_group(result, "add", "take", " -> "),
+    ]
+    return [part for part in parts if part is not None]
 
 
 def _summary_metrics(result: dict[str, object]) -> str:
@@ -317,39 +352,56 @@ def _summary_metrics(result: dict[str, object]) -> str:
     )
 
 
-def _summary_notes(result: dict[str, object]) -> str:
-    text = ""
+def _joined_names(items: Iterable[dict[str, object]]) -> str:
+    return ", ".join(as_str(n.get("name")) for n in items)
+
+
+def _worse_note(result: dict[str, object]) -> str:
     worse = [as_str(c.get("label")) for c in as_dict_list(result.get("changes")) if not c.get("better")]
-    if worse:
-        text += " Lower: " + ", ".join(worse) + "."
+    return " Lower: " + ", ".join(worse) + "." if worse else ""
+
+
+def _silent_note(result: dict[str, object]) -> str:
     silent = [as_str(n.get("name")) for n in as_dict_list(result.get("remove")) if n.get("no_effect")]
-    if silent:
-        text += (
-            " PoB2 shows no change at all without " + ", ".join(silent)
-            + ": check whether its condition is only switched off in PoB2's Config."
-        )
+    if not silent:
+        return ""
+    return (
+        " PoB2 shows no change at all without " + ", ".join(silent)
+        + ": check whether its condition is only switched off in PoB2's Config."
+    )
+
+
+def _summary_notes(result: dict[str, object]) -> str:
+    text = _worse_note(result) + _silent_note(result)
     if result.get("mode") == "respec":
         text += _summary_kept_notes(as_dict_list(result.get("kept_condition_off")))
     return text
 
 
-def _summary_kept_notes(kept: list[dict[str, object]]) -> str:
-    text = ""
+def _waiting_kept_note(kept: list[dict[str, object]]) -> str:
     waiting = [as_str(n.get("name")) for n in kept if not n.get("rage_below_maximum")]
-    if waiting:
-        text += (
-            " Kept, because their condition is off in PoB2's Config and PoB2 shows less than they give: "
-            + ", ".join(waiting) + "."
-        )
+    if not waiting:
+        return ""
+    return (
+        " Kept, because their condition is off in PoB2's Config and PoB2 shows less than they give: "
+        + ", ".join(waiting) + "."
+    )
+
+
+def _rage_kept_note(kept: list[dict[str, object]]) -> str:
     for_rage = [n for n in kept if n.get("rage_below_maximum")]
-    if for_rage:
-        rage = as_str_dict(for_rage[0].get("rage_below_maximum"))
-        names = ", ".join(as_str(n.get("name")) for n in for_rage)
-        text += (
-            f" Kept, because PoB2's Config has Rage at {as_float(rage.get('now')):g} "
-            f"of {as_float(rage.get('maximum')):g} and PoB2 shows less than they give at maximum Rage: {names}."
-        )
-    return text
+    if not for_rage:
+        return ""
+    rage = as_str_dict(for_rage[0].get("rage_below_maximum"))
+    return (
+        f" Kept, because PoB2's Config has Rage at {as_float(rage.get('now')):g} "
+        f"of {as_float(rage.get('maximum')):g} and PoB2 shows less than they give at maximum Rage: "
+        f"{_joined_names(for_rage)}."
+    )
+
+
+def _summary_kept_notes(kept: list[dict[str, object]]) -> str:
+    return _waiting_kept_note(kept) + _rage_kept_note(kept)
 
 
 def build_summary(result: dict[str, object]) -> str:
@@ -393,6 +445,11 @@ def format_kept_condition_off(nodes: Iterable[NodeDict]) -> list[dict[str, objec
     return out
 
 
+def _apply_optional_flag(entry: dict[str, object], key: str, value: object) -> None:
+    if value:
+        entry[key] = value
+
+
 def _apply_entry_flags(
     entry: dict[str, object],
     node: NodeDict,
@@ -401,14 +458,20 @@ def _apply_entry_flags(
     choice: str | None,
     no_effect: bool,
 ) -> dict[str, object]:
-    if picks_attribute and choice:
-        entry["attribute"] = choice
-    if no_effect:
-        entry["no_effect"] = True
-    unsupported = node.get("unsupported")
-    if unsupported:
-        entry["not_calculated"] = unsupported
+    _apply_optional_flag(entry, "attribute", choice if picks_attribute else None)
+    _apply_optional_flag(entry, "no_effect", True if no_effect else None)
+    _apply_optional_flag(entry, "not_calculated", node.get("unsupported"))
     return entry
+
+
+def _picks_attribute(node: NodeDict, *, added: bool, choice: str | None) -> bool:
+    return bool(added and choice and node.get("attribute"))
+
+
+def _entry_display(node: NodeDict, *, added: bool, choice: str | None) -> tuple[bool, str, list[str]]:
+    if _picks_attribute(node, added=added, choice=choice) and choice is not None:
+        return True, choice, []
+    return False, as_str(node.get("name")), as_str_list(node.get("stats"))
 
 
 def format_plan_entry(
@@ -421,26 +484,32 @@ def format_plan_entry(
     choice: str | None,
     no_effect: bool,
 ) -> dict[str, object]:
-    picks_attribute = bool(added and node.get("attribute") and choice)
-    name = choice if (picks_attribute and choice is not None) else as_str(node.get("name"))
+    picks_attribute, name, stats = _entry_display(node, added=added, choice=choice)
     entry: dict[str, object] = {
         "id": canonical_id,
         "name": name,
         "type": as_str(node.get("type")),
         "weapon_set": SHARED if node.get("global_only") else node_mode,
         "step": step,
-        "stats": [] if picks_attribute else as_str_list(node.get("stats")),
+        "stats": stats,
     }
     return _apply_entry_flags(entry, node, picks_attribute=picks_attribute, choice=choice, no_effect=no_effect)
+
+
+def _find_attribute_option(
+    options: list[dict[str, object]], chosen_index: int
+) -> dict[str, object] | None:
+    for option in options:
+        if as_int(option.get("index"), -1) == chosen_index:
+            return option
+    return None
 
 
 def attribute_choice_name(state: dict[str, object], chosen_index: int | None) -> str | None:
     if chosen_index is None:
         return None
-    for option in as_dict_list(state.get("attribute_options")):
-        if as_int(option.get("index"), -1) == chosen_index:
-            return as_str(option.get("name")) or None
-    return None
+    option = _find_attribute_option(as_dict_list(state.get("attribute_options")), chosen_index)
+    return (as_str(option.get("name")) or None) if option is not None else None
 
 
 def compute_pools(weapon_set: int | None, mode: str, active: int) -> set[int]:
@@ -456,6 +525,29 @@ def _stat_floor(goal: str, target_goal: str, other_stat_floor_pct: float, *, oth
     return other_stat_floor_pct if may_fall else _NO_LOSS_PCT
 
 
+def _minion_life_ok(base: Stats, stats: Stats, dps_key: str, goal: str) -> bool:
+    if dps_key != "MinionDPS" or goal != "no_loss":
+        return True
+    # EHP is the player's: minions that die sooner are a loss too
+    return pct(base.get("MinionLife"), stats.get("MinionLife")) >= _NO_LOSS_PCT
+
+
+def _floors_ok(
+    base: Stats,
+    stats: Stats,
+    dps_key: str,
+    goal: str,
+    *,
+    other_stat_floor_pct: float,
+    other_set: bool,
+) -> bool:
+    dps_floor = _stat_floor(goal, "ehp", other_stat_floor_pct, other_set=other_set)
+    ehp_floor = _stat_floor(goal, "dps", other_stat_floor_pct, other_set=other_set)
+    dps_ok = pct(base.get(dps_key), stats.get(dps_key)) >= dps_floor
+    ehp_ok = pct(base.get("TotalEHP"), stats.get("TotalEHP")) >= ehp_floor
+    return dps_ok and ehp_ok
+
+
 def check_allowed_stats(
     base: Stats,
     stats: Stats,
@@ -467,13 +559,8 @@ def check_allowed_stats(
 ) -> bool:
     if not keeps_limits(base, stats):
         return False
-    if dps_key == "MinionDPS" and goal == "no_loss":
-        # EHP is the player's: minions that die sooner are a loss too
-        if pct(base.get("MinionLife"), stats.get("MinionLife")) < _NO_LOSS_PCT:
-            return False
-    dps_floor = _stat_floor(goal, "ehp", other_stat_floor_pct, other_set=other_set)
-    ehp_floor = _stat_floor(goal, "dps", other_stat_floor_pct, other_set=other_set)
-    return (
-        pct(base.get(dps_key), stats.get(dps_key)) >= dps_floor
-        and pct(base.get("TotalEHP"), stats.get("TotalEHP")) >= ehp_floor
+    if not _minion_life_ok(base, stats, dps_key, goal):
+        return False
+    return _floors_ok(
+        base, stats, dps_key, goal, other_stat_floor_pct=other_stat_floor_pct, other_set=other_set
     )

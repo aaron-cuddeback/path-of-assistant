@@ -3,13 +3,35 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+import sys
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
+from typing import Protocol, TypeGuard, runtime_checkable
 from urllib.parse import urlparse
 
-import httpx
-
 from app._pob_xml_types import LocalBuildDict, as_float, is_obj_tuple
+
+
+class _HeadersLike(Protocol):
+    def get(self, key: str, /) -> str | None: ...
+
+
+class _HttpResponseLike(Protocol):
+    status_code: int
+    headers: _HeadersLike
+
+    def raise_for_status(self) -> object: ...
+    def aiter_bytes(self) -> AsyncIterator[bytes]: ...
+
+
+@runtime_checkable
+class _CallableObj(Protocol):
+    def __call__(self, *args: object) -> object: ...
+
+
+def _is_callable_obj(val: object) -> TypeGuard[_CallableObj]:
+    return callable(val)
+
 
 _POB_FOLDER_NAMES = ("Path of Building (PoE2)", "Path of Building Community (PoE2)")
 _DOC_SUBDIRS = ("Documents", "OneDrive/Documents", "Belgeler", "OneDrive/Belgeler")
@@ -42,7 +64,7 @@ def build_fetch_url(raw: str, allowed_hosts: set[str]) -> str:
     return _format_allowed_raw_url(host, parsed.path)
 
 
-def _check_response_headers(resp: httpx.Response, max_bytes: int) -> None:
+def _check_response_headers(resp: _HttpResponseLike, max_bytes: int) -> None:
     if resp.status_code in (301, 302, 303, 307, 308):
         raise ValueError("The PoB2 link returned a redirect and was rejected.")
     resp.raise_for_status()
@@ -51,7 +73,7 @@ def _check_response_headers(resp: httpx.Response, max_bytes: int) -> None:
         raise ValueError("The PoB2 link returned an unexpectedly large response.")
 
 
-async def read_limited_response(resp: httpx.Response, max_bytes: int) -> str:
+async def read_limited_response(resp: _HttpResponseLike, max_bytes: int) -> str:
     _check_response_headers(resp, max_bytes)
     chunks: list[bytes] = []
     total = 0
@@ -70,7 +92,7 @@ def _invoke_shell_docs() -> str:
     windll: object = getattr(ctypes, "windll", None)
     shell32: object = getattr(windll, "shell32", None)
     sh_get: object = getattr(shell32, "SHGetFolderPathW", None)
-    if callable(sh_get) and sh_get(None, 5, None, 0, buf) == 0:
+    if _is_callable_obj(sh_get) and sh_get(None, 5, None, 0, buf) == 0:
         return str(buf.value)
     return ""
 
@@ -86,11 +108,11 @@ def _query_windows_shell_docs() -> Path | None:
 def _enter_winreg_key(key_ctx: object, query_val: object) -> object:
     enter: object = getattr(key_ctx, "__enter__", None)
     exit_fn: object = getattr(key_ctx, "__exit__", None)
-    if not callable(enter) or not callable(exit_fn):
+    if not _is_callable_obj(enter) or not _is_callable_obj(exit_fn):
         return None
     key = enter()
     try:
-        return query_val(key, "Personal") if callable(query_val) else None
+        return query_val(key, "Personal") if _is_callable_obj(query_val) else None
     finally:
         exit_fn(None, None, None)
 
@@ -101,12 +123,14 @@ def _read_winreg_value(key_ctx: object, query_val: object) -> object:
 
 
 def _open_winreg_personal(subkey: str) -> object:
+    if sys.platform != "win32":
+        return None
     import winreg
 
     open_key: object = getattr(winreg, "OpenKey", None)
     hkcu: object = getattr(winreg, "HKEY_CURRENT_USER", None)
     query_val: object = getattr(winreg, "QueryValueEx", None)
-    if not callable(open_key) or hkcu is None:
+    if not _is_callable_obj(open_key) or hkcu is None:
         return None
     return _read_winreg_value(open_key(hkcu, subkey), query_val)
 
@@ -169,13 +193,21 @@ def _read_user_dirs_lines(user_dirs: Path) -> list[str]:
         return []
 
 
+def _collect_xdg_docs(lines: Sequence[str], home: Path) -> list[Path]:
+    out: list[Path] = []
+    for line in lines:
+        path = _parse_xdg_docs_line(line, home)
+        if path is not None:
+            out.append(path)
+    return out
+
+
 def linux_documents_dirs(platform_name: str) -> list[Path]:
     if platform_name == "win32":
         return []
     home = Path.home()
     xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
-    lines = _read_user_dirs_lines(xdg_config / "user-dirs.dirs")
-    return [path for line in lines if (path := _parse_xdg_docs_line(line, home)) is not None]
+    return _collect_xdg_docs(_read_user_dirs_lines(xdg_config / "user-dirs.dirs"), home)
 
 
 def _append_pob_folders(target: list[Path], docs_dir: Path) -> None:
@@ -263,6 +295,16 @@ def _build_file_entry(xml_file: Path, seen: set[str]) -> LocalBuildDict | None:
     })
 
 
+def _unique_build_entries(xml_files: Sequence[Path]) -> list[LocalBuildDict]:
+    seen: set[str] = set()
+    entries: list[LocalBuildDict] = []
+    for xml_file in xml_files:
+        entry = _build_file_entry(xml_file, seen)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
 def collect_local_pob2_builds(
     platform_name: str,
     win_docs: Sequence[Path],
@@ -271,7 +313,6 @@ def collect_local_pob2_builds(
     xml_files: list[Path] = []
     for directory in _collect_candidate_build_dirs(platform_name, win_docs, linux_docs):
         xml_files.extend(_list_xml_files(directory))
-    seen: set[str] = set()
-    entries = [entry for f in xml_files if (entry := _build_file_entry(f, seen)) is not None]
+    entries = _unique_build_entries(xml_files)
     entries.sort(key=lambda x: as_float(x.get("modified_at")) or 0.0, reverse=True)
     return entries

@@ -16,7 +16,7 @@ from app.passive_tree import get_passive_tree
 
 logger = logging.getLogger(__name__)
 
-MOBALYTICS_HEADERS = {
+MOBALYTICS_HEADERS: dict[str, str] = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -45,7 +45,7 @@ SLOT_LABELS: dict[str, str] = {
     "charm3": "Charm 3",
 }
 
-SLOT_ORDER = list(SLOT_LABELS.keys())
+SLOT_ORDER: list[str] = list(SLOT_LABELS.keys())
 
 PRELOADED_RE = re.compile(
     r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});?\s*</script>", re.S
@@ -56,9 +56,15 @@ MOBALYTICS_BLOCKED_MESSAGE = (
     "Path of Building 2 (your local PoB2 save, a pobb.in link or a PoB2 share code), then download the guide's .zip "
     'on Mobalytics and add it with "Add guide" in the app\'s Equipment tab.'
 )
-_CHALLENGE_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "cf-browser-verification", "attention required")
-_IGNORED_SKILL_NAMES = frozenset({"punch", "bow shot"})
-_MODIFIER_FIELDS = ("modifiers", "explicitDescriptions", "implicitDescriptions")
+_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "cf-browser-verification",
+    "attention required",
+)
+_IGNORED_SKILL_NAMES: frozenset[str] = frozenset({"punch", "bow shot"})
+_MODIFIER_FIELDS: tuple[str, ...] = ("modifiers", "explicitDescriptions", "implicitDescriptions")
 _RICH_TEXT_TYPENAME = "NgfDocumentCmWidgetRichTextSimplifiedV2"
 _VARIANTS_TYPENAME = "NgfDocumentCmWidgetContentVariantsV1"
 
@@ -420,14 +426,15 @@ def _parse_variant(idx: int, raw_variant: Mapping[str, object], ctx: _VariantCon
     default_title = f"Variant {idx + 1}" if ctx.multi else "Main Build"
     vtitle = ctx.variant_titles.get(vid) or default_title
     skill_gems = _get_dict(raw_variant, "skillGems")
-    return BuildVariantDict({
+    variant: dict[str, object] = {
         "id": vid,
         "title": vtitle,
         "items": _parse_variant_items(raw_variant.get("equipment")),
         "skills": _extract_skills(skill_gems),
         "gem_requirements": _get_dict(skill_gems, "gemRequirements"),
         "passives": _resolve_passive_nodes(raw_variant.get("passiveTree"), ctx.class_name, ctx.ascendancy),
-    })
+    }
+    return BuildVariantDict(variant)
 
 
 def _extract_build_title(doc: Mapping[str, object], doc_data: Mapping[str, object]) -> str:
@@ -462,7 +469,7 @@ def parse_mobalytics_html(html: str, url: str) -> BuildDict:
     )
     variants = [_parse_variant(idx, v, ctx) for idx, v in enumerate(raw_variants)]
 
-    return BuildDict({
+    build: dict[str, object] = {
         "url": url,
         "title": _extract_build_title(doc, doc_data),
         "author": _get_str(_get_dict(doc, "author"), "name"),
@@ -471,7 +478,8 @@ def parse_mobalytics_html(html: str, url: str) -> BuildDict:
         "ascendancy": ascendancy,
         "guide_notes": _collect_rich_text(content_blocks),
         "variants": variants,
-    })
+    }
+    return BuildDict(build)
 
 
 def _read_challenge_body(resp: httpx.Response) -> str:
@@ -485,13 +493,14 @@ def _is_bot_challenge(resp: httpx.Response) -> bool:
     """True for a Cloudflare challenge / block page (HTTP 403, 429 or 503), not for an ordinary error."""
     if resp.status_code not in (403, 429, 503):
         return False
-    if str(resp.headers.get("cf-mitigated") or "").lower() == "challenge":
+    mitigated: object = resp.headers.get("cf-mitigated")
+    if str(mitigated or "").lower() == "challenge":
         return True
     body = _read_challenge_body(resp)
     if any(marker in body for marker in _CHALLENGE_MARKERS):
         return True
-    server = str(resp.headers.get("server") or "").lower()
-    return resp.status_code == 403 and "cloudflare" in server
+    server: object = resp.headers.get("server")
+    return resp.status_code == 403 and "cloudflare" in str(server or "").lower()
 
 
 async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
@@ -501,7 +510,8 @@ async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
     cached_raw: object = await cache.get(cache_key)
     cached = _as_str_dict(cached_raw)
     if cached is not None:
-        return BuildDict({**cached, "cached": True})
+        cached_build: dict[str, object] = {**cached, "cached": True}
+        return BuildDict(cached_build)
 
     async with httpx.AsyncClient(
         timeout=30.0,
@@ -519,4 +529,6 @@ async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
 
     parsed = parse_mobalytics_html(html, validated_url)
     await cache.set(cache_key, parsed)
-    return BuildDict({**parsed, "cached": False})
+    fresh_build: dict[str, object] = dict(parsed)
+    fresh_build["cached"] = False
+    return BuildDict(fresh_build)

@@ -11,13 +11,12 @@ import json
 import logging
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, TypeVar, overload
+from typing import Literal, overload
 
 from app._pob_xml_types import as_dict, as_dict_list, as_str, as_str_list
 from app.pob_engine import find_pob2_install, pob_engine
 
 logger = logging.getLogger(__name__)
-_T = TypeVar("_T")
 _GemStrKey = Literal["name", "id", "type", "tags", "description", "family", "weapon"]
 
 
@@ -30,21 +29,6 @@ class GemDict(dict[str, object]):
     def __getitem__(self, key: str) -> object: ...
     def __getitem__(self, key: str) -> object:
         return super().__getitem__(key)
-
-    @overload
-    def get(self, key: _GemStrKey, default: None = None) -> str | None: ...
-    @overload
-    def get(self, key: _GemStrKey, default: _T) -> str | _T: ...
-    @overload
-    def get(self, key: Literal["tier", "max_level"], default: None = None) -> int | None: ...
-    @overload
-    def get(self, key: Literal["tier", "max_level"], default: _T) -> int | _T: ...
-    @overload
-    def get(self, key: str, default: None = None) -> object: ...
-    @overload
-    def get(self, key: str, default: _T) -> object | _T: ...
-    def get(self, key: str, default: object = None) -> object:
-        return super().get(key, default)
 
 
 class GemList(list[dict[str, object]]):
@@ -200,28 +184,35 @@ def _resolve_limit(limit_arg: tuple[int, ...], limit: int | None) -> int:
     return _DEFAULT_LIMIT if limit is None else limit
 
 
+def _skill_entries(usable: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    # A weapon's own attack or a skill from an item or the tree takes supports too; a real gem goes first.
+    return sorted((g for g in usable if not g.get("support")), key=_granted)
+
+
+def _similar_skill_names(skills: Sequence[dict[str, object]], wanted: str) -> list[str]:
+    return [as_str(g.get("name")) for g in skills if wanted in as_str(g.get("name")).lower()][:10]
+
+
 def _filter_for_skill(
-    usable: list[dict[str, object]],
-    found: list[dict[str, object]],
+    usable: Sequence[dict[str, object]],
+    found: Sequence[dict[str, object]],
     for_skill: str,
 ) -> tuple[list[dict[str, object]] | None, dict[str, object]]:
     wanted = for_skill.strip().lower()
-    # A weapon's own attack or a skill from an item or the tree takes supports too; a real gem goes first.
-    skills = sorted((g for g in usable if not g.get("support")), key=_granted)
+    skills = _skill_entries(usable)
     skill = next((g for g in skills if as_str(g.get("name")).lower() == wanted), None)
     if skill is None:
-        near = [as_str(g.get("name")) for g in skills if wanted in as_str(g.get("name")).lower()][:10]
-        return None, {"error": f"No skill named '{for_skill}'.", "similar": near}
+        return None, {"error": f"No skill named '{for_skill}'.", "similar": _similar_skill_names(skills, wanted)}
     filtered = [g for g in found if g.get("support") and can_support(g, skill)]
     return filtered, {"for_skill": as_str(skill.get("name")), "note": _FOR_SKILL_NOTE}
 
 
 def _filter_by_name_and_query(
-    found: list[dict[str, object]],
+    found: Sequence[dict[str, object]],
     name: str | None,
     query: str | None,
 ) -> list[dict[str, object]]:
-    result = found
+    result = list(found)
     if name:
         needle = name.strip().lower()
         result = [g for g in result if needle in as_str(g.get("name")).lower()]
@@ -231,7 +222,7 @@ def _filter_by_name_and_query(
 
 
 def _format_gem_results(
-    found: list[dict[str, object]],
+    found: Sequence[dict[str, object]],
     limit: int,
     out: dict[str, object],
 ) -> dict[str, object]:
@@ -243,8 +234,8 @@ def _format_gem_results(
 
 
 def _filter_by_skill_or_kind(
-    usable: list[dict[str, object]],
-    found: list[dict[str, object]],
+    usable: Sequence[dict[str, object]],
+    found: Sequence[dict[str, object]],
     for_skill: str | None,
     kind: str,
 ) -> tuple[list[dict[str, object]] | None, dict[str, object]]:
@@ -253,7 +244,7 @@ def _filter_by_skill_or_kind(
     if kind != "all":
         want_support = kind == "support"
         return [g for g in found if bool(g.get("support")) == want_support], {}
-    return found, {}
+    return list(found), {}
 
 
 def search_gems(

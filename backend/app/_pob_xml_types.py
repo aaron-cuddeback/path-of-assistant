@@ -5,9 +5,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypeGuard, TypeVar, overload
-
-_T = TypeVar("_T")
+from typing import Literal, TypeGuard, overload
 
 _BuildStrKey = Literal[
     "url",
@@ -38,29 +36,6 @@ class BuildVariantDict(dict[str, object]):
     def __getitem__(self, key: str) -> object:
         return super().__getitem__(key)
 
-    @overload
-    def get(self, key: Literal["id", "title"], default: None = None) -> str | None: ...
-    @overload
-    def get(self, key: Literal["id", "title"], default: _T) -> str | _T: ...
-    @overload
-    def get(self, key: Literal["passives", "gem_requirements"], default: None = None) -> dict[str, object] | None: ...
-    @overload
-    def get(self, key: Literal["passives", "gem_requirements"], default: _T) -> dict[str, object] | _T: ...
-    @overload
-    def get(
-        self, key: Literal["items", "swap_items", "squire_items", "skills"], default: None = None
-    ) -> list[dict[str, object]] | None: ...
-    @overload
-    def get(
-        self, key: Literal["items", "swap_items", "squire_items", "skills"], default: _T
-    ) -> list[dict[str, object]] | _T: ...
-    @overload
-    def get(self, key: str, default: None = None) -> object: ...
-    @overload
-    def get(self, key: str, default: _T) -> object | _T: ...
-    def get(self, key: str, default: object = None) -> object:
-        return super().get(key, default)
-
 
 class BuildDict(dict[str, object]):
     """Typed dictionary wrapper for a parsed PoB2 or Mobalytics build."""
@@ -75,33 +50,6 @@ class BuildDict(dict[str, object]):
     def __getitem__(self, key: str) -> object: ...
     def __getitem__(self, key: str) -> object:
         return super().__getitem__(key)
-
-    @overload
-    def get(self, key: _BuildStrKey, default: None = None) -> str | None: ...
-    @overload
-    def get(self, key: _BuildStrKey, default: _T) -> str | _T: ...
-    @overload
-    def get(self, key: Literal["pob_xml_path"], default: None = None) -> str | None: ...
-    @overload
-    def get(self, key: Literal["pob_xml_path"], default: _T) -> str | _T: ...
-    @overload
-    def get(self, key: Literal["variants"], default: None = None) -> list[BuildVariantDict] | None: ...
-    @overload
-    def get(self, key: Literal["variants"], default: _T) -> list[BuildVariantDict] | _T: ...
-    @overload
-    def get(self, key: Literal["pob_stats", "pob_config"], default: None = None) -> dict[str, object] | None: ...
-    @overload
-    def get(self, key: Literal["pob_stats", "pob_config"], default: _T) -> dict[str, object] | _T: ...
-    @overload
-    def get(self, key: Literal["local_changes", "tags"], default: None = None) -> list[object] | None: ...
-    @overload
-    def get(self, key: Literal["local_changes", "tags"], default: _T) -> list[object] | _T: ...
-    @overload
-    def get(self, key: str, default: None = None) -> object: ...
-    @overload
-    def get(self, key: str, default: _T) -> object | _T: ...
-    def get(self, key: str, default: object = None) -> object:
-        return super().get(key, default)
 
 
 class LocalBuildDict(dict[str, object]):
@@ -127,7 +75,8 @@ def active_child_set(parent: ET.Element, tag: str, active_id: str | None) -> ET.
     children = parent.findall(tag)
     if not children:
         return None
-    return _match_child_id(children, active_id) or children[0]
+    matched = _match_child_id(children, active_id)
+    return matched if matched is not None else children[0]
 
 
 def csv_digit_ids(raw: str | None) -> list[str]:
