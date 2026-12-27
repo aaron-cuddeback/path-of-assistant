@@ -6,7 +6,6 @@ import {
   type ModelMode,
   type ParsedPoEItem,
   type PassivePlan,
-  type SessionDetail,
   type SessionSummary,
   type SourcesMode,
   type StreamEvent,
@@ -22,79 +21,82 @@ import {
   undoOverlayLocalChanges,
   updateSession,
 } from "@/lib/api";
+import type { ChatWorkbenchAction } from "@/lib/chatWorkbenchReducer";
 import { errorText } from "@/lib/translate";
 import {
-  EMPTY_MEMORY,
-  MESSAGE_WINDOW_SIZE,
   type TranslateFn,
   type UIMessage,
   type WorkspaceTab,
   isBuildSource,
-  normalizeEnvTitle,
   quickParseItemPreview,
   splitPoeItemChunks,
-  toUIMessage,
 } from "./_ChatInterfaceHelpers";
-
-type StateSetter<T> = Dispatch<SetStateAction<T>>;
+import type { ComposerHandle } from "./_ChatInterfaceHooks";
 
 interface RefBox<T> {
   current: T;
 }
 
-export interface ChatActionContext {
+export interface SessionActionDeps {
   sessions: SessionSummary[];
   activeSessionId: string | null;
   activeEnvKey: string;
   activeEnvTitle: string;
+  isStreaming: boolean;
+  dispatch: Dispatch<ChatWorkbenchAction>;
+  setBuildStageOpen: (open: boolean) => void;
+  clearAttachments: () => void;
+  clearComposer: () => void;
+  detachStream: () => void;
+}
+
+export interface BuildImportDeps {
+  activeSessionId: string | null;
   loadedBuild: MobalyticsBuild | null;
+  mobaLoading: boolean;
+  dispatch: Dispatch<ChatWorkbenchAction>;
+  setBuildStageOpen: (open: boolean) => void;
+  setWorkspaceTab: (tab: WorkspaceTab) => void;
+  clearAttachedElements: () => void;
+  t: TranslateFn;
+}
+
+export interface OverlayLaunchDeps {
+  dispatch: Dispatch<ChatWorkbenchAction>;
+  t: TranslateFn;
+}
+
+export interface UndoLocalDeps {
+  activeSessionId: string | null;
+  activeSessionIdRef: RefBox<string | null>;
+  undoingLocal: boolean;
+  dispatch: Dispatch<ChatWorkbenchAction>;
+}
+
+export interface PastedItemDeps {
+  setAttachedElements: Dispatch<SetStateAction<AttachedBuildElement[]>>;
+  focusComposer: () => void;
+}
+
+export interface SendMessageDeps extends BuildImportDeps {
+  activeEnvKey: string;
+  activeEnvTitle: string;
   activeVariantIdx: number;
   messages: UIMessage[];
   input: string;
   mode: ModelMode;
   sourcesMode: SourcesMode;
   isStreaming: boolean;
-  mobaLoading: boolean;
-  undoingLocal: boolean;
   attachedElements: AttachedBuildElement[];
   attachedImages: string[];
   abortRef: RefBox<AbortController | null>;
   turnIdRef: RefBox<string | null>;
   followChatRef: RefBox<boolean>;
   activeSessionIdRef: RefBox<string | null>;
-  textareaRef: RefBox<HTMLTextAreaElement | null>;
-  setSessions: StateSetter<SessionSummary[]>;
-  setActiveSessionId: StateSetter<string | null>;
-  setActiveEnvKey: StateSetter<string>;
-  setActiveEnvTitle: StateSetter<string>;
-  setActiveTitle: StateSetter<string>;
-  setActiveMemory: StateSetter<CharacterMemory>;
-  setLoadedBuild: StateSetter<MobalyticsBuild | null>;
-  setBuildStageOpen: StateSetter<boolean>;
-  setMobaUrl: StateSetter<string>;
-  setMobaLoading: StateSetter<boolean>;
-  setMobaError: StateSetter<string | null>;
-  setOverlayLaunching: StateSetter<boolean>;
-  setOverlayStatus: StateSetter<string | null>;
-  setUndoingLocal: StateSetter<boolean>;
-  setActiveVariantIdx: StateSetter<number>;
-  setWorkspaceTab: StateSetter<WorkspaceTab>;
-  setAttachedElements: StateSetter<AttachedBuildElement[]>;
-  setAttachedImages: StateSetter<string[]>;
-  setImageNotice: StateSetter<string | null>;
-  setMessages: StateSetter<UIMessage[]>;
-  setVisibleCount: StateSetter<number>;
-  setInput: StateSetter<string>;
-  setIsStreaming: StateSetter<boolean>;
-  detachStream: () => void;
+  composerRef: RefBox<ComposerHandle | null>;
+  clearComposer: () => void;
   markPlanOnTree: (plan: PassivePlan) => void;
   shownSubtitle: (subtitle: string) => string;
-  t: TranslateFn;
-}
-
-interface SessionFallback {
-  envKey: string;
-  envTitle: string;
 }
 
 interface PastedItemCardEntry {
@@ -129,44 +131,13 @@ interface AttachedPartition {
   build: AttachedBuildElement[];
 }
 
-function resetTransientComposerState(ctx: ChatActionContext): void {
-  ctx.setActiveVariantIdx(0);
-  ctx.setAttachedElements([]);
-  ctx.setAttachedImages([]);
-  ctx.setImageNotice(null);
-  ctx.setVisibleCount(MESSAGE_WINDOW_SIZE);
-}
-
-function applySessionBuildState(ctx: ChatActionContext, build: MobalyticsBuild | null): void {
-  ctx.setLoadedBuild(build);
-  ctx.setBuildStageOpen(Boolean(build));
-  ctx.setMobaUrl(build ? build.url : "");
-}
-
-function applyLoadedSessionState(
-  ctx: ChatActionContext,
-  detail: SessionDetail,
-  fallback: SessionFallback
-): void {
-  ctx.setActiveSessionId(detail.id);
-  ctx.setActiveEnvKey(detail.env_key ? detail.env_key : fallback.envKey);
-  ctx.setActiveEnvTitle(fallback.envTitle);
-  ctx.setActiveTitle(detail.title);
-  ctx.setActiveMemory(detail.character_memory ? detail.character_memory : EMPTY_MEMORY);
-  applySessionBuildState(ctx, detail.loaded_build ?? null);
-  resetTransientComposerState(ctx);
-}
-
-export async function loadSessionAction(ctx: ChatActionContext, sid: string): Promise<void> {
-  if (ctx.isStreaming) ctx.detachStream();
+export async function loadSessionAction(deps: SessionActionDeps, sid: string): Promise<void> {
+  if (deps.isStreaming) deps.detachStream();
   try {
     const detail = await getSession(sid);
-    applyLoadedSessionState(ctx, detail, {
-      envKey: "general",
-      envTitle: normalizeEnvTitle(detail.env_title),
-    });
-    const stored = detail.messages ? detail.messages : [];
-    ctx.setMessages(stored.map(toUIMessage));
+    deps.dispatch({ type: "session_applied", detail });
+    deps.setBuildStageOpen(Boolean(detail.loaded_build));
+    deps.clearAttachments();
   } catch (err) {
     console.warn("Failed to load session:", err);
   }
@@ -177,11 +148,11 @@ function newSessionTitle(envKey: string, envTitle: string): string {
 }
 
 export async function createNewSessionInEnvAction(
-  ctx: ChatActionContext,
+  deps: SessionActionDeps,
   envKey = "general",
   envTitle = "General"
 ): Promise<void> {
-  if (ctx.isStreaming) ctx.detachStream();
+  if (deps.isStreaming) deps.detachStream();
   try {
     const created = await createSession(
       newSessionTitle(envKey, envTitle),
@@ -189,169 +160,133 @@ export async function createNewSessionInEnvAction(
       envKey,
       envTitle
     );
-    ctx.setSessions((prev) => [created, ...prev]);
-    applyLoadedSessionState(ctx, created, {
-      envKey,
-      envTitle: created.env_title ? created.env_title : envTitle,
+    deps.dispatch({ type: "session_prepended", session: created });
+    deps.dispatch({
+      type: "session_applied",
+      detail: created,
+      fallbackEnvKey: envKey,
+      fallbackEnvTitle: created.env_title ? created.env_title : envTitle,
     });
-    ctx.setMessages([]);
-    ctx.setInput("");
+    deps.setBuildStageOpen(Boolean(created.loaded_build));
+    deps.clearComposer();
   } catch (err) {
     console.warn("Failed to create session:", err);
-    ctx.setActiveSessionId(null);
-    ctx.setMessages([]);
+    deps.dispatch({ type: "session_reset_empty" });
   }
-}
-
-function resetEmptySessionState(ctx: ChatActionContext): void {
-  ctx.setActiveSessionId(null);
-  ctx.setActiveEnvKey("general");
-  ctx.setActiveEnvTitle("General");
-  ctx.setActiveTitle("New Build Session");
-  ctx.setActiveMemory(EMPTY_MEMORY);
-  ctx.setLoadedBuild(null);
-  ctx.setMessages([]);
 }
 
 async function selectAfterDelete(
-  ctx: ChatActionContext,
+  deps: SessionActionDeps,
   remaining: SessionSummary[]
 ): Promise<void> {
   if (remaining.length > 0) {
-    await loadSessionAction(ctx, remaining[0].id);
+    await loadSessionAction(deps, remaining[0].id);
     return;
   }
-  resetEmptySessionState(ctx);
+  deps.dispatch({ type: "session_reset_empty" });
 }
 
-export async function deleteSessionAction(ctx: ChatActionContext, sid: string): Promise<void> {
+export async function deleteSessionAction(deps: SessionActionDeps, sid: string): Promise<void> {
   try {
     await deleteSession(sid);
-    const remaining = ctx.sessions.filter((s) => s.id !== sid);
-    ctx.setSessions(remaining);
-    if (ctx.activeSessionId === sid) {
-      await selectAfterDelete(ctx, remaining);
+    const remaining = deps.sessions.filter((s) => s.id !== sid);
+    deps.dispatch({ type: "sessions_loaded", sessions: remaining });
+    if (deps.activeSessionId === sid) {
+      await selectAfterDelete(deps, remaining);
     }
   } catch (err) {
     console.warn("Failed to delete session:", err);
   }
 }
 
-function mergeUpdatedSession(s: SessionSummary, updated: SessionDetail): SessionSummary {
-  if (s.id !== updated.id) return s;
-  return {
-    ...s,
-    title: updated.title,
-    character_memory: updated.character_memory,
-    updated_at: updated.updated_at,
-  };
-}
-
 export async function saveMemoryAction(
-  ctx: ChatActionContext,
+  deps: SessionActionDeps,
   newTitle: string,
   newMemory: CharacterMemory
 ): Promise<void> {
-  const sid = ctx.activeSessionId;
+  const sid = deps.activeSessionId;
   if (!sid) {
-    const created = await createSession(newTitle, newMemory, ctx.activeEnvKey, ctx.activeEnvTitle);
-    ctx.setSessions((prev) => [created, ...prev]);
-    ctx.setActiveSessionId(created.id);
-    ctx.setActiveTitle(created.title);
-    ctx.setActiveMemory(created.character_memory);
+    const created = await createSession(
+      newTitle,
+      newMemory,
+      deps.activeEnvKey,
+      deps.activeEnvTitle
+    );
+    deps.dispatch({ type: "session_prepended", session: created });
+    deps.dispatch({
+      type: "session_applied",
+      detail: created,
+      fallbackEnvKey: deps.activeEnvKey,
+      fallbackEnvTitle: deps.activeEnvTitle,
+    });
     return;
   }
   const updated = await updateSession(sid, { title: newTitle, character_memory: newMemory });
-  ctx.setActiveTitle(updated.title);
-  ctx.setActiveMemory(updated.character_memory);
-  ctx.setSessions((prev) => prev.map((s) => mergeUpdatedSession(s, updated)));
+  deps.dispatch({ type: "session_updated", session: updated });
 }
 
-export async function launchOverlayAction(ctx: ChatActionContext): Promise<void> {
-  ctx.setOverlayLaunching(true);
-  ctx.setMobaError(null);
+export async function launchOverlayAction(deps: OverlayLaunchDeps): Promise<void> {
+  deps.dispatch({ type: "flags_patched", patch: { overlayLaunching: true, mobaError: null } });
   try {
     const res = await launchInGameOverlay();
     const key = res.already_running ? "nav.overlay_active" : "nav.overlay_launched";
-    ctx.setOverlayStatus(ctx.t(key));
+    deps.dispatch({ type: "flags_patched", patch: { overlayStatus: deps.t(key) } });
     window.setTimeout(() => {
-      ctx.setOverlayStatus(null);
+      deps.dispatch({ type: "flags_patched", patch: { overlayStatus: null } });
     }, 4000);
   } catch (err) {
-    ctx.setMobaError(errorText("err.overlay_launch", err));
+    deps.dispatch({
+      type: "flags_patched",
+      patch: { mobaError: errorText("err.overlay_launch", err) },
+    });
   } finally {
-    ctx.setOverlayLaunching(false);
+    deps.dispatch({ type: "flags_patched", patch: { overlayLaunching: false } });
   }
 }
 
-async function executeUndoLocalChanges(ctx: ChatActionContext, sid: string): Promise<void> {
-  ctx.setUndoingLocal(true);
-  ctx.setMobaError(null);
+async function executeUndoLocalChanges(deps: UndoLocalDeps, sid: string): Promise<void> {
+  deps.dispatch({ type: "flags_patched", patch: { undoingLocal: true, mobaError: null } });
   try {
     const res = await undoOverlayLocalChanges(sid);
-    if (ctx.activeSessionIdRef.current === sid) ctx.setLoadedBuild(res.loaded_build);
+    if (deps.activeSessionIdRef.current === sid) {
+      deps.dispatch({ type: "build_equipped", build: res.loaded_build });
+    }
   } catch (err) {
-    ctx.setMobaError(errorText("err.undo", err));
+    deps.dispatch({ type: "flags_patched", patch: { mobaError: errorText("err.undo", err) } });
   } finally {
-    ctx.setUndoingLocal(false);
+    deps.dispatch({ type: "flags_patched", patch: { undoingLocal: false } });
   }
 }
 
-export async function undoLocalChangesAction(ctx: ChatActionContext): Promise<void> {
-  const sid = ctx.activeSessionId;
-  if (!sid) return;
-  if (ctx.undoingLocal) return;
-  await executeUndoLocalChanges(ctx, sid);
+export async function undoLocalChangesAction(deps: UndoLocalDeps): Promise<void> {
+  const sid = deps.activeSessionId;
+  if (!sid || deps.undoingLocal) return;
+  await executeUndoLocalChanges(deps, sid);
 }
 
-function orDefaultMemory(mem: CharacterMemory | undefined): CharacterMemory {
-  return mem ? mem : EMPTY_MEMORY;
+function dispatchImportedBuild(deps: BuildImportDeps, parsed: MobalyticsBuild): void {
+  deps.dispatch({ type: "build_imported", build: parsed });
+  deps.setBuildStageOpen(true);
+  deps.setWorkspaceTab("equipment");
+  deps.clearAttachedElements();
 }
 
-function toSessionMessages(session: SessionDetail): UIMessage[] {
-  const stored = session.messages ? session.messages : [];
-  return stored.map(toUIMessage);
-}
-
-function applyImportedBuildSession(ctx: ChatActionContext, parsed: MobalyticsBuild): void {
-  const s = parsed.session;
-  if (!s) return;
-  ctx.setActiveSessionId(s.id);
-  ctx.setActiveEnvKey(pickNonEmptyText(s.env_key, parsed.url));
-  ctx.setActiveEnvTitle(pickNonEmptyText(s.env_title, parsed.title));
-  ctx.setActiveTitle(s.title);
-  ctx.setActiveMemory(orDefaultMemory(s.character_memory));
-  ctx.setMessages(toSessionMessages(s));
-  ctx.setSessions((prev) => [s, ...prev.filter((item) => item.id !== s.id)]);
-}
-
-function applyImportedBuild(ctx: ChatActionContext, parsed: MobalyticsBuild): void {
-  ctx.setLoadedBuild(parsed);
-  ctx.setBuildStageOpen(true);
-  ctx.setActiveVariantIdx(0);
-  ctx.setWorkspaceTab("equipment");
-  ctx.setAttachedElements([]);
-  applyImportedBuildSession(ctx, parsed);
-}
-
-function shouldProceedSyncLocal(ctx: ChatActionContext): boolean {
-  const localChanges = ctx.loadedBuild?.local_changes?.length ?? 0;
+function shouldProceedSyncLocal(deps: BuildImportDeps): boolean {
+  const localChanges = deps.loadedBuild?.local_changes?.length ?? 0;
   if (localChanges === 0) return true;
-  return window.confirm(ctx.t("local.refresh_confirm", { n: localChanges }));
+  return window.confirm(deps.t("local.refresh_confirm", { n: localChanges }));
 }
 
-export async function syncLocalPoBAction(ctx: ChatActionContext): Promise<void> {
-  if (ctx.mobaLoading) return;
-  if (!shouldProceedSyncLocal(ctx)) return;
-  ctx.setMobaLoading(true);
-  ctx.setMobaError(null);
+export async function syncLocalPoBAction(deps: BuildImportDeps): Promise<void> {
+  if (deps.mobaLoading || !shouldProceedSyncLocal(deps)) return;
+  deps.dispatch({ type: "flags_patched", patch: { mobaLoading: true, mobaError: null } });
   try {
-    const parsed = await syncLocalPoB2Build(ctx.activeSessionId);
-    applyImportedBuild(ctx, parsed);
+    const parsed = await syncLocalPoB2Build(deps.activeSessionId);
+    dispatchImportedBuild(deps, parsed);
   } catch (err) {
-    ctx.setMobaError(errorText("err.refresh", err));
+    deps.dispatch({ type: "flags_patched", patch: { mobaError: errorText("err.refresh", err) } });
   } finally {
-    ctx.setMobaLoading(false);
+    deps.dispatch({ type: "flags_patched", patch: { mobaLoading: false } });
   }
 }
 
@@ -366,22 +301,21 @@ async function fetchImportedBuild(
 }
 
 export async function importBuildAction(
-  ctx: ChatActionContext,
+  deps: BuildImportDeps,
   source: string
 ): Promise<boolean> {
   const clean = source.trim();
-  if (!clean || ctx.mobaLoading) return false;
-  ctx.setMobaLoading(true);
-  ctx.setMobaError(null);
+  if (!clean || deps.mobaLoading) return false;
+  deps.dispatch({ type: "flags_patched", patch: { mobaLoading: true, mobaError: null } });
   try {
-    const parsed = await fetchImportedBuild(clean, ctx.activeSessionId);
-    applyImportedBuild(ctx, parsed);
+    const parsed = await fetchImportedBuild(clean, deps.activeSessionId);
+    dispatchImportedBuild(deps, parsed);
     return true;
   } catch (err) {
-    ctx.setMobaError(errorText("err.import", err));
+    deps.dispatch({ type: "flags_patched", patch: { mobaError: errorText("err.import", err) } });
     return false;
   } finally {
-    ctx.setMobaLoading(false);
+    deps.dispatch({ type: "flags_patched", patch: { mobaLoading: false } });
   }
 }
 
@@ -438,52 +372,49 @@ function finishCardParsing(el: AttachedBuildElement, cardId: string): AttachedBu
 }
 
 async function parseAndUpdatePastedCard(
-  ctx: ChatActionContext,
+  deps: PastedItemDeps,
   entry: PastedItemCardEntry
 ): Promise<void> {
   try {
     const items = await parsePoE2Items(entry.chunk);
     const parsed = items[0];
     if (!parsed) return;
-    ctx.setAttachedElements((prev) =>
+    deps.setAttachedElements((prev) =>
       prev.map((el) => updateCardWithParsedItem(el, entry.cardId, parsed))
     );
   } catch (err) {
     console.warn("Failed to parse pasted item:", err);
-    ctx.setAttachedElements((prev) =>
+    deps.setAttachedElements((prev) =>
       prev.map((el) => finishCardParsing(el, entry.cardId))
     );
   }
 }
 
-export function attachPastedItemTextAction(
-  ctx: ChatActionContext,
-  rawItemText: string
-): void {
+export function attachPastedItemTextAction(deps: PastedItemDeps, rawItemText: string): void {
   const chunks = splitPoeItemChunks(rawItemText);
   if (chunks.length === 0) return;
   const newCards = chunks.map(buildPastedItemCard);
-  ctx.setAttachedElements((prev) => [...prev, ...newCards.map((c) => c.card)]);
-  ctx.textareaRef.current?.focus();
-  void Promise.allSettled(newCards.map((entry) => parseAndUpdatePastedCard(ctx, entry)));
+  deps.setAttachedElements((prev) => [...prev, ...newCards.map((c) => c.card)]);
+  deps.focusComposer();
+  void Promise.allSettled(newCards.map((entry) => parseAndUpdatePastedCard(deps, entry)));
 }
 
-function hasComposerContent(ctx: ChatActionContext, rawContent: string): boolean {
+function hasComposerContent(deps: SendMessageDeps, rawContent: string): boolean {
   if (rawContent) return true;
-  return ctx.attachedElements.length > 0 || ctx.attachedImages.length > 0;
+  return deps.attachedElements.length > 0 || deps.attachedImages.length > 0;
 }
 
-function shouldSkipSend(ctx: ChatActionContext, rawContent: string): boolean {
-  return ctx.isStreaming || !hasComposerContent(ctx, rawContent);
+function shouldSkipSend(deps: SendMessageDeps, rawContent: string): boolean {
+  return deps.isStreaming || !hasComposerContent(deps, rawContent);
 }
 
 function isStandaloneBuildImport(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   rawContent: string,
   onlyElement?: AttachedBuildElement
 ): boolean {
   if (onlyElement) return false;
-  if (ctx.attachedElements.length > 0 || ctx.attachedImages.length > 0) return false;
+  if (deps.attachedElements.length > 0 || deps.attachedImages.length > 0) return false;
   return isBuildSource(rawContent);
 }
 
@@ -499,54 +430,54 @@ function partitionAttached(attached: AttachedBuildElement[]): AttachedPartition 
   };
 }
 
-function pastedQuestionText(ctx: ChatActionContext, pastedCount: number): string {
-  return pastedCount >= 2 ? ctx.t("chat.q_compare_items") : ctx.t("chat.q_analyze_item");
+function pastedQuestionText(deps: SendMessageDeps, pastedCount: number): string {
+  return pastedCount >= 2 ? deps.t("chat.q_compare_items") : deps.t("chat.q_analyze_item");
 }
 
 function buildOrImageQuestion(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   buildCount: number,
   imageCount: number,
   buildNames: string
 ): string {
-  if (buildCount > 0) return ctx.t("chat.q_why_used", { names: buildNames });
-  return imageCount > 0 ? ctx.t("chat.q_screenshot") : "";
+  if (buildCount > 0) return deps.t("chat.q_why_used", { names: buildNames });
+  return imageCount > 0 ? deps.t("chat.q_screenshot") : "";
 }
 
 function resolveDefaultContent(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   partition: AttachedPartition,
   imageCount: number,
   buildNames: string
 ): string {
   if (partition.pasted.length > 0 && partition.build.length === 0) {
-    return pastedQuestionText(ctx, partition.pasted.length);
+    return pastedQuestionText(deps, partition.pasted.length);
   }
-  return buildOrImageQuestion(ctx, partition.build.length, imageCount, buildNames);
+  return buildOrImageQuestion(deps, partition.build.length, imageCount, buildNames);
 }
 
 function buildDisplayContent(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   rawContent: string,
   content: string,
   meta: { showPrefix: boolean; buildNames: string }
 ): string {
   if (meta.showPrefix) {
-    return `[${ctx.t("chat.selected", { names: meta.buildNames })}]\n${rawContent}`;
+    return `[${deps.t("chat.selected", { names: meta.buildNames })}]\n${rawContent}`;
   }
   return content;
 }
 
 function resolveInitialAttachments(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   onlyElement?: AttachedBuildElement
 ): { currentImages: string[]; currentAttached: AttachedBuildElement[] } {
   if (onlyElement) {
     return { currentImages: [], currentAttached: [onlyElement] };
   }
   return {
-    currentImages: [...ctx.attachedImages],
-    currentAttached: [...ctx.attachedElements],
+    currentImages: [...deps.attachedImages],
+    currentAttached: [...deps.attachedElements],
   };
 }
 
@@ -555,36 +486,39 @@ function shouldShowSelectionPrefix(rawContent: string, partition: AttachedPartit
 }
 
 function createSendDraft(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   rawContent: string,
   onlyElement?: AttachedBuildElement
 ): SendDraft {
-  const { currentImages, currentAttached } = resolveInitialAttachments(ctx, onlyElement);
+  const { currentImages, currentAttached } = resolveInitialAttachments(deps, onlyElement);
   const partition = partitionAttached(currentAttached);
   const buildNames = partition.build
-    .map((e) => `${e.name} (${ctx.shownSubtitle(e.subtitle)})`)
+    .map((e) => `${e.name} (${deps.shownSubtitle(e.subtitle)})`)
     .join(", ");
   const content = rawContent
     ? rawContent
-    : resolveDefaultContent(ctx, partition, currentImages.length, buildNames);
+    : resolveDefaultContent(deps, partition, currentImages.length, buildNames);
   const showPrefix = shouldShowSelectionPrefix(rawContent, partition);
-  const displayContent = buildDisplayContent(ctx, rawContent, content, { showPrefix, buildNames });
+  const displayContent = buildDisplayContent(deps, rawContent, content, { showPrefix, buildNames });
   return { content, displayContent, currentAttached, currentImages, onlyElement };
 }
 
-async function ensureSessionForMessage(ctx: ChatActionContext): Promise<string | null> {
-  if (ctx.activeSessionId) return ctx.activeSessionId;
+async function ensureSessionForMessage(deps: SendMessageDeps): Promise<string | null> {
+  if (deps.activeSessionId) return deps.activeSessionId;
   try {
     const created = await createSession(
       "New Build Session",
       undefined,
-      ctx.activeEnvKey,
-      ctx.activeEnvTitle
+      deps.activeEnvKey,
+      deps.activeEnvTitle
     );
-    ctx.setActiveSessionId(created.id);
-    ctx.setActiveTitle(created.title);
-    ctx.setActiveMemory(created.character_memory ? created.character_memory : EMPTY_MEMORY);
-    ctx.setSessions((prev) => [created, ...prev]);
+    deps.dispatch({ type: "session_prepended", session: created });
+    deps.dispatch({
+      type: "session_applied",
+      detail: created,
+      fallbackEnvKey: deps.activeEnvKey,
+      fallbackEnvTitle: deps.activeEnvTitle,
+    });
     return created.id;
   } catch (err) {
     console.warn("Failed to create session for message:", err);
@@ -618,93 +552,31 @@ function buildLoadedBuildContext(
   };
 }
 
-function appendStatusIfNew(msg: UIMessage, label: string): UIMessage {
-  const existing = msg.statuses ?? [];
-  if (existing[existing.length - 1] === label) return msg;
-  return { ...msg, statuses: [...existing, label] };
-}
-
-function applyTerminalEventToMessage(msg: UIMessage, event: StreamEvent): UIMessage {
-  if (event.type === "done") return { ...msg, isStreaming: false };
-  if (event.type === "error") return { ...msg, isStreaming: false, error: event.message };
-  return msg;
-}
-
-function applyMetaEventToMessage(msg: UIMessage, event: StreamEvent): UIMessage {
-  if (event.type === "passive_plan") return { ...msg, passivePlan: event.plan };
-  if (event.type === "citations") return { ...msg, sources: event.sources };
-  return applyTerminalEventToMessage(msg, event);
-}
-
-function applyStreamEventToMessage(msg: UIMessage, event: StreamEvent): UIMessage {
-  if (event.type === "status") return appendStatusIfNew(msg, event.label);
-  if (event.type === "token") return { ...msg, content: msg.content + event.text };
-  if (event.type === "comparisons") return { ...msg, comparisons: event.comparisons };
-  return applyMetaEventToMessage(msg, event);
-}
-
-function applyBuildUpdatedEvent(
-  ctx: ChatActionContext,
-  event: Extract<StreamEvent, { type: "build_updated" }>
-): void {
-  if (event.session_id !== ctx.activeSessionIdRef.current) return;
-  ctx.setLoadedBuild(event.loaded_build ?? null);
-  ctx.setActiveMemory(event.character_memory ? event.character_memory : EMPTY_MEMORY);
-}
-
-function applySessionUpdatedEvent(ctx: ChatActionContext, s: SessionSummary): void {
-  ctx.setActiveTitle(s.title);
-  ctx.setActiveMemory(s.character_memory ? s.character_memory : EMPTY_MEMORY);
-  ctx.setSessions((prev) => [s, ...prev.filter((item) => item.id !== s.id)]);
-}
-
 function maybeMarkPassivePlan(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   event: StreamEvent,
   sid: string | null
 ): void {
   if (event.type !== "passive_plan") return;
-  if (sid === ctx.activeSessionIdRef.current) ctx.markPlanOnTree(event.plan);
+  if (sid === deps.activeSessionIdRef.current) deps.markPlanOnTree(event.plan);
 }
 
-function handleStreamEvent(
-  ctx: ChatActionContext,
-  event: StreamEvent,
-  meta: StreamMeta
-): void {
-  if (event.type === "build_updated") {
-    applyBuildUpdatedEvent(ctx, event);
+function handleStreamEvent(deps: SendMessageDeps, event: StreamEvent, meta: StreamMeta): void {
+  if (event.type === "build_updated" && event.session_id !== deps.activeSessionIdRef.current) {
     return;
   }
-  maybeMarkPassivePlan(ctx, event, meta.sid);
-  if (event.type === "session_updated") {
-    applySessionUpdatedEvent(ctx, event.session);
-    return;
-  }
-  ctx.setMessages((prev) =>
-    prev.map((msg) => (msg.id === meta.assistantId ? applyStreamEventToMessage(msg, event) : msg))
-  );
+  maybeMarkPassivePlan(deps, event, meta.sid);
+  deps.dispatch({ type: "stream_event", assistantId: meta.assistantId, event });
 }
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-function reportStreamError(ctx: ChatActionContext, assistantId: string, err: unknown): void {
+function reportStreamError(deps: SendMessageDeps, assistantId: string, err: unknown): void {
   if (isAbortError(err)) return;
-  const message = err instanceof Error ? err.message : ctx.t("err.server");
-  ctx.setMessages((prev) =>
-    prev.map((msg) =>
-      msg.id === assistantId ? { ...msg, isStreaming: false, error: message } : msg
-    )
-  );
-}
-
-function clearComposerDraft(ctx: ChatActionContext): void {
-  ctx.setInput("");
-  ctx.setAttachedElements([]);
-  ctx.setAttachedImages([]);
-  ctx.setImageNotice(null);
+  const message = err instanceof Error ? err.message : deps.t("err.server");
+  deps.dispatch({ type: "stream_error", assistantId, message });
 }
 
 function buildUserMessage(draft: SendDraft): UIMessage {
@@ -729,17 +601,20 @@ function buildAssistantPlaceholder(assistantId: string): UIMessage {
 }
 
 function prepareTurnState(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   sid: string | null,
   draft: SendDraft
 ): PreparedTurn {
   const userMsg = buildUserMessage(draft);
   const assistantId = crypto.randomUUID();
-  const nextHistory = [...ctx.messages, userMsg];
-  ctx.followChatRef.current = true;
-  ctx.setMessages([...nextHistory, buildAssistantPlaceholder(assistantId)]);
-  if (!draft.onlyElement) clearComposerDraft(ctx);
-  ctx.setIsStreaming(true);
+  const nextHistory = [...deps.messages, userMsg];
+  deps.followChatRef.current = true;
+  deps.dispatch({
+    type: "stream_started",
+    userMsg,
+    assistantPlaceholder: buildAssistantPlaceholder(assistantId),
+  });
+  if (!draft.onlyElement) deps.clearComposer();
   return {
     sid,
     assistantId,
@@ -749,18 +624,18 @@ function prepareTurnState(
   };
 }
 
-async function runChatStream(ctx: ChatActionContext, turn: PreparedTurn): Promise<void> {
-  const loadedBuildContext = buildLoadedBuildContext(ctx.loadedBuild, ctx.activeVariantIdx);
+async function runChatStream(deps: SendMessageDeps, turn: PreparedTurn): Promise<void> {
+  const loadedBuildContext = buildLoadedBuildContext(deps.loadedBuild, deps.activeVariantIdx);
   const controller = new AbortController();
-  ctx.abortRef.current = controller;
-  ctx.turnIdRef.current = turn.assistantId;
+  deps.abortRef.current = controller;
+  deps.turnIdRef.current = turn.assistantId;
   const meta: StreamMeta = { sid: turn.sid, assistantId: turn.assistantId };
   try {
     await streamChat(
       turn.nextHistory.map((m) => ({ role: m.role, content: m.content })),
-      ctx.mode,
-      ctx.sourcesMode,
-      (event) => handleStreamEvent(ctx, event, meta),
+      deps.mode,
+      deps.sourcesMode,
+      (event) => handleStreamEvent(deps, event, meta),
       controller.signal,
       turn.sid,
       turn.currentAttached,
@@ -769,38 +644,37 @@ async function runChatStream(ctx: ChatActionContext, turn: PreparedTurn): Promis
       turn.assistantId
     );
   } catch (err) {
-    reportStreamError(ctx, turn.assistantId, err);
+    reportStreamError(deps, turn.assistantId, err);
   } finally {
-    ctx.setIsStreaming(false);
-    ctx.abortRef.current = null;
+    deps.dispatch({ type: "stream_finished" });
+    deps.abortRef.current = null;
   }
 }
 
-function trimRawContent(ctx: ChatActionContext, textOverride?: string): string {
-  return (textOverride ?? ctx.input).trim();
+function trimRawContent(deps: SendMessageDeps, textOverride?: string): string {
+  return (textOverride ?? deps.input).trim();
 }
 
 async function tryImportStandaloneBuild(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   rawContent: string,
   onlyElement?: AttachedBuildElement
 ): Promise<boolean> {
-  if (!isStandaloneBuildImport(ctx, rawContent, onlyElement)) return false;
-  if (await importBuildAction(ctx, rawContent)) ctx.setInput("");
+  if (!isStandaloneBuildImport(deps, rawContent, onlyElement)) return false;
+  if (await importBuildAction(deps, rawContent)) deps.composerRef.current?.clearInput();
   return true;
 }
 
-// ``onlyElement``: a one-click question about one thing; the draft and its attachments are kept
 export async function sendMessageAction(
-  ctx: ChatActionContext,
+  deps: SendMessageDeps,
   textOverride?: string,
   onlyElement?: AttachedBuildElement
 ): Promise<void> {
-  const rawContent = trimRawContent(ctx, textOverride);
-  if (shouldSkipSend(ctx, rawContent)) return;
-  if (await tryImportStandaloneBuild(ctx, rawContent, onlyElement)) return;
-  const draft = createSendDraft(ctx, rawContent, onlyElement);
-  const sid = await ensureSessionForMessage(ctx);
-  const turn = prepareTurnState(ctx, sid, draft);
-  await runChatStream(ctx, turn);
+  const rawContent = trimRawContent(deps, textOverride);
+  if (shouldSkipSend(deps, rawContent)) return;
+  if (await tryImportStandaloneBuild(deps, rawContent, onlyElement)) return;
+  const draft = createSendDraft(deps, rawContent, onlyElement);
+  const sid = await ensureSessionForMessage(deps);
+  const turn = prepareTurnState(deps, sid, draft);
+  await runChatStream(deps, turn);
 }

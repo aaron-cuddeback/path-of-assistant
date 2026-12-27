@@ -1,10 +1,15 @@
 "use client";
 
-import type {
-  ChangeEvent,
-  ClipboardEvent,
-  KeyboardEvent,
-  RefObject,
+import React, {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type RefObject,
 } from "react";
 import {
   ClipboardPaste,
@@ -17,14 +22,22 @@ import {
   X,
 } from "lucide-react";
 import type { AttachedBuildElement, MobalyticsBuild, ParsedPoEItem } from "@/lib/api";
+import { classifyClipboardPaste } from "@/lib/chatDropPaste";
 import ChatToolbar from "./ChatToolbar";
 import CliQuotaAlert from "./CliQuotaAlert";
 import {
   MAX_ATTACHED_IMAGES,
   type TranslateFn,
   formatPastedItemStatBadge,
+  isPoeItemText,
   rarityTheme,
 } from "./_ChatInterfaceHelpers";
+
+export interface ComposerHandle {
+  focus: () => void;
+  insertText: (rawText: string) => void;
+  clearInput: () => void;
+}
 
 export interface ChatInterfaceComposerProps {
   buildStageOpen: boolean;
@@ -36,13 +49,10 @@ export interface ChatInterfaceComposerProps {
   attachedElements: AttachedBuildElement[];
   attachedImages: string[];
   imageNotice: string | null;
-  input: string;
   composerPlaceholder: string;
   imageInputRef: RefObject<HTMLInputElement | null>;
-  textareaRef: RefObject<HTMLTextAreaElement | null>;
   onOpenItemModal: () => void;
   onUndoLocalChanges: () => void;
-  onPrefillInput: (text: string) => void;
   onOpenUsageSettings: () => void;
   onRemovePastedElement: (cardId: unknown) => void;
   onRemoveBuildElement: (kind: AttachedBuildElement["kind"], name: string) => void;
@@ -50,11 +60,9 @@ export interface ChatInterfaceComposerProps {
   onRemoveImage: (idx: number) => void;
   onDismissImageNotice: () => void;
   onAttachImageFiles: (files: File[]) => void;
-  onInputChange: (value: string) => void;
-  onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
-  onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
+  onAttachPastedItemText: (rawItemText: string) => void;
   onStop: () => void;
-  onSend: () => void;
+  onSend: (overrideText?: string) => void;
   shownSubtitle: (subtitle: string) => string;
   locName: (name: string) => string;
   locStat: (stat: string) => string;
@@ -480,10 +488,90 @@ function composerBoxClass(isDragOver: boolean): string {
     : "border-[#452124] bg-[#0f090a] focus-within:border-[#9a2c2c]";
 }
 
-function hasComposerPayload(props: ChatInterfaceComposerProps): boolean {
-  if (props.input.trim()) return true;
-  if (props.attachedElements.length > 0) return true;
-  return props.attachedImages.length > 0;
+const MIN_TEXTAREA_HEIGHT = 40;
+const MAX_TEXTAREA_HEIGHT = 200;
+
+function fitTextareaHeight(el: HTMLTextAreaElement): void {
+  el.style.height = "auto";
+  const needed = el.scrollHeight;
+  el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(MIN_TEXTAREA_HEIGHT, needed))}px`;
+  el.style.overflowY = needed > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+}
+
+function useTextareaAutosize(
+  textareaRef: RefObject<HTMLTextAreaElement | null>,
+  input: string,
+  composerPlaceholder: string
+): void {
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    fitTextareaHeight(el);
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fitTextareaHeight(el);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [textareaRef, input, composerPlaceholder]);
+}
+
+function readClipboardItems(
+  e: ClipboardEvent<HTMLTextAreaElement>
+): DataTransferItem[] | undefined {
+  const items = e.clipboardData?.items;
+  return items ? Array.from(items) : undefined;
+}
+
+function appendComposerText(prev: string, rawText: string): string {
+  return prev.trim() ? `${prev.trim()}\n\n${rawText}` : rawText;
+}
+
+function prependComposerText(prev: string, text: string): string {
+  return prev.startsWith(text) ? prev : text + prev;
+}
+
+function isEnterSendKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
+  return e.key === "Enter" && !e.shiftKey;
+}
+
+function hasComposerPayload(
+  input: string,
+  attachedElements: AttachedBuildElement[],
+  attachedImages: string[]
+): boolean {
+  if (input.trim()) return true;
+  if (attachedElements.length > 0) return true;
+  return attachedImages.length > 0;
+}
+
+function resolveSendText(
+  input: string,
+  attachedElements: AttachedBuildElement[],
+  attachedImages: string[]
+): string | null {
+  if (!hasComposerPayload(input, attachedElements, attachedImages)) return null;
+  return input.trim();
+}
+
+function dispatchClipboardPaste(
+  e: ClipboardEvent<HTMLTextAreaElement>,
+  onAttachImageFiles: (files: File[]) => void,
+  onAttachPastedItemText: (rawItemText: string) => void
+): void {
+  const plainText = e.clipboardData?.getData("text/plain") || "";
+  const result = classifyClipboardPaste(readClipboardItems(e), plainText, isPoeItemText);
+  if (result.kind === "images") {
+    e.preventDefault();
+    onAttachImageFiles(result.files);
+    return;
+  }
+  if (result.kind === "poe_item_text") {
+    e.preventDefault();
+    onAttachPastedItemText(result.text);
+  }
 }
 
 function DragHereBanner({ isDragOver, t }: { isDragOver: boolean; t: TranslateFn }) {
@@ -529,69 +617,157 @@ function ComposerToolbarHeader({
   );
 }
 
-function ComposerBox(props: ChatInterfaceComposerProps) {
+interface ComposerBoxProps {
+  composer: ChatInterfaceComposerProps;
+  input: string;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
+  onInputChange: (value: string) => void;
+  onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
+  onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
+  onSend: () => void;
+}
+
+function ComposerBox({
+  composer,
+  input,
+  textareaRef,
+  onInputChange,
+  onKeyDown,
+  onPaste,
+  onSend,
+}: ComposerBoxProps) {
+  const canSend = hasComposerPayload(input, composer.attachedElements, composer.attachedImages);
   return (
-    <div className={`rounded-lg border p-2 transition ${composerBoxClass(props.isDragOver)}`}>
-      <DragHereBanner isDragOver={props.isDragOver} t={props.t} />
+    <div className={`rounded-lg border p-2 transition ${composerBoxClass(composer.isDragOver)}`}>
+      <DragHereBanner isDragOver={composer.isDragOver} t={composer.t} />
       <AttachedElementsList
-        attachedElements={props.attachedElements}
-        onRemovePastedElement={props.onRemovePastedElement}
-        onRemoveBuildElement={props.onRemoveBuildElement}
-        shownSubtitle={props.shownSubtitle}
-        locName={props.locName}
-        locStat={props.locStat}
-        t={props.t}
+        attachedElements={composer.attachedElements}
+        onRemovePastedElement={composer.onRemovePastedElement}
+        onRemoveBuildElement={composer.onRemoveBuildElement}
+        shownSubtitle={composer.shownSubtitle}
+        locName={composer.locName}
+        locStat={composer.locStat}
+        t={composer.t}
       />
       <AttachedImagesStrip
-        attachedImages={props.attachedImages}
-        onOpenLightbox={props.onOpenLightbox}
-        onRemoveImage={props.onRemoveImage}
-        t={props.t}
+        attachedImages={composer.attachedImages}
+        onOpenLightbox={composer.onOpenLightbox}
+        onRemoveImage={composer.onRemoveImage}
+        t={composer.t}
       />
       <ImageNoticeBanner
-        imageNotice={props.imageNotice}
-        onDismiss={props.onDismissImageNotice}
-        t={props.t}
+        imageNotice={composer.imageNotice}
+        onDismiss={composer.onDismissImageNotice}
+        t={composer.t}
       />
       <ComposerInputRow
-        imageInputRef={props.imageInputRef}
-        textareaRef={props.textareaRef}
-        attachedImageCount={props.attachedImages.length}
-        input={props.input}
-        composerPlaceholder={props.composerPlaceholder}
-        isStreaming={props.isStreaming}
-        canSend={hasComposerPayload(props)}
-        onOpenItemModal={props.onOpenItemModal}
-        onAttachImageFiles={props.onAttachImageFiles}
-        onInputChange={props.onInputChange}
-        onKeyDown={props.onKeyDown}
-        onPaste={props.onPaste}
-        onStop={props.onStop}
-        onSend={props.onSend}
-        t={props.t}
+        imageInputRef={composer.imageInputRef}
+        textareaRef={textareaRef}
+        attachedImageCount={composer.attachedImages.length}
+        input={input}
+        composerPlaceholder={composer.composerPlaceholder}
+        isStreaming={composer.isStreaming}
+        canSend={canSend}
+        onOpenItemModal={composer.onOpenItemModal}
+        onAttachImageFiles={composer.onAttachImageFiles}
+        onInputChange={onInputChange}
+        onKeyDown={onKeyDown}
+        onPaste={onPaste}
+        onStop={composer.onStop}
+        onSend={onSend}
+        t={composer.t}
       />
     </div>
   );
 }
 
-export default function ChatInterfaceComposer(props: ChatInterfaceComposerProps) {
-  const widthClass = props.buildStageOpen ? "" : "mx-auto max-w-3xl";
+const ChatInterfaceComposer = React.memo(
+  React.forwardRef<ComposerHandle, ChatInterfaceComposerProps>(
+    function ChatInterfaceComposer(props, ref) {
+      const {
+        attachedElements,
+        attachedImages,
+        isStreaming,
+        onAttachImageFiles,
+        onAttachPastedItemText,
+        onSend,
+      } = props;
+      const [input, setInput] = useState("");
+      const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  return (
-    <div className="p-3.5 pt-1">
-      <div className={widthClass}>
-        <ComposerToolbarHeader
-          loadedBuild={props.loadedBuild}
-          undoingLocal={props.undoingLocal}
-          isStreaming={props.isStreaming}
-          settingsOpen={props.settingsOpen}
-          onOpenItemModal={props.onOpenItemModal}
-          onUndoLocalChanges={props.onUndoLocalChanges}
-          onPrefillInput={props.onPrefillInput}
-          onOpenUsageSettings={props.onOpenUsageSettings}
-        />
-        <ComposerBox {...props} />
-      </div>
-    </div>
-  );
-}
+      useTextareaAutosize(textareaRef, input, props.composerPlaceholder);
+
+      useImperativeHandle(
+        ref,
+        () => ({
+          focus: () => textareaRef.current?.focus(),
+          insertText: (rawText: string) => setInput((prev) => appendComposerText(prev, rawText)),
+          clearInput: () => setInput(""),
+        }),
+        []
+      );
+
+      const prefillInput = useCallback((text: string) => {
+        setInput((prev) => prependComposerText(prev, text));
+        textareaRef.current?.focus();
+      }, []);
+
+      const handleSend = useCallback(() => {
+        if (isStreaming) return;
+        const trimmed = resolveSendText(input, attachedElements, attachedImages);
+        if (trimmed === null) return;
+        setInput("");
+        onSend(trimmed);
+      }, [attachedElements, attachedImages, input, isStreaming, onSend]);
+
+      const handleKeyDown = useCallback(
+        (e: KeyboardEvent<HTMLTextAreaElement>) => {
+          if (isEnterSendKey(e)) {
+            e.preventDefault();
+            handleSend();
+          }
+        },
+        [handleSend]
+      );
+
+      const handleTextareaPaste = useCallback(
+        (e: ClipboardEvent<HTMLTextAreaElement>) => {
+          dispatchClipboardPaste(e, onAttachImageFiles, onAttachPastedItemText);
+        },
+        [onAttachImageFiles, onAttachPastedItemText]
+      );
+
+      const widthClass = props.buildStageOpen ? "" : "mx-auto max-w-3xl";
+
+      return (
+        <div className="p-3.5 pt-1">
+          <div className={widthClass}>
+            <ComposerToolbarHeader
+              loadedBuild={props.loadedBuild}
+              undoingLocal={props.undoingLocal}
+              isStreaming={props.isStreaming}
+              settingsOpen={props.settingsOpen}
+              onOpenItemModal={props.onOpenItemModal}
+              onUndoLocalChanges={props.onUndoLocalChanges}
+              onPrefillInput={prefillInput}
+              onOpenUsageSettings={props.onOpenUsageSettings}
+            />
+            <ComposerBox
+              composer={props}
+              input={input}
+              textareaRef={textareaRef}
+              onInputChange={setInput}
+              onKeyDown={handleKeyDown}
+              onPaste={handleTextareaPaste}
+              onSend={handleSend}
+            />
+          </div>
+        </div>
+      );
+    }
+  )
+);
+
+ChatInterfaceComposer.displayName = "ChatInterfaceComposer";
+
+export default ChatInterfaceComposer;
