@@ -13,11 +13,8 @@ import {
 import {
   BookOpen,
   BookmarkCheck,
-  ChevronDown,
-  ChevronRight,
   ClipboardPaste,
   ExternalLink,
-  FolderKanban,
   Heart,
   ImagePlus,
   Layers,
@@ -25,7 +22,6 @@ import {
   Loader2,
   Maximize2,
   MapPin,
-  MessageSquare,
   Minimize2,
   Network,
   PanelLeft,
@@ -37,7 +33,6 @@ import {
   Sparkles,
   Square,
   Swords,
-  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -62,7 +57,8 @@ import {
   openTradeLink,
 } from "@/lib/api";
 import BuildMemoryModal from "./BuildMemoryModal";
-import EquipmentPaperdoll from "./EquipmentPaperdoll";
+import ChatInterfaceSidebar from "./_ChatInterfaceSidebar";
+import ChatInterfaceWorkspace from "./_ChatInterfaceWorkspace";
 import ChatItemComparison from "./ChatItemComparison";
 import CliQuotaAlert from "./CliQuotaAlert";
 import ChatToolbar from "./ChatToolbar";
@@ -71,10 +67,7 @@ import SettingsModal from "./SettingsModal";
 import { SUPPORT_URL, checkForUpdates, registerAutoUpdateOnClose } from "@/lib/settings";
 import MarkdownRenderer from "./MarkdownRenderer";
 import { DRAG_MIME } from "./MobalyticsPanel";
-import PassiveRespecPanel, { PassivePlanDetails, PassivePlanSummary } from "./PassiveRespecPanel";
-import PassiveTreeCanvas from "./PassiveTreeCanvas";
-import SkillsGrid from "./SkillsGrid";
-import { resourceWarnings } from "@/lib/resourceWarnings";
+import { PassivePlanSummary } from "./PassiveRespecPanel";
 import {
   type PassiveNodeHighlight,
   buildPassiveNodeLookup,
@@ -783,643 +776,76 @@ export default function ChatInterface() {
     };
   }
 
+  const handleToggleEnv = (envKey: string) =>
+    setCollapsedEnvs((prev) => ({
+      ...prev,
+      [envKey]: !prev[envKey],
+    }));
+
   return (
     <div className="vaal-bg flex h-screen overflow-hidden">
       {/* Left Environments & Sessions Sidebar */}
       {sidebarOpen && (
-        <aside className="flex w-60 shrink-0 flex-col border-r border-[#2a1618] bg-[#080506]/95">
-          <div className="flex items-center justify-between border-b border-[#2a1618] px-3 py-3">
-            <div className="flex items-center gap-1.5">
-              <FolderKanban className="h-3.5 w-3.5 text-[#dfba78]" />
-              <span className="font-display text-xs font-semibold text-[#dfba78]">
-                {t("nav.environments")}
-              </span>
-            </div>
-            <button
-              onClick={() => handleNewSessionInEnv("general", "General")}
-              className="inline-flex items-center gap-1 rounded border border-[#4a2225] bg-[#190e10] px-2 py-1 text-[11px] font-medium text-[#f3e9dc] transition hover:border-[#9a2c2c]"
-              title={t("nav.new_chat_in", { name: t("nav.general") })}
-            >
-              <Plus className="h-3 w-3" />
-              {t("nav.new_chat")}
-            </button>
-          </div>
-
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-2">
-            {envGroups.length === 0 ? (
-              <div className="px-2 py-6 text-center text-xs text-[#7c6a66]">
-                {t("nav.no_sessions")}
-              </div>
-            ) : (
-              envGroups.map((group) => {
-                const isCollapsed = Boolean(collapsedEnvs[group.envKey]);
-                const isActiveEnv = group.envKey === activeEnvKey;
-                return (
-                  <div
-                    key={group.envKey}
-                    className={`rounded-md border ${
-                      isActiveEnv
-                        ? "border-[#4a2023] bg-[#100809]/90"
-                        : "border-[#221113] bg-[#0b0708]/70"
-                    }`}
-                  >
-                    {/* Environment Header */}
-                    <div className="flex items-center justify-between gap-1 px-2 py-1.5">
-                      <button
-                        onClick={() =>
-                          setCollapsedEnvs((prev) => ({
-                            ...prev,
-                            [group.envKey]: !prev[group.envKey],
-                          }))
-                        }
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                      >
-                        {isCollapsed ? (
-                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#8c6e70]" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8c6e70]" />
-                        )}
-                        {group.isBuildEnv ? (
-                          <Swords className="h-3.5 w-3.5 shrink-0 text-[#e05252]" />
-                        ) : (
-                          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#e2b66d]" />
-                        )}
-                        <span
-                          className="line-clamp-2 min-w-0 break-words text-[11px] font-semibold text-[#f0e5d8]"
-                          title={shownTitle(group.envTitle, t)}
-                        >
-                          {shownTitle(group.envTitle, t)}
-                        </span>
-                      </button>
-                      <button
-                        onClick={() => handleNewSessionInEnv(group.envKey, group.envTitle)}
-                        className="rounded p-1 text-[#9c8284] hover:bg-[#1f0e11] hover:text-[#e2b66d]"
-                        title={t("nav.new_chat_in", { name: shownTitle(group.envTitle, t) })}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    {/* Sessions inside this Environment */}
-                    {!isCollapsed && (
-                      <div className="space-y-0.5 border-t border-[#1e0f11] p-1">
-                        {group.sessions.map((s) => {
-                          const isActive = s.id === activeSessionId;
-                          const badge = summarizeMemory(s.character_memory, t, locName);
-                          return (
-                            <div
-                              key={s.id}
-                              onClick={() => loadSession(s.id)}
-                              className={`group flex cursor-pointer items-start justify-between gap-1.5 rounded px-2 py-1.5 transition ${
-                                isActive
-                                  ? "bg-[#220e11] text-[#f5e7d3] ring-1 ring-[#7a282c]/70"
-                                  : "text-[#b8a5a6] hover:bg-[#160b0d]"
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-start gap-1.5">
-                                  <MessageSquare className="mt-0.5 h-3 w-3 shrink-0 text-[#c89b54]" />
-                                  <span
-                                    className="line-clamp-2 min-w-0 break-words text-[11px] font-medium"
-                                    title={shownTitle(s.title, t)}
-                                  >
-                                    {shownTitle(s.title, t)}
-                                  </span>
-                                </div>
-                                {badge && (
-                                  <div className="mt-0.5 truncate pl-4 text-[10px] text-[#8c7375]">
-                                    {badge}
-                                  </div>
-                                )}
-                              </div>
-                              <button
-                                onClick={(e) => handleDeleteSession(e, s.id)}
-                                className="rounded p-0.5 text-[#786062] opacity-0 hover:bg-[#2a0f12] hover:text-[#f2a7a7] group-hover:opacity-100"
-                                title={t("nav.delete_session")}
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </aside>
+        <ChatInterfaceSidebar
+          envGroups={envGroups}
+          collapsedEnvs={collapsedEnvs}
+          activeEnvKey={activeEnvKey}
+          activeSessionId={activeSessionId}
+          onToggleEnv={handleToggleEnv}
+          onNewSession={handleNewSessionInEnv}
+          onLoadSession={loadSession}
+          onDeleteSession={handleDeleteSession}
+          locName={locName}
+          t={t}
+        />
       )}
 
       {/* Main Visual Build Workspace (collapsible, chat-first by default) */}
       {buildStageOpen && (
-        <div className="flex min-w-0 flex-1 flex-col">
-          {/* Top Bar + Build Import: labels give way first, then the import field gets its own row */}
-          <header className="[container-type:inline-size] shrink-0 border-b border-[#2a1618] bg-[#090607]/90 px-3 py-2 backdrop-blur-md">
-            <div className="flex flex-nowrap items-center gap-1.5 [@container(max-width:559px)]:flex-wrap">
-              <button
-                onClick={() => setSidebarOpen((v) => !v)}
-                className="shrink-0 rounded border border-[#3a1e20] bg-[#130a0b] p-1.5 text-[#d1c5be] transition hover:border-[#7a2a2e]"
-                title={t("nav.toggle_sidebar")}
-              >
-                <PanelLeft className="h-4 w-4" />
-              </button>
-
-              <div className="flex shrink-0 items-center gap-2">
-                <img
-                  src="/logo.png"
-                  alt="Path of Assistant"
-                  className="h-7 w-7 shrink-0 rounded-sm border border-[#7a5828]/80 object-cover"
-                />
-                <span className="hidden whitespace-nowrap font-display text-sm font-semibold tracking-wide text-[#f3e9dc] [@container(min-width:1100px)]:inline">
-                  Path of Assistant
-                </span>
-              </div>
-
-              <form
-                onSubmit={handleLoadMobalytics}
-                className="flex flex-1 items-center gap-1.5 [@container(max-width:559px)]:order-last [@container(max-width:559px)]:basis-full"
-              >
-                <div className="relative min-w-[100px] flex-1">
-                  <Link2 className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#806866]" />
-                  <input
-                    value={mobaUrl}
-                    onChange={(e) => setMobaUrl(e.target.value)}
-                    placeholder={t("nav.import_placeholder")}
-                    className="w-full rounded border border-[#3a1e20] bg-[#0e0809] py-1.5 pl-8 pr-3 text-xs text-[#f3e9dc] placeholder:text-[#6e5a57] focus:border-[#9a2c2c] focus:outline-none"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={mobaLoading || !mobaUrl.trim()}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded bg-gradient-to-r from-[#8f2626] to-[#b53535] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
-                >
-                  {mobaLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : t("nav.import_build")}
-                </button>
-              </form>
-
-              <button
-                onClick={handleSyncLocalPoB}
-                disabled={mobaLoading}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#4a2225] bg-[#190e10] px-2.5 py-1.5 text-xs font-medium text-[#f3dca4] transition hover:border-[#dfba78] disabled:opacity-50"
-                title={t("nav.sync_tip")}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 text-[#dfba78] ${mobaLoading ? "animate-spin" : ""}`} />
-                <span className="hidden [@container(min-width:800px)]:inline">{t("nav.sync_pob")}</span>
-              </button>
-
-              <button
-                onClick={handleLaunchOverlay}
-                disabled={overlayLaunching}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#6e3a2b] bg-[#1f1011] px-2.5 py-1.5 text-xs font-medium text-[#f6d99a] transition hover:border-[#dfba78] hover:bg-[#291416] disabled:opacity-50"
-                title={t("nav.overlay_tip")}
-              >
-                {overlayLaunching ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#dfba78]" />
-                ) : (
-                  <Layers className="h-3.5 w-3.5 text-[#dfba78]" />
-                )}
-                <span className="hidden [@container(min-width:800px)]:inline">{overlayStatus || t("nav.overlay")}</span>
-              </button>
-
-              <button
-                onClick={() => setMemoryModalOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#5c4527]/70 bg-[#18110a] px-2.5 py-1.5 text-xs font-medium text-[#dfba78] transition hover:border-[#c89b54]"
-                title={memSummary ? t("memory.tip", { text: memSummary }) : t("nav.build_memory")}
-                aria-label={t("nav.build_memory")}
-              >
-                <BookmarkCheck className="h-3.5 w-3.5" />
-                <span className="hidden [@container(min-width:960px)]:inline">{t("nav.build_memory")}</span>
-              </button>
-
-              <button
-                onClick={() => setSettingsOpen(true)}
-                className="relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#3a1e20] bg-[#130a0b] px-2.5 py-1.5 text-xs text-[#d1c5be] transition hover:border-[#9a2c2c] hover:text-[#f3e9dc]"
-                title={
-                  updateBadge === "update"
-                    ? t("nav.update_available_tip")
-                    : updateBadge === "restart"
-                    ? t("nav.update_restart_tip")
-                    : t("nav.settings_tip")
-                }
-                aria-label={t("nav.settings")}
-              >
-                <Settings className="h-3.5 w-3.5" />
-                {updateBadge && (
-                  <span className="h-2 w-2 rounded-full bg-[#e8c682] shadow-[0_0_8px_#e8c682]" />
-                )}
-              </button>
-
-              <button
-                onClick={() => setBuildStageOpen(false)}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[#3a1e20] bg-[#130a0b] px-2.5 py-1.5 text-xs text-[#d1c5be] transition hover:border-[#9a2c2c] hover:text-[#f3e9dc]"
-                title={t("nav.hide_tip")}
-              >
-                <X className="h-3.5 w-3.5" />
-                <span className="hidden [@container(min-width:960px)]:inline">{t("nav.hide")}</span>
-              </button>
-            </div>
-
-            {mobaError && (
-              <div className="mt-2 rounded border border-[#8f2929]/60 bg-[#240d0f] px-3 py-1.5 text-xs text-[#f2a7a7]">
-                {mobaError}
-              </div>
-            )}
-          </header>
-
-          {/* Workspace View Tabs (Equipment / Skills / Passive Tree) — locked single row so resizing chat never jumps */}
-          <div className="flex shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b border-[#2a1618] bg-[#0c0709]/85 px-4 py-1.5 [scrollbar-width:none]">
-            <div className="flex shrink-0 flex-nowrap items-center gap-1.5 whitespace-nowrap">
-              <button
-                onClick={() => setWorkspaceTab("equipment")}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition ${
-                  workspaceTab === "equipment"
-                    ? "border border-[#7a5828] bg-[#1e130b] text-[#f3dca4]"
-                    : "text-[#9c8985] hover:text-[#f3e9dc]"
-                }`}
-              >
-                <Shield className="h-3.5 w-3.5" />
-                {t("nav.equipment")}{" "}
-                {activeVariant ? `(${activeVariant.items.length + (activeVariant.swap_items?.length ?? 0)})` : ""}
-              </button>
-              <button
-                onClick={() => setWorkspaceTab("skills")}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition ${
-                  workspaceTab === "skills"
-                    ? "border border-[#7a5828] bg-[#1e130b] text-[#f3dca4]"
-                    : "text-[#9c8985] hover:text-[#f3e9dc]"
-                }`}
-              >
-                <Swords className="h-3.5 w-3.5" />
-                {t("nav.skills")} {activeVariant ? `(${activeVariant.skills.length})` : ""}
-              </button>
-              <button
-                onClick={() => setWorkspaceTab("tree")}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition ${
-                  workspaceTab === "tree"
-                    ? "border border-[#7a5828] bg-[#1e130b] text-[#f3dca4]"
-                    : "text-[#9c8985] hover:text-[#f3e9dc]"
-                }`}
-              >
-                <Network className="h-3.5 w-3.5" />
-                {t("nav.passive_tree")}
-              </button>
-              {zoneChip}
-            </div>
-
-            {loadedBuild && (loadedBuild.variants.length > 1 || loadedBuild.url.startsWith("http")) && (
-              <div className="flex shrink-0 flex-nowrap items-center gap-2">
-                {loadedBuild.variants.length > 1 && (
-                  <div className="flex shrink-0 items-center gap-1">
-                    {loadedBuild.variants.map((v, idx) => (
-                      <button
-                        key={v.id}
-                        onClick={() => setActiveVariantIdx(idx)}
-                        className={`shrink-0 whitespace-nowrap rounded border px-2 py-1 text-[11px] transition ${
-                          idx === activeVariantIdx
-                            ? "border-[#e2b66d] bg-[#24170c] font-semibold text-[#f3dca4]"
-                            : "border-[#2c1517] bg-[#11090a] text-[#9c8284] hover:text-[#dfd8cf]"
-                        }`}
-                      >
-                        {v.title}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {loadedBuild.url.startsWith("http") && (
-                  <a
-                    href={loadedBuild.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex shrink-0 items-center gap-1 rounded border border-[#3a1c1e] bg-[#140a0b] px-2 py-1 text-[11px] text-[#e2b66d] hover:border-[#8f2929]"
-                  >
-                    <span className="max-w-[140px] truncate">{loadedBuild.title}</span>
-                    <ExternalLink className="h-3 w-3 shrink-0" />
-                  </a>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Görsel Build Sahnesi */}
-          <div className="flex-1 overflow-y-auto px-4 py-2">
-            {workspaceTab === "tree" ? (
-              <div className="space-y-3">
-                <PassiveRespecPanel
-                  respec={passiveRespec}
-                  activeWeaponSet={activeVariant?.passives?.active_weapon_set || 1}
-                  stale={planIsStale}
-                />
-                <PassiveTreeCanvas
-                  key={treeKey}
-                  characterClass={treeClass}
-                  ascendancy={treeAscendancy}
-                  selectedIds={selectedPassiveIds}
-                  onSelectElement={attachElement}
-                  layoutData={treeLayout}
-                  highlightedNode={activePassiveHighlight}
-                  onClearHighlight={handleClearPassiveHighlight}
-                  weaponSetNodes={activeVariant?.passives?.weapon_set_nodes}
-                  activeWeaponSet={activeVariant?.passives?.active_weapon_set || 1}
-                  plan={passivePlan}
-                />
-                {passivePlan && <PassivePlanDetails plan={passivePlan} />}
-                <div className="flex justify-center pb-2 pt-1">
-                  <a
-                    href={SUPPORT_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-[#b58a42]/80 bg-gradient-to-b from-[#24170c] to-[#150d07] px-4 py-1.5 text-xs font-semibold text-[#f2d291] shadow-[0_0_18px_rgba(223,186,120,0.14)] transition hover:border-[#ebd094] hover:from-[#2f1e0f] hover:to-[#1d120a] hover:text-[#fff0c9] hover:shadow-[0_0_24px_rgba(223,186,120,0.26)]"
-                    title={t("common.support_app")}
-                  >
-                    <Heart className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />
-                    <span>{t("common.support_app")}</span>
-                  </a>
-                </div>
-              </div>
-            ) : !loadedBuild || !activeVariant ? (
-              <div className="flex h-full flex-col items-center justify-center text-center">
-                <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-full border border-[#5a2428] bg-[#140a0b] text-[#e2b66d]">
-                  <Sparkles className="h-6 w-6" />
-                </div>
-                <h2 className="font-display text-xl font-semibold text-[#f3e9dc]">
-                  {t("empty.title")}
-                </h2>
-                <p className="mt-2 max-w-md text-xs leading-relaxed text-[#9c8985]">
-                  {t("empty.body")}
-                </p>
-                <button
-                  onClick={() => setWorkspaceTab("tree")}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded border border-[#5c4527] bg-[#18110a] px-3.5 py-2 text-xs font-medium text-[#dfba78] transition hover:border-[#dfba78]"
-                >
-                  <Network className="h-4 w-4" />
-                  {t("empty.open_tree")}
-                </button>
-              </div>
-            ) : (
-              <div className="mx-auto flex w-full max-w-[600px] flex-col">
-                {/* 3-Card PoE Character Summary Grid (poe.ninja / pobb.in style — zero wrapping/jumping) */}
-                {loadedBuild.pob_stats &&
-                  (loadedBuild.pob_stats.offence ||
-                    loadedBuild.pob_stats.defence ||
-                    loadedBuild.pob_stats.resistances) && (() => {
-                    const warnings = resourceWarnings(loadedBuild.pob_stats, t);
-                    const hasLocal = (loadedBuild.local_changes?.length ?? 0) > 0;
-                    const resPen = loadedBuild.pob_config?.resistance_penalty;
-                    const boss = loadedBuild.pob_config?.enemy_is_boss;
-                    const keystones = activeVariant.passives?.keystones ?? [];
-                    return (
-                      <div className="mb-1.5 space-y-1.5">
-                        <div className="grid grid-cols-3 gap-2">
-                          {/* Card 1: Offence */}
-                          <div className="rounded-lg border border-[#2f1a1c] bg-[#0e0809]/95 px-2.5 py-1.5">
-                            <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium uppercase tracking-wider text-[#8c7873]">
-                              <span>{t("stats.offence")}</span>
-                              {boss ? (
-                                <span className="truncate rounded bg-[#1a0f11] px-1 py-px text-[9px] normal-case tracking-normal text-[#b59f99]">
-                                  {boss}
-                                </span>
-                              ) : loadedBuild.pob_stats.defence?.spirit != null &&
-                                loadedBuild.pob_stats.defence.spirit > 0 ? (
-                                <span className="shrink-0 font-mono text-[10px] normal-case tracking-normal text-[#9c8985]">
-                                  {ts("Spirit")} <strong className="font-semibold text-[#d8b8ff]">{Math.round(loadedBuild.pob_stats.defence.spirit)}</strong>
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="mt-1 flex items-baseline justify-between gap-1.5">
-                              <div className="flex items-baseline gap-1">
-                                {loadedBuild.pob_stats.offence?.dps != null ? (
-                                  <span
-                                    className="font-mono text-sm font-semibold leading-tight text-[#f3cf88]"
-                                    title={t("stats.source", { name: loadedBuild.pob_stats.offence.dps_source || "PoB2" })}
-                                  >
-                                    {Math.round(loadedBuild.pob_stats.offence.dps).toLocaleString()}
-                                  </span>
-                                ) : (
-                                  <span className="font-mono text-xs text-[#6f5d59]">—</span>
-                                )}
-                                <span className="text-[9.5px] text-[#8c7873]">DPS</span>
-                              </div>
-                              {loadedBuild.main_skill && (
-                                <span
-                                  className={`min-w-0 flex-1 truncate text-right text-[9.5px] ${
-                                    loadedBuild.auto_main_skill ? "text-amber-300" : "text-[#8c7873]"
-                                  }`}
-                                  title={
-                                    loadedBuild.auto_main_skill
-                                      ? t("stats.main_skill_auto", {
-                                          skill: locName(loadedBuild.auto_main_skill.skill),
-                                          selected: locName(loadedBuild.auto_main_skill.selected),
-                                        })
-                                      : t("stats.main_skill", { skill: locName(loadedBuild.main_skill) })
-                                  }
-                                >
-                                  {locName(loadedBuild.main_skill)}
-                                </span>
-                              )}
-                              {boss &&
-                                loadedBuild.pob_stats.defence?.spirit != null &&
-                                loadedBuild.pob_stats.defence.spirit > 0 && (
-                                  <span className="shrink-0 font-mono text-[10.5px] text-[#9c8985]" title={ts("Spirit")}>
-                                    {ts("Spirit")} <strong className="font-semibold text-[#d8b8ff]">{Math.round(loadedBuild.pob_stats.defence.spirit)}</strong>
-                                  </span>
-                                )}
-                            </div>
-                            {loadedBuild.pob_stats.offence?.dps_without_barrage ? (
-                              <div className="mt-0.5 text-[9.5px] text-[#8c7873]" title={t("stats.no_barrage_hint")}>
-                                {t("stats.no_barrage")}{" "}
-                                <strong className="font-mono text-[10.5px] font-semibold text-[#d9bd8a]">
-                                  {Math.round(loadedBuild.pob_stats.offence.dps_without_barrage).toLocaleString()}
-                                </strong>
-                              </div>
-                            ) : null}
-                          </div>
-
-                          {/* Card 2: Defence */}
-                          <div className="rounded-lg border border-[#2f1a1c] bg-[#0e0809]/95 px-2.5 py-1.5">
-                            <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium uppercase tracking-wider text-[#8c7873]">
-                              <span>{ts("Defences")}</span>
-                              {loadedBuild.pob_stats.defence?.ehp != null &&
-                                loadedBuild.pob_stats.defence.ehp > 0 && (
-                                  <span className="shrink-0 font-mono text-[10px] normal-case tracking-normal text-[#9c8985]" title={ts("Effective HP")}>
-                                    EHP <strong className="font-semibold text-[#e6dfd7]">{Math.round(loadedBuild.pob_stats.defence.ehp).toLocaleString()}</strong>
-                                  </span>
-                                )}
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono text-xs leading-tight">
-                              {loadedBuild.pob_stats.defence?.life != null && (
-                                <span title={ts("Life")}>
-                                  <span className="font-sans text-[9.5px] text-[#8c7873]">{ts("Life")} </span>
-                                  <span className="font-semibold text-[#ef8a8a]">
-                                    {Math.round(loadedBuild.pob_stats.defence.life).toLocaleString()}
-                                  </span>
-                                </span>
-                              )}
-                              {loadedBuild.pob_stats.defence?.energy_shield != null &&
-                                loadedBuild.pob_stats.defence.energy_shield > 0 && (
-                                  <span title={ts("Energy Shield")}>
-                                    <span className="font-sans text-[9.5px] text-[#8c7873]">ES </span>
-                                    <span className="font-semibold text-[#8fc7f8]">
-                                      {Math.round(loadedBuild.pob_stats.defence.energy_shield).toLocaleString()}
-                                    </span>
-                                  </span>
-                                )}
-                            </div>
-                          </div>
-
-                          {/* Card 3: Resistances */}
-                          <div className="rounded-lg border border-[#2f1a1c] bg-[#0e0809]/95 px-2.5 py-1.5">
-                            <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium uppercase tracking-wider text-[#8c7873]">
-                              <span>{ts("Resistances")}</span>
-                              {resPen != null && (
-                                <span
-                                  className="shrink-0 rounded bg-[#180d0f] px-1 py-px font-mono text-[9px] normal-case tracking-normal text-[#a5918c]"
-                                  title={
-                                    t("stats.res_penalty_tip", { sync: t("nav.sync_pob") })
-                                  }
-                                >
-                                  {resPen}%
-                                </span>
-                              )}
-                            </div>
-                            {loadedBuild.pob_stats.resistances ? (
-                              <div className="mt-1 flex items-baseline justify-between gap-1 font-mono text-[11px] leading-tight">
-                                {(
-                                  [
-                                    ["F", "Fire res", loadedBuild.pob_stats.resistances.fire, loadedBuild.pob_stats.resistances.fire_overcap, "text-[#f28c6b]"],
-                                    ["C", "Cold res", loadedBuild.pob_stats.resistances.cold, loadedBuild.pob_stats.resistances.cold_overcap, "text-[#7cc7f7]"],
-                                    ["L", "Lightning res", loadedBuild.pob_stats.resistances.lightning, loadedBuild.pob_stats.resistances.lightning_overcap, "text-[#f5db73]"],
-                                    ["Ch", "Chaos res", loadedBuild.pob_stats.resistances.chaos, loadedBuild.pob_stats.resistances.chaos_overcap, "text-[#d28cf5]"],
-                                  ] as const
-                                )
-                                  .filter(([, , val]) => val != null)
-                                  .map(([lbl, full, val, oc, cls]) => (
-                                    <span
-                                      key={lbl}
-                                      className="whitespace-nowrap"
-                                      title={ts(full) + (oc != null && oc > 0 ? `\n${t("stats.overcap", { n: oc })}` : "")}
-                                    >
-                                      <span className={`text-[9.5px] ${cls}`}>{lbl}</span>{" "}
-                                      <span
-                                        className={
-                                          lbl !== "Ch" && (val as number) < 75
-                                            ? "font-semibold text-[#ff6b6b]"
-                                            : "font-medium text-[#e6dfd7]"
-                                        }
-                                      >
-                                        {val}
-                                      </span>
-                                    </span>
-                                  ))}
-                              </div>
-                            ) : (
-                              <div className="mt-1 font-mono text-xs text-[#6f5d59]">—</div>
-                            )}
-                          </div>
-                        </div>
-
-                        {(hasLocal || warnings.length > 0 || keystones.length > 0) && (
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-                            {hasLocal && (
-                              <span
-                                className="rounded border border-[#7a5a1e] bg-[#1c1508] px-2 py-0.5 font-semibold text-[#e9cf94]"
-                                title={
-                                  `${t("local.unsaved")}:\n` +
-                                  (loadedBuild.local_changes ?? [])
-                                    .map((c) => `${ts(c.slot_label)}: ${locName(c.item)}${c.replaced ? ` (${t("local.was", { name: locName(c.replaced) })})` : ""}`)
-                                    .join("\n") +
-                                  `\n${t("local.undo_note", { sync: t("nav.sync_pob") })}`
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => setShowLocalChanges((v) => !v)}
-                                  aria-expanded={showLocalChanges}
-                                  className="hover:text-[#f6ead9]"
-                                >
-                                  {t("local.title", { n: loadedBuild.local_changes?.length ?? 0 })}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={undoingLocal}
-                                  onClick={handleUndoLocalChanges}
-                                  className="ml-1.5 border-l border-[#7a5a1e] pl-1.5 text-[#dfba78] hover:text-[#f6ead9] disabled:opacity-50"
-                                >
-                                  {t(undoingLocal ? "local.undoing" : "local.undo_all")}
-                                </button>
-                              </span>
-                            )}
-                            {warnings.map((warning) => (
-                              <span
-                                key={warning.text}
-                                title={warning.detail}
-                                className="cursor-help rounded border border-[#7a4a1e]/80 bg-[#1c1008] px-2 py-0.5 font-medium text-[#f0a35c]"
-                              >
-                                {warning.text}
-                              </span>
-                            ))}
-                            {keystones.map((k) => (
-                              <span
-                                key={k.name}
-                                title={(k.stats || []).map(locStat).join("\n")}
-                                className="rounded border border-[#4c3220] bg-[#160f0b] px-2 py-0.5 text-[#dfba78]"
-                              >
-                                {locName(k.name)}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {showLocalChanges && hasLocal && (
-                          <ul className="space-y-0.5 rounded border border-[#4a3720] bg-[#17100a] px-3 py-2 text-[11px] text-[#d6c9bf]">
-                            {loadedBuild.local_changes?.map((c, i) => (
-                              <li key={`${c.slot}-${c.at}-${i}`}>
-                                <span className="text-[#c9a86a]">{ts(c.slot_label)}:</span> {locName(c.item)}
-                                {c.replaced ? <span className="text-[#8f7c77]"> ({t("local.was", { name: locName(c.replaced) })})</span> : null}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    );
-                  })()}
-
-                {workspaceTab === "equipment" ? (
-                  <EquipmentPaperdoll
-                    items={activeVariant.items}
-                    swapItems={activeVariant.swap_items}
-                    activeWeaponSet={activeVariant.weapon_set}
-                    sessionId={activeSessionId}
-                    variantIdx={activeVariantIdx}
-                    onSelectElement={attachElement}
-                  />
-                ) : (
-                  <SkillsGrid
-                    sessionId={activeSessionId}
-                    variantIdx={activeVariantIdx}
-                    skills={activeVariant.skills}
-                    gemRequirements={activeVariant.gem_requirements}
-                    onSelectElement={attachElement}
-                  />
-                )}
-
-                <div className="mt-1.5 flex justify-center pb-1">
-                  <a
-                    href={SUPPORT_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-[#b58a42]/80 bg-gradient-to-b from-[#24170c] to-[#150d07] px-4 py-1.5 text-xs font-semibold text-[#f2d291] shadow-[0_0_18px_rgba(223,186,120,0.14)] transition hover:border-[#ebd094] hover:from-[#2f1e0f] hover:to-[#1d120a] hover:text-[#fff0c9] hover:shadow-[0_0_24px_rgba(223,186,120,0.26)]"
-                    title={t("common.support_app")}
-                  >
-                    <Heart className="h-3.5 w-3.5 shrink-0 text-[#dfba78]" />
-                    <span>{t("common.support_app")}</span>
-                  </a>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        <ChatInterfaceWorkspace
+          mobaUrl={mobaUrl}
+          mobaLoading={mobaLoading}
+          mobaError={mobaError}
+          overlayLaunching={overlayLaunching}
+          overlayStatus={overlayStatus}
+          memSummary={memSummary}
+          updateBadge={updateBadge}
+          workspaceTab={workspaceTab}
+          activeSessionId={activeSessionId}
+          activeVariant={activeVariant}
+          activeVariantIdx={activeVariantIdx}
+          loadedBuild={loadedBuild}
+          showLocalChanges={showLocalChanges}
+          undoingLocal={undoingLocal}
+          zoneChip={zoneChip}
+          passiveRespec={passiveRespec}
+          planIsStale={planIsStale}
+          treeKey={treeKey}
+          treeClass={treeClass}
+          treeAscendancy={treeAscendancy}
+          selectedPassiveIds={selectedPassiveIds}
+          treeLayout={treeLayout}
+          activePassiveHighlight={activePassiveHighlight}
+          passivePlan={passivePlan}
+          onToggleSidebar={() => setSidebarOpen((v) => !v)}
+          onMobaUrlChange={setMobaUrl}
+          onLoadMobalytics={handleLoadMobalytics}
+          onSyncLocalPoB={handleSyncLocalPoB}
+          onLaunchOverlay={handleLaunchOverlay}
+          onOpenMemory={() => setMemoryModalOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onHideBuildStage={() => setBuildStageOpen(false)}
+          onSelectTab={setWorkspaceTab}
+          onSelectVariant={setActiveVariantIdx}
+          onSelectElement={attachElement}
+          onClearPassiveHighlight={handleClearPassiveHighlight}
+          onToggleLocalChanges={() => setShowLocalChanges((v) => !v)}
+          onUndoLocalChanges={handleUndoLocalChanges}
+          locName={locName}
+          locStat={locStat}
+          t={t}
+          ts={ts}
+        />
       )}
 
       {/* SOLDAN SÜRÜKLENEBİLİR GENİŞLİK AYAR ÇUBUĞU (Sadece Build Paneli Açıkken) */}
