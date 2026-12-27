@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `334`.
+Total tracked files `336`.
 
 | Area | Files |
 | --- | ---: |
@@ -14,7 +14,7 @@ Total tracked files `334`.
 | `.github` | 11 |
 | `.quarantine` | 4 |
 | `assets` | 6 |
-| `backend` | 136 |
+| `backend` | 138 |
 | `docs` | 26 |
 | `formal` | 4 |
 | `frontend` | 78 |
