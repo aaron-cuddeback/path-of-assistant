@@ -53,7 +53,7 @@ from app.item_compare import (
     normalise_slot,
 )
 from app.item_parser import NOT_AN_ITEM_MESSAGE, looks_like_item_copy, parse_single_item
-from app.item_translate import is_english_item, translate_item_offline
+from app.item_translate import is_english_item
 from app.pob_parser import POB_SLOT_MAP, read_build_xml
 from app.squire import merge_squire_gear, merge_squire_skills
 
@@ -971,6 +971,7 @@ class OverlayCtx:
     translate_shared_fn: Callable[[str], Awaitable[JsonDict]]
     dps_fn: Callable[..., Awaitable[None]]
     refresh_card_fn: Callable[[str, JsonDict, str | None, JsonDict | None], Awaitable[JsonDict | None]]
+    offline_fn: Callable[[str], Mapping[str, object]]
 
 
 def _require_chat_session(session_id: str | None, store: _StorePort) -> JsonDict | None:
@@ -1142,13 +1143,22 @@ async def run_compare_item(
     active_session = None if req.without_build else ctx.resolve_session(req.session_id)
     loaded_build = get_opt_dict(active_session, "loaded_build")
     build_xml, reason = prepare_comparison_context(loaded_build, engine=ctx.engine, available=bool(ctx.engine.available()), read_xml=ctx.read_xml)
-    state = pick_compare_text_state(req.raw_text, translated, build_xml=build_xml, reason=reason, offline_fn=translate_item_offline, recent_failure_fn=ctx.recent_failure_fn)
+    state = pick_compare_text_state(req.raw_text, translated, build_xml=build_xml, reason=reason, offline_fn=ctx.offline_fn, recent_failure_fn=ctx.recent_failure_fn)
     pob_calc, reason = await _eval_pob_calc(ctx, build_xml, state)
-    comparison = compare_item_or_raise(compare_item_against_build, req.raw_text, loaded_build=loaded_build, slot_override=req.slot_override, pob_calc=pob_calc)
-    if comparison is None:
-        raise HTTPException(status_code=400, detail="Could not compare item.")
+    try:
+        comparison = as_dict(
+            compare_item_against_build(
+                req.raw_text,
+                loaded_build=loaded_build,
+                slot_override=req.slot_override,
+                pob_calc=as_opt_dict(pob_calc),
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     annotate_comparison(comparison, reason, state.translation)
-    await ctx.add_item_value(comparison, resolve_translation_fallback(translated, state.pob_text, ctx.english_text_fn(req.raw_text)))
+    known_en = resolve_translation_fallback(translated, state.pob_text, None)
+    await ctx.add_item_value(comparison, known_en if known_en is not None else ctx.english_text_fn(req.raw_text))
     sid = require_session_id_or_none(active_session)
     comparison["session_id"] = sid
     _record_and_schedule(ctx, req, loaded_build=loaded_build, build_xml=build_xml, comparison=comparison, sid=sid, state=state, pob_calc=pob_calc, publish=publish)
@@ -1185,7 +1195,7 @@ async def run_refresh_card(
 
 
 async def _translate_equip_text(raw_text: str, ctx: OverlayCtx) -> str:
-    offline = as_dict(translate_item_offline(raw_text))
+    offline = as_dict(ctx.offline_fn(raw_text))
     skip_cli = bool(offline.get("ok")) or offline.get("cli_can_help") is False
     fallback: JsonDict = {} if skip_cli else await ctx.translate_shared_fn(raw_text)
     translated = equip_translation_result(offline, fallback)

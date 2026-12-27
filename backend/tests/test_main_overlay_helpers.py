@@ -193,6 +193,7 @@ def _make_ctx(
         translate_shared_fn=_translate_shared,
         dps_fn=_dps,
         refresh_card_fn=_refresh,
+        offline_fn=lambda _s: {"ok": False},
     )
 
 
@@ -516,9 +517,9 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert await ov.run_refresh_card("other", {}, "<x/>", None, ctx=ctx_dps) is None
 
         monkeypatch.setattr(ov, "is_english_item", lambda s: "Item Class" in s)
-        monkeypatch.setattr(ov, "translate_item_offline", lambda _s: {"ok": False, "error": "miss"})
-        assert await ov._pob_text_for_equip_ctx(ENGLISH_RING, ctx_dps) == ENGLISH_RING
-        assert await ov._pob_text_for_equip_ctx(NON_ENGLISH_RING, ctx_dps) == ENGLISH_RING
+        ctx_miss = ov.OverlayCtx(**{**ctx_dps.__dict__, "offline_fn": lambda _s: {"ok": False, "error": "miss"}})
+        assert await ov._pob_text_for_equip_ctx(ENGLISH_RING, ctx_miss) == ENGLISH_RING
+        assert await ov._pob_text_for_equip_ctx(NON_ENGLISH_RING, ctx_miss) == ENGLISH_RING
 
         eng.equip_result = {"xml": "<new/>", "item": "Doom Band"}
         hub.latest_comparison_meta.pop("applied", None)
@@ -586,7 +587,6 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
         ctx_nobuild = _make_ctx(hub=hub, engine=eng, store=store, build_xml="<x/>")
         monkeypatch.setattr(ov, "is_english_item", lambda s: False)
-        monkeypatch.setattr(ov, "translate_item_offline", lambda _s: {"ok": False})
         ctx_sched = ov.OverlayCtx(**{**ctx_nobuild.__dict__, "recent_failure_fn": lambda _s: None})
         await ov.run_compare_item(_FakeReq(NON_ENGLISH_RING), publish=True, translated=None, ctx=ctx_sched)
         await asyncio.sleep(0)

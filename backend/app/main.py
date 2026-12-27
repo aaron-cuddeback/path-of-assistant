@@ -1006,7 +1006,7 @@ def _ov_ctx() -> _ov.OverlayCtx:
         failure_ttl_s=TRANSLATION_FAILURE_TTL_S, timeout_s=TRANSLATION_PENDING_TIMEOUT_S,
         lock=_local_change_lock, english_text_fn=_english_item_text, recent_failure_fn=_recent_translation_failure,
         translate_shared_fn=_translate_item_shared, dps_fn=_overlay_translated_character_dps,
-        refresh_card_fn=_refresh_comparison_card,
+        refresh_card_fn=_refresh_comparison_card, offline_fn=translate_item_offline,
     )
 
 
