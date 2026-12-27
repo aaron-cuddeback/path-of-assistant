@@ -6,10 +6,10 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Sequence, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeGuard
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
@@ -604,11 +604,13 @@ class TranslatedCompareOutcome:
     translation: JsonDict | None
 
 
+def _is_port_pair(val: object) -> TypeGuard[tuple[object, ...] | list[object]]:
+    return isinstance(val, (tuple, list))
+
+
 def chat_api_base_url(server: object) -> str | None:
-    if isinstance(server, (tuple, list)):
-        seq: Sequence[object] = server
-        if len(seq) >= 2 and seq[1]:
-            return f"http://127.0.0.1:{seq[1]}"
+    if _is_port_pair(server) and len(server) >= 2 and server[1]:
+        return f"http://127.0.0.1:{server[1]}"
     return None
 
 
