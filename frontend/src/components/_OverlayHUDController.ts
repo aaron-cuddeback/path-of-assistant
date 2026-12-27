@@ -387,16 +387,17 @@ function useOverlayChatController(opts: {
   selectedSessionId: string;
   comparison: OverlayComparisonResult | null;
   loadedBuildForChat: Record<string, unknown> | null;
+  attachCompared: boolean;
+  setAttachCompared: (next: boolean) => void;
 }) {
   const [messages, setMessages] = useState<OverlayChatMsg[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
-  const [attachCompared, setAttachCompared] = useState(true);
   const abortRef = useRef<AbortController | null>(null);
   const turnIdRef = useRef<string | null>(null);
   const { attach: chatScrollRef, follow: followChat } = useKeptScroll(messages);
-  const snapRef = useRef({ messages, attachCompared, isStreaming, ...opts });
-  snapRef.current = { messages, attachCompared, isStreaming, ...opts };
+  const snapRef = useRef({ messages, isStreaming, ...opts });
+  snapRef.current = { messages, isStreaming, ...opts };
 
   const sendOverlayPrompt = useCallback(
     async (promptText: string, includeCompared?: boolean) => {
@@ -420,7 +421,7 @@ function useOverlayChatController(opts: {
     abortRef.current?.abort();
   }, []);
 
-  return { messages, setMessages, chatInput, setChatInput, isStreaming, attachCompared, setAttachCompared, chatScrollRef, sendOverlayPrompt, stopStream };
+  return { messages, setMessages, chatInput, setChatInput, isStreaming, attachCompared: opts.attachCompared, setAttachCompared: opts.setAttachCompared, chatScrollRef, sendOverlayPrompt, stopStream };
 }
 
 
@@ -947,7 +948,7 @@ function useOverlayCoreState() {
   const [clientLog, setClientLog] = useState<ClientLogState | null>(null);
   const [prefs, setPrefs] = useState<OverlayPreferences>(DEFAULT_PREFS);
   const [customLogPath, setCustomLogPath] = useState("");
-  const [attachComparedFlag, setAttachComparedFlag] = useState(true);
+  const [attachCompared, setAttachCompared] = useState(true);
   const selectedSessionIdRef = useRef("");
   const isDraggingOpacityRef = useRef(false);
   const cmpSettersRef = useRef<{ setComparison: (c: OverlayComparisonResult) => void; setComparisonRaw: (r: string) => void } | null>(null);
@@ -963,7 +964,7 @@ function useOverlayCoreState() {
   useEffect(() => { selectedSessionIdRef.current = selectedSessionId; }, [selectedSessionId]);
   useOverlayInitialBootstrap(setIsNative, setModeState, loadState);
 
-  return { isNative, mode, setMode, setModeState, drawerTab, setDrawerTab, state, selectedSessionId, setSelectedSessionId, clientLog, setClientLog, prefs, setPrefs, customLogPath, setCustomLogPath, attachComparedFlag, setAttachComparedFlag, selectedSessionIdRef, isDraggingOpacityRef, cmpSettersRef, loadState };
+  return { isNative, mode, setMode, setModeState, drawerTab, setDrawerTab, state, selectedSessionId, setSelectedSessionId, clientLog, setClientLog, prefs, setPrefs, customLogPath, setCustomLogPath, attachCompared, setAttachCompared, selectedSessionIdRef, isDraggingOpacityRef, cmpSettersRef, loadState };
 }
 
 function useGlobalOverlayCommandBridge(
@@ -1002,7 +1003,7 @@ function useOverlayRuntimeWiring(core: ReturnType<typeof useOverlayCoreState>) {
   const cmpCtrl = useOverlayComparisonController({
     selectedSessionIdRef: core.selectedSessionIdRef,
     loadState: core.loadState,
-    setAttachCompared: core.setAttachComparedFlag,
+    setAttachCompared: core.setAttachCompared,
     setDrawerTab: core.setDrawerTab,
     setMode: core.setMode,
     setModeState: core.setModeState,
@@ -1014,11 +1015,9 @@ function useOverlayRuntimeWiring(core: ReturnType<typeof useOverlayCoreState>) {
     selectedSessionId: core.selectedSessionId,
     comparison: cmpCtrl.comparison,
     loadedBuildForChat,
+    attachCompared: core.attachCompared,
+    setAttachCompared: core.setAttachCompared,
   });
-
-  useEffect(() => {
-    chat.setAttachCompared(core.attachComparedFlag);
-  }, [chat, core.attachComparedFlag]);
 
   const applyOverlayCommand = useGlobalOverlayCommandBridge(core, hotkey);
   const applyPrefsToWindow = useWindowPrefsApplier(core.prefs, core.isDraggingOpacityRef, core.setModeState);

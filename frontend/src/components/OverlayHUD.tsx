@@ -28,7 +28,7 @@ import { SUPPORT_URL } from "@/lib/settings";
 import ComparisonCard from "./ComparisonCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import { ClientLogPathInputRow, OpacityRangeInput } from "./OverlaySettingsPanel";
-import { fmtCompact, pickDefined, swallowBridge, useOverlayFullViewModel } from "./_OverlayHUDController";
+import { fmtCompact, swallowBridge, useOverlayFullViewModel } from "./_OverlayHUDController";
 
 type OverlayMode = "mini" | "compare" | "drawer";
 
@@ -673,7 +673,7 @@ export default function OverlayHUD() {
                 <span className="truncate">
                   {t("overlay.attach")}{" "}
                   <strong className="text-[#dfba78]">
-                    {locName(pickDefined(comparison.candidate.name, comparison.candidate.base_type ?? ""))}
+                    {locName(comparison.candidate.name || comparison.candidate.base_type || "")}
                   </strong>
                 </span>
               </label>
