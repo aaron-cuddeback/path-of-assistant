@@ -53,8 +53,8 @@ Total tracked files `334`.
 
 | File | Hooks |
 | --- | --- |
+| `backend/app/_main_overlay.py` | win32_api |
 | `backend/app/item_compare.py` | luajit |
-| `backend/app/main.py` | ctypes, win32_api |
 | `backend/app/pob_engine/__init__.py` | luajit |
 | `backend/app/pob_engine/worker.py` | ctypes, win32_api, luajit |
 | `backend/app/pob_parser.py` | ctypes |

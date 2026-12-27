@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 import app._main_catalog as catalog_mod
+import app.main as main_mod
 from app._main_builds import (
     character_memory_from_build,
     chat_build_with_snapshot,
@@ -133,6 +136,9 @@ class _FakeStore:
         if guide is not None:
             self.guides[str(session.get("id"))] = guide
 
+    def delete_session(self, session_id: str) -> bool:
+        return self.sessions.pop(session_id, None) is not None
+
 
 def _no_table(_lang: str) -> None:
     return None
@@ -195,6 +201,7 @@ def test_main_types_scalar_coercions() -> None:
 
 
 def test_main_types_mapping_accessors() -> None:
+    assert first_variant({}) == {}
     assert first_variant({"variants": [{"items": [1]}]}) == {"items": [1]}
     assert as_str_dict_map({"slot": {"n": "Bow", "bad": 1}}) == {"slot": {"n": "Bow"}}
     sample: JsonDict = {"s": "hi", "d": {"x": 1}, "l": [1], "b": True}
@@ -247,7 +254,8 @@ def test_fetch_gem_details_english_and_localized(monkeypatch: pytest.MonkeyPatch
     ]
     monkeypatch.setattr(catalog_mod, "load_gems", lambda: fake_gems)
     monkeypatch.setattr(catalog_mod, "load_gem_table", _fake_gem)
-    en = fetch_gem_details(names=["Rapid Attacks II", "", "Unknown"], lang="en")
+    en = fetch_gem_details(names=["Rapid Attacks", "Rapid Attacks II", "", "Unknown"], lang="en")
+    assert "Rapid Attacks" in as_dict(en["gems"])
     assert as_dict(en["gems"])["Rapid Attacks II"] == {
         "name": "Rapid Attacks II",
         "localized_name": None,
@@ -364,3 +372,129 @@ def test_main_builds_session_helpers() -> None:
     active = resolve_active_overlay_session(sid, store=store)
     assert overlay_build_summary(active) is not None
     assert overlay_session_summary(active) is not None
+
+
+async def _sleep_cancel(_delay: float) -> None:
+    raise asyncio.CancelledError
+
+
+def _raise_os_error(*_args: object, **_kwargs: object) -> object:
+    raise OSError("disk fail")
+
+
+async def _async_raise_os_error(*_args: object, **_kwargs: object) -> object:
+    raise OSError("io fail")
+
+
+async def _async_raise_value_error(*_args: object, **_kwargs: object) -> object:
+    raise ValueError("bad input")
+
+
+async def _async_raise_runtime_error(*_args: object, **_kwargs: object) -> object:
+    raise RuntimeError("boom")
+
+
+async def _async_moba_build(_url: str) -> JsonDict:
+    return {"url": "https://mobalytics.gg/b", "title": "Moba"}
+
+
+def test_main_builds_empty_and_fallback_branches() -> None:
+    empty_store = _FakeStore()
+    assert session_local_changes(None, store=empty_store) == []
+    assert resolve_active_overlay_session(None, store=empty_store) is None
+
+    store = _FakeStore()
+    moba_build: JsonDict = {"url": "https://mobalytics.gg/b", "title": "Moba"}
+    busy = store.create_session(title="Busy", env_key="other", messages=[{"role": "user", "content": "hi"}])
+    empty = store.create_session(title="General", env_key="general", messages=[])
+    assert as_dict(save_mobalytics_session(str(busy["id"]), moba_build, store=store))["title"] == "Moba — New Chat"
+    assert as_dict(save_mobalytics_session(str(empty["id"]), moba_build, store=store))["title"] == "Moba — Chat 1"
+
+    pob_build = _sample_pob_build()
+    stored: JsonDict = {**pob_build, "pob_xml_path": "/tmp/a.xml", "local_item_names": {"mainHand": "Wand"}}
+    snap = chat_build_with_snapshot({"url": pob_build["url"]}, {"loaded_build": stored})
+    assert as_dict(snap)["local_item_names"] == {"mainHand": "Wand"}
+    assert chat_build_with_snapshot({}, None) == {}
+
+    fallback_no_build = _FakeStore()
+    fallback_no_build.create_session(title="No Build", has_build=False)
+    assert as_dict(resolve_active_overlay_session("missing", store=fallback_no_build))["title"] == "No Build"
+    fallback_build = _FakeStore()
+    fallback_build.create_session(title="First", has_build=False)
+    fallback_build.create_session(title="With Build", has_build=True)
+    assert as_dict(resolve_active_overlay_session("missing", store=fallback_build))["title"] == "With Build"
+
+    summary = overlay_build_summary({"loaded_build": {"url": "x"}, "character_memory": {}})
+    assert as_dict(summary)["class_name"] == ""
+    assert overlay_build_summary({"loaded_build": None}) is None
+    assert overlay_session_summary(None) is None
+
+
+def test_main_poll_and_catalog_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_mod.overlay_hub, "poll_client_log", _raise_os_error)
+    monkeypatch.setattr(asyncio, "sleep", _sleep_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main_mod._client_log_poll_loop())
+
+    monkeypatch.setattr(main_mod, "fetch_gem_details", lambda *, names, lang: {"gems": {}, "lang": lang, "n": len(names)})
+    gem_res = asyncio.run(main_mod.gem_details_endpoint(main_mod.GemDetailsRequest(names=["Spark"], lang="en")))
+    assert gem_res == {"gems": {}, "lang": "en", "n": 1}
+
+    monkeypatch.setattr(main_mod.pob_engine, "available", lambda: False)
+    monkeypatch.setattr(main_mod.pob_engine, "unavailable_reason", lambda: {"code": "engine_paused", "retry_in_s": 2})
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(main_mod._audit_items("<xml/>"))
+    assert exc_info.value.status_code == 503
+
+
+def test_main_session_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _FakeStore()
+    monkeypatch.setattr(main_mod, "session_store", store)
+    created = asyncio.run(main_mod.create_session_endpoint(main_mod.CreateSessionRequest(title="T")))
+    assert created["title"] == "T"
+
+    with pytest.raises(HTTPException) as update_exc:
+        asyncio.run(main_mod.update_session_endpoint("missing", main_mod.UpdateSessionRequest(title="U")))
+    assert update_exc.value.status_code == 404
+
+    with pytest.raises(HTTPException) as delete_exc:
+        asyncio.run(main_mod.delete_session_endpoint("missing"))
+    assert delete_exc.value.status_code == 404
+
+
+def test_main_pob_error_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_mod, "import_local_pob2_xml", _async_raise_os_error)
+    with pytest.raises(HTTPException) as sync_exc:
+        asyncio.run(main_mod.sync_local_pob_endpoint(main_mod.SyncLocalPoBRequest(file_path="bad.xml")))
+    assert sync_exc.value.status_code == 500
+
+    req = main_mod.ImportPoBRequest(code_or_url="0123456789")
+    monkeypatch.setattr(main_mod, "import_pob2_build", _async_raise_value_error)
+    with pytest.raises(HTTPException) as val_exc:
+        asyncio.run(main_mod.import_pob_endpoint(req))
+    assert val_exc.value.status_code == 400
+
+    monkeypatch.setattr(main_mod, "import_pob2_build", _async_raise_runtime_error)
+    with pytest.raises(HTTPException) as run_exc:
+        asyncio.run(main_mod.import_pob_endpoint(req))
+    assert run_exc.value.status_code == 502
+
+
+def test_main_mobalytics_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _FakeStore()
+    monkeypatch.setattr(main_mod, "session_store", store)
+    req = main_mod.ParseMobalyticsRequest(url="https://mobalytics.gg/b")
+
+    monkeypatch.setattr(main_mod, "fetch_and_parse_mobalytics_build", _async_raise_value_error)
+    with pytest.raises(HTTPException) as val_exc:
+        asyncio.run(main_mod.parse_mobalytics_endpoint(req))
+    assert val_exc.value.status_code == 400
+
+    monkeypatch.setattr(main_mod, "fetch_and_parse_mobalytics_build", _async_raise_os_error)
+    with pytest.raises(HTTPException) as err_exc:
+        asyncio.run(main_mod.parse_mobalytics_endpoint(req))
+    assert err_exc.value.status_code == 502
+
+    monkeypatch.setattr(main_mod, "fetch_and_parse_mobalytics_build", _async_moba_build)
+    parsed = asyncio.run(main_mod.parse_mobalytics_endpoint(req))
+    assert as_dict(parsed["session"])["title"] == "Moba — Chat 1"

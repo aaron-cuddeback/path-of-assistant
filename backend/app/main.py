@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import ctypes
 import functools
 import hashlib
 import itertools
@@ -15,8 +14,7 @@ import webbrowser
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlsplit
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -32,13 +30,17 @@ from app._main_builds import (
     keep_known_icons,
     link_url_or_none,
     missing_build_xml_code,
+    overlay_build_summary,
+    overlay_session_summary,
     read_session_build_xml,
+    resolve_active_overlay_session,
     save_mobalytics_session,
     session_for_synced_build,
     synced_title,
     unavailable_message,
     update_synced_session,
 )
+from app import _main_overlay as _ov
 from app._main_catalog import (
     apply_squire_delete,
     apply_squire_weapon_rules,
@@ -47,18 +49,13 @@ from app._main_catalog import (
     fetch_gem_details,
     localize_game_text,
 )
+from app._main_overlay import EQUIP_LAST_COMPARED_MAX_AGE_S as EQUIP_LAST_COMPARED_MAX_AGE_S
 from app._main_types import (
-    MOBALYTICS_ERRORS,
-    POB_IMPORT_ERRORS,
-    POLL_ERRORS,
-    SKILL_DETAIL_ERRORS,
-    JsonDict,
-    as_dict,
-    as_dict_list,
-    as_list,
-    as_opt_dict,
-    get_opt_dict,
-    get_str,
+    BROWSER_ERRORS, CARD_REFRESH_ERRORS, CHAT_TURN_ERRORS, ITEM_VALUE_ERRORS,
+    MOBALYTICS_ERRORS, OVERLAY_LAUNCH_ERRORS, POB_IMPORT_ERRORS, POLL_ERRORS,
+    SKILL_DETAIL_ERRORS, TRANSLATION_ERRORS,
+    JsonDict, LocalChangeRefused, as_dict, as_dict_list, as_list, as_opt_dict,
+    get_opt_dict, get_str,
 )
 from app.agent import active_quota_cooldowns, stream_poe2_chat
 from app.app_settings import apply_saved_cli_choices
@@ -66,7 +63,6 @@ from app.app_settings import router as app_settings_router
 from app.build_guide import (
     MAX_UPLOAD_BYTES,
     build_level,
-    format_guide_context,
     guide_view,
     parse_guide,
     suggest_stage,
@@ -75,13 +71,6 @@ from app.cache import cache
 from app.cli_models import list_cli_models
 from app.cli_quota import cli_quota
 from app.config import CliProvider, get_settings
-from app.item_compare import (
-    SLOT_LABELS,
-    active_weapon_slot,
-    character_unavailable,
-    compare_item_against_build,
-    normalise_slot,
-)
 from app.item_parser import NOT_AN_ITEM_MESSAGE, looks_like_item_copy, parse_poe2_items, parse_single_item
 from app.item_ratings import rate_equipped_items
 from app.item_translate import (
@@ -98,13 +87,11 @@ from app.passive_respec import MAX_POINTS, passive_respec, remember_for_chat
 from app.passive_tree import get_passive_tree
 from app.pob_engine import installed_pob2_stamp, pob_engine
 from app.pob_parser import (
-    POB_SLOT_MAP,
     cache_build_xml,
     find_local_pob2_builds,
     import_local_pob2_xml,
     import_pob2_build,
     main_skill_of,
-    passives_in_use,
     read_build_xml,
     rebuild_build_from_xml,
 )
@@ -116,7 +103,6 @@ from app.security.http_guard import (
 )
 from app.sessions import session_store
 from app.squire import (
-    merge_squire_gear,
     merge_squire_skills,
     parse_squire_item,
     squire_skills_from_build,
@@ -846,38 +832,23 @@ async def _with_skill_details(build: JsonDict | None) -> JsonDict | None:
     return {**build, "pob_skill_details": details}
 
 
+async def _chat_setup(req: ChatRequest, request: Request):
+    return await _ov.prepare_chat_turn(
+        req.session_id,
+        req.loaded_build,
+        request.scope.get("server"),
+        store=session_store,
+        enrich_fn=_with_skill_details,
+        chat_build_fn=_chat_build_with_snapshot,
+        compare_fn=_compare_items_for_chat,
+        judge_fn=_judge_items_for_chat,
+    )
+
+
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest, request: Request):
     history = [m.model_dump() for m in req.messages]
-    # An unknown session would be answered without the reply ever being saved.
-    session = (
-        session_store.get_session(req.session_id, include_messages=False, include_build=True)
-        if req.session_id
-        else None
-    )
-    if req.session_id and not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    chat_build = await _with_skill_details(_chat_build_with_snapshot(req.loaded_build, session))
-    # Where the agent's `equip-compared` tool reaches this server: the port it is bound to
-    # (never the Host header, which the caller controls).
-    server_port = (request.scope.get("server") or (None, None))[1]
-    api_base_url = f"http://127.0.0.1:{server_port}" if server_port else None
-
-    # Only the build this session holds can be calculated and changed
-    compare_items = (
-        functools.partial(_compare_items_for_chat, req.session_id)
-        if session and session.get("loaded_build")
-        else _judge_items_for_chat
-    )
-
-    raw_squire = session_store.get_squire_gear(session) if session else None
-    # The page sends its build without the Squire's items: use the one the Squire panel shows
-    squire_build = (session or {}).get("loaded_build") or chat_build
-    squire_gear = merge_squire_gear(squire_build, raw_squire)
-    squire_skills = merge_squire_skills(squire_build, raw_squire)
-    # The page sends the open variant but not its level
-    guide_build = {"level": (squire_build or {}).get("level"), **(chat_build or squire_build or {})}
-    guide_block = format_guide_context(session_store.get_guide(session), guide_build) if session else ""
+    chat_build, api_base_url, compare_items, squire_gear, squire_skills, guide_block = await _chat_setup(req, request)
 
     async def events():
         async for event in stream_poe2_chat(
@@ -945,7 +916,7 @@ async def _run_in_background(events, session_id: str, turn_id: str | None = None
             async with lock:
                 async for event in events:
                     queue.put_nowait(event)
-        except Exception:
+        except CHAT_TURN_ERRORS:
             logger.exception("Chat turn failed")
             queue.put_nowait({"type": "error", "message": "The chat turn failed on the server."})
         finally:
@@ -961,23 +932,8 @@ async def _run_in_background(events, session_id: str, turn_id: str | None = None
         yield event
 
 
-def _resolve_active_overlay_session(session_id: str | None = None) -> dict | None:
-    """Resolve the requested session or fall back to the most recently updated build session."""
-    if session_id:
-        found = session_store.get_session(session_id, include_messages=False, include_build=True)
-        if found:
-            return found
-
-    sessions = session_store.list_sessions()
-    # Prefer the newest session that has a loaded PoB2/Mobalytics build
-    for s in sessions:
-        if s.get("has_build"):
-            detail = session_store.get_session(s["id"], include_messages=False, include_build=True)
-            if detail:
-                return detail
-    if sessions:
-        return session_store.get_session(sessions[0]["id"], include_messages=False, include_build=True)
-    return None
+def _resolve_active_overlay_session(session_id: str | None = None) -> JsonDict | None:
+    return resolve_active_overlay_session(session_id, store=session_store)
 
 
 @app.get("/api/overlay/state")
@@ -985,44 +941,10 @@ async def overlay_state_endpoint(session_id: str | None = Query(default=None)):
     """Return a lightweight HUD snapshot (active build stats, equipped gear, Client.txt status, last compare)."""
     client_log_state = overlay_hub.poll_client_log()
     active_session = _resolve_active_overlay_session(session_id)
-
-    build_summary = None
-    if active_session and active_session.get("loaded_build"):
-        lb = active_session["loaded_build"]
-        v0 = (lb.get("variants") or [{}])[0] if lb.get("variants") else {}
-        passives = v0.get("passives") or {}
-        build_summary = {
-            "title": lb.get("title") or active_session.get("env_title") or "Loaded Build",
-            "url": lb.get("url") or "",
-            "class_name": lb.get("class_name") or active_session.get("character_memory", {}).get("class_name") or "",
-            "ascendancy": lb.get("ascendancy") or active_session.get("character_memory", {}).get("ascendancy") or "",
-            "level": lb.get("level"),
-            "pob_stats": lb.get("pob_stats") or {},
-            "pob_config": lb.get("pob_config") or {},
-            "guide_notes": lb.get("guide_notes") or "",
-            "items": v0.get("items") or [],
-            "swap_items": v0.get("swap_items") or [],
-            "skills": v0.get("skills") or [],
-            "keystones": passives_in_use(passives, "keystones"),
-            "notables": passives_in_use(passives, "notables")[:16],
-            # Items equipped from the overlay since the last PoB2 import (see /api/overlay/equip-item)
-            "local_changes": list(lb.get("local_changes") or []),
-        }
-
     return {
         "sessions": session_store.list_sessions(),
-        "active_session": (
-            {
-                "id": active_session["id"],
-                "title": active_session["title"],
-                "env_key": active_session["env_key"],
-                "env_title": active_session["env_title"],
-                "character_memory": active_session["character_memory"],
-            }
-            if active_session
-            else None
-        ),
-        "build": build_summary,
+        "active_session": overlay_session_summary(active_session),
+        "build": overlay_build_summary(active_session),
         "client_log": client_log_state,
         "preferences": dict(overlay_hub.preferences),
         "latest_comparison": overlay_hub.latest_comparison,
@@ -1047,7 +969,7 @@ TRANSLATION_PENDING_TIMEOUT_S = TRANSLATE_TIMEOUT_S * 2 + 15
 
 
 def _translation_key(raw_text: str) -> str:
-    return hashlib.sha1(raw_text.strip().encode("utf-8")).hexdigest()
+    return hashlib.sha256(raw_text.strip().encode("utf-8")).hexdigest()
 
 
 def _recent_translation_failure(raw_text: str) -> str | None:
@@ -1061,89 +983,30 @@ def _recent_translation_failure(raw_text: str) -> str | None:
     return hit[1]
 
 
-async def _translate_item_shared(raw_text: str) -> dict[str, Any]:
-    """``translate_item_to_english`` with in-flight de-duplication and a short failure cache."""
-    failed = _recent_translation_failure(raw_text)
-    if failed:
-        return {"ok": False, "error": failed}
-    key = _translation_key(raw_text)
-    task = _translations_in_flight.get(key)
-    if task is None or task.done():
-        task = asyncio.ensure_future(translate_item_to_english(raw_text))
-        _translations_in_flight[key] = task
-
-        def _forget(done: asyncio.Future, key: str = key) -> None:
-            if _translations_in_flight.get(key) is done:
-                _translations_in_flight.pop(key, None)
-            if not done.cancelled():
-                done.exception()  # mark as retrieved; every waiter gets it through shield()
-
-        task.add_done_callback(_forget)
-    try:
-        result = await asyncio.wait_for(asyncio.shield(task), timeout=TRANSLATION_PENDING_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        result = {"ok": False, "error": f"The AI CLI did not finish within {int(TRANSLATION_PENDING_TIMEOUT_S)} s."}
-    except Exception as exc:  # never leave the card stuck on "translating"
-        logger.warning("Item translation failed: %s", exc)
-        result = {"ok": False, "error": "The translation crashed; see the backend log."}
-    if not result.get("ok"):
-        now = time.monotonic()
-        for old in [k for k, (until, _e) in _translation_failures.items() if until <= now]:
-            _translation_failures.pop(old, None)
-        _translation_failures[key] = (now + TRANSLATION_FAILURE_TTL_S, str(result.get("error") or "unknown error"))
-    return result
+def _ov_ctx() -> _ov.OverlayCtx:
+    return _ov.OverlayCtx(
+        hub=overlay_hub, engine=pob_engine, store=session_store, read_xml=read_build_xml,
+        resolve_session=_resolve_active_overlay_session, translate_fn=translate_item_to_english,
+        create_task=asyncio.create_task, cache_xml=cache_build_xml, rebuild_xml=rebuild_build_from_xml,
+        add_item_value=_add_item_value, memory_fn=character_memory_from_build, bg_tasks=_background_tasks,
+        in_flight=_translations_in_flight, failures=_translation_failures, key_fn=_translation_key,
+        failure_ttl_s=TRANSLATION_FAILURE_TTL_S, timeout_s=TRANSLATION_PENDING_TIMEOUT_S,
+        lock=_local_change_lock, english_text_fn=_english_item_text, recent_failure_fn=_recent_translation_failure,
+        translate_shared_fn=_translate_item_shared, dps_fn=_overlay_translated_character_dps,
+        refresh_card_fn=_refresh_comparison_card,
+    )
 
 
-def _is_pob2_build(loaded_build: dict) -> bool:
-    """True for a build imported from PoB2 (share code, pobb.in or local save), False for e.g. Mobalytics."""
-    if any(key in loaded_build for key in ("pob_stats", "pob_config", "pob_xml_path", "local_file")):
-        return True
-    return str(loaded_build.get("url") or "").startswith("pob2")
+async def _translate_item_shared(raw_text: str) -> JsonDict:
+    return await _ov.run_translate_item_shared(raw_text, _ov_ctx())
 
 
-def _engine_failure_reason() -> dict[str, Any]:
-    """Why ``pob_engine.compare_item`` just returned nothing, for the note on the card."""
-    paused_for = getattr(pob_engine, "paused_for_s", lambda: 0.0)()
-    detail = str(getattr(pob_engine, "last_error", "") or "")
-    if paused_for > 0:
-        return character_unavailable("engine_paused", detail=detail, retry_in_s=paused_for)
-    kind = getattr(pob_engine, "last_error_kind", "")
-    if kind == "not_installed":
-        return character_unavailable("pob2_not_installed")
-    if kind == "build":
-        return character_unavailable("pob2_build_unreadable", detail=detail)
-    return character_unavailable("pob2_item_unreadable", detail=detail)
-
-
-def _translation_info(result: dict[str, Any]) -> dict[str, Any]:
-    """Where the English text PoB2 read came from, for the card: the game's own table or the AI CLI."""
-    source = "game_data" if result.get("source") == "game data" else "ai_cli"
-    info: dict[str, Any] = {"source": source, "cached": bool(result.get("cached"))}
-    if result.get("note"):
-        info["note"] = str(result["note"])
-    return info
-
-
-def _annotate_comparison(
-    comparison: dict[str, Any], reason: dict[str, Any] | None, translation: dict[str, Any] | None
-) -> None:
-    """Say on the comparison why there is no PoB2 character result, and how the item was translated."""
-    character = comparison.get("deltas", {}).get("character")
-    if translation:
-        comparison["translation"] = translation
-        if character:
-            character["translated"] = True
-    if not character and reason and "character_unavailable" not in comparison:
-        comparison["character_unavailable"] = reason
-
-
-async def _add_item_value(comparison: dict[str, Any], english_text: str | None) -> None:
-    """Add ``item_value``: the item's mod tiers and whether it suits some other build."""
+async def _add_item_value(comparison: JsonDict, english_text: str | None) -> None:
     if not english_text:
         return
     try:
         value = assess_item(await asyncio.to_thread(pob_engine.item_mods, english_text))
-    except Exception:  # noqa: BLE001 - an extra on the card; the comparison itself is done
+    except ITEM_VALUE_ERRORS:
         logger.warning("Could not judge the item for other builds", exc_info=True)
         return
     if value:
@@ -1160,53 +1023,12 @@ def _english_item_text(raw_text: str) -> str | None:
 
 async def _overlay_translated_character_dps(
     req: OverlayCompareRequest,
-    loaded_build: dict | None,
+    loaded_build: JsonDict | None,
     build_xml: str,
     raw_text: str,
     stamp: float | None = None,
 ) -> None:
-    """Translate a non-English item, let PoB2 equip it, and update the overlay card."""
-    reason: dict[str, Any] | None = None
-    translation: dict[str, Any] | None = None
-    pob_calc = None
-    try:
-        translated = await _translate_item_shared(raw_text)
-        if translated.get("ok"):
-            translation = _translation_info(translated)
-            pob_calc = await asyncio.to_thread(pob_engine.compare_item, build_xml, translated["text"])
-            if not pob_calc:
-                reason = _engine_failure_reason()
-        else:
-            reason = character_unavailable("translation_failed", detail=str(translated.get("error") or ""))
-    except Exception as exc:  # never leave the card stuck on "translating"
-        logger.warning("Translated character DPS failed: %s", exc)
-        reason = character_unavailable("translation_failed")
-
-    if overlay_hub.latest_comparison_raw != raw_text:
-        return  # the player has copied another item since
-    if stamp is not None and overlay_hub.latest_comparison_at != stamp:
-        return  # the same item was compared again (e.g. other ring slot): that card has its own update
-    try:
-        comparison = compare_item_against_build(
-            raw_text,
-            loaded_build=loaded_build,
-            slot_override=req.slot_override,
-            pob_calc=pob_calc,
-        )
-    except ValueError:
-        return
-    _annotate_comparison(comparison, reason, translation)
-    await _add_item_value(comparison, translated["text"] if translation else None)
-    if overlay_hub.latest_comparison_raw != raw_text:
-        return
-    comparison["session_id"] = overlay_hub.latest_comparison_meta.get("session_id")
-    overlay_hub.record_comparison(
-        raw_text,
-        comparison,
-        source=req.source,
-        update=True,
-        meta={"pob_text": translated["text"]} if pob_calc else None,
-    )
+    await _ov.run_translated_dps(req, loaded_build, build_xml, raw_text, stamp=stamp, ctx=_ov_ctx())
 
 
 @app.post("/api/overlay/compare-item")
@@ -1243,7 +1065,7 @@ async def overlay_item_price_endpoint(req: ItemPriceRequest):
 CHAT_TRANSLATION_WAIT_S = 90.0
 
 
-async def _translate_for_chat(item_text: str) -> dict[str, Any] | None:
+async def _translate_for_chat(item_text: str) -> JsonDict | None:
     """The AI translation of an item the game text table does not cover, so the answer has PoB2's result.
 
     After CHAT_TRANSLATION_WAIT_S the translation goes on in the background and the card shows it later.
@@ -1254,8 +1076,8 @@ async def _translate_for_chat(item_text: str) -> dict[str, Any] | None:
     if offline.get("ok") or offline.get("cli_can_help") is False:
         return None
     try:
-        return await asyncio.wait_for(asyncio.shield(_translate_item_shared(item_text)), CHAT_TRANSLATION_WAIT_S)
-    except Exception as exc:  # noqa: BLE001 - the comparison itself reports what is missing
+        return as_dict(await asyncio.wait_for(asyncio.shield(_translate_item_shared(item_text)), CHAT_TRANSLATION_WAIT_S))
+    except (TimeoutError, *TRANSLATION_ERRORS) as exc:
         logger.info("Pasted item is not translated yet: %s", exc or type(exc).__name__)
         return None
 
@@ -1321,426 +1143,35 @@ async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> lis
     return cards
 
 
-async def _compare_item(
-    req: OverlayCompareRequest, publish: bool = True, translated: dict[str, Any] | None = None
-) -> dict:
-    """Compare an item with the session's build.
-
-    ``publish`` shows it on the overlay as the last compared item. ``translated`` is the item's
-    translation when the caller already has it.
-    """
-    # Free text, a URL or JSON is refused here, before any translation or PoB2 call
-    if not looks_like_item_copy(req.raw_text):
-        raise HTTPException(status_code=400, detail=NOT_AN_ITEM_MESSAGE)
-    # Any spelling equip accepts ('Ring 2', 'Right Ring', 'rightRing') is the same slot here
-    req.slot_override = normalise_slot(req.slot_override) or req.slot_override
-    if req.session_id and not session_store.get_session(req.session_id, include_messages=False, include_build=False):
-        # Never compare against some other session's build without saying so
-        raise HTTPException(status_code=404, detail="That session does not exist.")
-    active_session = None if req.without_build else _resolve_active_overlay_session(req.session_id)
-    loaded_build = active_session.get("loaded_build") if active_session else None
-    # Exact character stats from the user's own PoB2 install; ``reason`` says why there are none
-    pob_calc = None
-    build_xml = None
-    reason: dict[str, Any] | None = None
-    translation: dict[str, Any] | None = None
-    pending = False
-    if not loaded_build:
-        reason = character_unavailable("no_build")
-    elif not pob_engine.available():
-        why = getattr(pob_engine, "unavailable_reason", lambda: None)() or {"code": "pob2_not_installed"}
-        reason = character_unavailable(why["code"], detail=why.get("error"), retry_in_s=why.get("retry_in_s"))
-    else:
-        build_xml = read_build_xml(loaded_build)
-        if not build_xml:
-            reason = character_unavailable("no_pob2_snapshot" if _is_pob2_build(loaded_build) else "not_pob2_build")
-    pob_text = None
-    if build_xml:
-        if is_english_item(req.raw_text):
-            pob_text = req.raw_text
-        else:
-            # Non-English copy: the game's own text table translates it instantly when it can
-            offline = translated if (translated or {}).get("ok") else translate_item_offline(req.raw_text)
-            if offline.get("ok"):
-                pob_text = offline["text"]
-                translation = _translation_info(offline)
-            else:
-                logger.info(
-                    "Game text table could not translate the item (%s): %s",
-                    offline.get("error"), offline.get("unknown"),
-                )
-                recent_failure = _recent_translation_failure(req.raw_text)
-                if offline.get("cli_can_help") is False:
-                    # e.g. the table names the base exactly and it does not give the damage shown:
-                    # the AI CLI would fail the same check, so it is not started.
-                    reason = character_unavailable("translation_failed", detail=str(offline.get("error") or ""))
-                elif recent_failure:
-                    reason = character_unavailable("translation_failed", detail=recent_failure)
-                else:
-                    pending = True
-    if pob_text:
-        pob_calc = await asyncio.to_thread(pob_engine.compare_item, build_xml, pob_text)
-        if not pob_calc:
-            reason = _engine_failure_reason()
-    try:
-        comparison = compare_item_against_build(
-            req.raw_text,
-            loaded_build=loaded_build,
-            slot_override=req.slot_override,
-            pob_calc=pob_calc,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    _annotate_comparison(comparison, reason, translation)
-    known_english = translated["text"] if (translated or {}).get("ok") else None
-    await _add_item_value(comparison, pob_text or known_english or _english_item_text(req.raw_text))
-    # Which session's build this was compared against: "Equipped" goes into that same build
-    comparison["session_id"] = active_session["id"] if active_session else None
-    if pending and not publish:
-        # The AI translation only reports to the published comparison
-        comparison["character_unavailable"] = character_unavailable("translation_failed")
-        pending = False
-    if pending:
-        # Lines the game text table does not know: show the instant result now, let the AI CLI
-        # translate in the background and update the same card with PoB2's character DPS.
-        comparison["character_pending"] = True
-        comparison["character_pending_timeout_s"] = int(TRANSLATION_PENDING_TIMEOUT_S)
-
-    if publish:
-        overlay_hub.record_comparison(
-            req.raw_text,
-            comparison,
-            source=req.source,
-            meta={
-                "session_id": active_session["id"] if active_session else None,
-                # The English text PoB2 read: an equip reuses it instead of translating again
-                "pob_text": pob_text if pob_calc else None,
-                "slot_fixed": bool(req.slot_override) and comparison.get("matched_slot") == req.slot_override,
-            },
-        )
-    if pending:
-        task = asyncio.create_task(
-            _overlay_translated_character_dps(
-                req, loaded_build, build_xml, req.raw_text, overlay_hub.latest_comparison_at
-            )
-        )
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
-    return {
-        "session_id": active_session["id"] if active_session else None,
-        "comparison": comparison,
-    }
+async def _compare_item(req: OverlayCompareRequest, publish: bool = True, translated: JsonDict | None = None) -> JsonDict:
+    return await _ov.run_compare_item(req, publish=publish, translated=translated, ctx=_ov_ctx())
 
 
-# ---------------------------------------------------------------------------------------------
-# "I equipped it": put the compared item into the session build without a PoB2 re-import
-# ---------------------------------------------------------------------------------------------
-# The chat tool only equips the item of a comparison made at most this long ago.
-EQUIP_LAST_COMPARED_MAX_AGE_S = 15 * 60
-_PAPERDOLL_TO_POB_SLOT = {paperdoll: pob for pob, paperdoll in POB_SLOT_MAP.items()}
-# One build change at a time: an equip reads, changes and stores the session build
 _local_change_lock = asyncio.Lock()
 
 
-class LocalChangeRefused(Exception):
-    """An equip / undo that was not carried out. ``message`` is plain English for the user."""
-
-    def __init__(self, code: str, message: str, status_code: int = 409) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-
-    def as_result(self) -> dict[str, Any]:
-        return {"ok": False, "error": self.code, "message": self.message}
+async def _refresh_comparison_card(session_id: str, build: JsonDict, build_xml: str | None, applied: JsonDict | None) -> JsonDict | None:
+    return await _ov.run_refresh_card(session_id, build, build_xml, applied, ctx=_ov_ctx())
 
 
-def _resolve_equip_slot(slot: str) -> tuple[str, str]:
-    """``(paperdoll slot, PoB2 slot name)`` for either spelling of a slot."""
-    cleaned = (slot or "").strip()
-    paperdoll = normalise_slot(cleaned)
-    if paperdoll in _PAPERDOLL_TO_POB_SLOT:
-        return paperdoll, _PAPERDOLL_TO_POB_SLOT[paperdoll]
-    raise LocalChangeRefused("unknown_slot", f"'{cleaned}' is not an equipment slot.", status_code=400)
+def _publish_build_updated(session_id: str, build: JsonDict) -> None:
+    overlay_hub.publish("build_updated", {"session_id": session_id, "local_changes": as_list(build.get("local_changes"))})
 
 
-async def _refresh_comparison_card(
-    session_id: str, build: dict, build_xml: str | None, applied: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Recompute the comparison on screen against the changed build of its session and publish it."""
-    raw = overlay_hub.latest_comparison_raw
-    previous = overlay_hub.latest_comparison
-    meta = overlay_hub.latest_comparison_meta
-    if not raw or not previous or meta.get("session_id") != session_id:
-        return None
-    pob_text = meta.get("pob_text")
-    pob_calc = None
-    reason = None
-    if pob_text and build_xml:
-        pob_calc = await asyncio.to_thread(pob_engine.compare_item, build_xml, pob_text)
-        if not pob_calc:
-            reason = _engine_failure_reason()
-    else:
-        reason = previous.get("character_unavailable")
-    try:
-        comparison = compare_item_against_build(
-            raw, loaded_build=build, slot_override=previous.get("matched_slot"), pob_calc=pob_calc
-        )
-    except ValueError:
-        return None
-    _annotate_comparison(comparison, reason, previous.get("translation"))
-    comparison["session_id"] = session_id
-    if previous.get("item_value"):
-        comparison["item_value"] = previous["item_value"]  # the same item: only the build changed
-    if applied:
-        comparison["applied"] = applied
-    overlay_hub.record_comparison(raw, comparison, update=True, meta={"applied": applied})
-    return comparison
-
-
-def _publish_build_updated(session_id: str, build: dict) -> None:
-    overlay_hub.publish(
-        "build_updated",
-        {"session_id": session_id, "local_changes": list(build.get("local_changes") or [])},
-    )
-
-
-async def _local_changes_replaced(session_id: str, build: dict) -> None:
-    """After Refresh PoB2 replaced local changes: drop the "equipped" mark from the card on screen."""
+async def _local_changes_replaced(session_id: str, build: JsonDict) -> None:
     try:
         await _refresh_comparison_card(session_id, build, read_build_xml(build), None)
-    except Exception:  # noqa: BLE001 - the refresh itself succeeded; the card is cosmetic
+    except CARD_REFRESH_ERRORS:
         logger.debug("Could not refresh the comparison card after a PoB2 refresh", exc_info=True)
     _publish_build_updated(session_id, build)
 
 
-async def _pob_text_for_equip(raw_text: str) -> str:
-    """The English item text PoB2 reads, reusing the translation of the comparison on screen."""
-    if is_english_item(raw_text):
-        return raw_text
-    meta = overlay_hub.latest_comparison_meta
-    if meta.get("pob_text") and overlay_hub.latest_comparison_raw.strip() == raw_text.strip():
-        return str(meta["pob_text"])
-    offline = translate_item_offline(raw_text)
-    if offline.get("ok"):
-        return str(offline["text"])
-    translated = (
-        await _translate_item_shared(raw_text)
-        if offline.get("cli_can_help") is not False
-        else {"ok": False, "error": offline.get("error")}
-    )
-    if translated.get("ok"):
-        return str(translated["text"])
-    detail = str(translated.get("error") or "").strip()
-    raise LocalChangeRefused(
-        "translation_failed",
-        "The item could not be translated to English for PoB2, so it was not equipped."
-        + (f" ({detail})" if detail else ""),
-    )
+async def _equip_item_into_session(session_id: str, raw_text: str, slot: str) -> JsonDict:
+    return await _ov.run_equip_item(session_id, raw_text, slot, ctx=_ov_ctx())
 
 
-def _player_item_name(raw_text: str) -> str | None:
-    """The item's name as the player's own client shows it, when PoB2 holds another spelling.
-
-    PoB2 computes with the English translation and cannot store non-ASCII text (it would write
-    'Engerek Halkas??'), so the engine gives it an ASCII name. Items, local changes and messages
-    show this name instead. None for an English ASCII item: PoB2's own name is right then.
-    """
-    name = str(parse_single_item(raw_text).get("name") or "").strip()
-    if not name or (name.isascii() and is_english_item(raw_text)):
-        return None
-    return name
-
-
-def _with_pob_item_names(build: dict) -> dict:
-    """A copy of the build whose items carry PoB2's names again (``rebuild_build_from_xml`` matches icons by name)."""
-    names = build.get("local_item_names") or {}
-    if not names or not build.get("variants"):
-        return build
-    v0 = dict(build["variants"][0] or {})
-    for key in ("items", "swap_items"):
-        v0[key] = [
-            {**it, "name": names[it["slot"]]["pob_name"]}
-            if it.get("slot") in names and it.get("name") == names[it["slot"]].get("name")
-            else it
-            for it in v0.get(key) or []
-        ]
-    return {**build, "variants": [v0, *build["variants"][1:]]}
-
-
-def _apply_item_display_names(
-    build: dict, previous: dict[str, dict[str, str]], slot: str, player_name: str | None
-) -> None:
-    """Show the player's own item names in a build rebuilt from PoB2 XML.
-
-    ``local_item_names`` on the session build maps a paperdoll slot to ``{"name", "pob_name"}``.
-    The names live there and not in the XML, which PoB2 can only keep in ASCII. Entries of other
-    slots are kept while PoB2 still has that same item there.
-    """
-    names: dict[str, dict[str, str]] = {}
-    v0 = (build.get("variants") or [{}])[0]
-    for it in [*(v0.get("items") or []), *(v0.get("swap_items") or [])]:
-        it_slot = str(it.get("slot") or "")
-        pob_name = str(it.get("name") or "")
-        if it_slot == slot:
-            display = player_name
-        else:
-            known = previous.get(it_slot) or {}
-            display = known.get("name") if known.get("pob_name") == pob_name else None
-        if display and display != pob_name:
-            names[it_slot] = {"name": display, "pob_name": pob_name}
-            it["name"] = display
-            it["pob_name"] = pob_name
-    if names:
-        build["local_item_names"] = names
-
-
-async def _equip_item_into_session(session_id: str, raw_text: str, slot: str) -> dict[str, Any]:
-    """Equip an item into the session's build and store the result as a local change.
-
-    Raises LocalChangeRefused (nothing changed) when it cannot be done. The user's PoB2 save file
-    is never written: the new build XML is a snapshot under ``backend/data/pob_builds``.
-    """
-    if not looks_like_item_copy(raw_text):
-        raise LocalChangeRefused("not_an_item", "Nothing was equipped. " + NOT_AN_ITEM_MESSAGE, status_code=400)
-    paperdoll_slot, pob_slot = _resolve_equip_slot(slot)
-    slot_label = SLOT_LABELS.get(paperdoll_slot, pob_slot)
-    async with _local_change_lock:
-        session = session_store.get_session(session_id, include_messages=False, include_build=True)
-        if not session:
-            raise LocalChangeRefused("unknown_session", "That session does not exist.", status_code=404)
-        loaded_build = session.get("loaded_build")
-        if not loaded_build:
-            raise LocalChangeRefused("no_build", "This session has no build loaded, so there is nothing to equip the item into.")
-        meta = overlay_hub.latest_comparison_meta
-        applied = meta.get("applied") or {}
-        if (
-            applied
-            and meta.get("session_id") == session_id
-            and applied.get("slot") == paperdoll_slot
-            and overlay_hub.latest_comparison_raw.strip() == raw_text.strip()
-        ):
-            raise LocalChangeRefused(
-                "already_equipped", f"This item is already equipped as {slot_label} in this session's build."
-            )
-        if not pob_engine.available():
-            why = getattr(pob_engine, "unavailable_reason", lambda: None)() or {"code": "pob2_not_installed"}
-            reason = character_unavailable(why["code"], detail=why.get("error"), retry_in_s=why.get("retry_in_s"))
-            message = (
-                "Path of Building 2 was not found on this PC, so the item cannot be equipped into the build."
-                if why["code"] == "pob2_not_installed"
-                else reason["message"]
-            )
-            raise LocalChangeRefused(why["code"], message)
-        build_xml = read_build_xml(loaded_build)
-        if not build_xml:
-            if _is_pob2_build(loaded_build):
-                raise LocalChangeRefused(
-                    "no_pob2_snapshot",
-                    "This session has no PoB2 snapshot. Import the build from PoB2 again or press Refresh PoB2 first.",
-                )
-            raise LocalChangeRefused(
-                "not_pob2_build",
-                "This session's build is not a PoB2 build, so an item cannot be equipped into it.",
-            )
-        # A weapon goes into the weapon set PoB2 calculates with, the one it was compared against
-        build_slot, pob_slot = active_weapon_slot(
-            (loaded_build.get("variants") or [{}])[0] or {}, paperdoll_slot, pob_slot
-        )
-        pob_text = await _pob_text_for_equip(raw_text)
-        result = await asyncio.to_thread(pob_engine.equip_item, build_xml, pob_text, pob_slot)
-        if not result or not result.get("xml"):
-            paused_for = getattr(pob_engine, "paused_for_s", lambda: 0.0)()
-            if paused_for > 0:
-                raise LocalChangeRefused("engine_paused", character_unavailable("engine_paused", retry_in_s=paused_for)["message"])
-            detail = str(getattr(pob_engine, "last_error", "") or "").strip()
-            raise LocalChangeRefused("equip_failed", detail or "PoB2 could not equip this item.")
-
-        new_xml = str(result["xml"])
-        previous_changes = list(loaded_build.get("local_changes") or [])
-        # The snapshot from before the FIRST local change is what "undo" restores
-        base_path = (loaded_build.get("local_changes_base_xml_path") if previous_changes else None) or cache_build_xml(build_xml)
-        new_build = await rebuild_build_from_xml(new_xml, _with_pob_item_names(loaded_build))
-        if not new_build.get("pob_xml_path") or not base_path:
-            raise LocalChangeRefused("snapshot_failed", "The updated build could not be saved, so nothing was changed.")
-        # PoB2 holds an ASCII form of a non-English name; the build shows the player's own spelling
-        old_names = dict(loaded_build.get("local_item_names") or {})
-        player_name = _player_item_name(raw_text)
-        _apply_item_display_names(new_build, old_names, build_slot, player_name)
-        change = {
-            "slot": paperdoll_slot,
-            "slot_label": slot_label,
-            "pob_slot": pob_slot,
-            "item": player_name or str(result.get("item") or "Item"),
-            "replaced": (old_names.get(build_slot) or {}).get("name") or result.get("replaced") or None,
-            "at": time.time(),
-        }
-        new_build["local_changes"] = previous_changes + [change]
-        new_build["local_changes_base_xml_path"] = base_path
-        memory = {
-            **session["character_memory"],
-            "equipped_items": _character_memory_from_build(new_build)["equipped_items"],
-        }
-        session_store.update_session(session_id, character_memory=memory, loaded_build=new_build)
-        comparison = await _refresh_comparison_card(session_id, new_build, new_xml, change)
-        _publish_build_updated(session_id, new_build)
-        replaced_text = f", replacing {change['replaced']}" if change["replaced"] else ""
-        return {
-            "ok": True,
-            "session_id": session_id,
-            **change,
-            "dps_stat": result.get("dps_stat"),
-            "stats": result.get("stats") or {},
-            "local_changes": new_build["local_changes"],
-            "message": (
-                f"Equipped {change['item']} as {slot_label}{replaced_text}. The session build now includes it "
-                f"({len(new_build['local_changes'])} local change(s)); the PoB2 save file was not touched."
-            ),
-            "comparison": comparison,
-            "loaded_build": new_build,
-        }
-
-
-async def _undo_local_changes(session_id: str) -> dict[str, Any]:
-    async with _local_change_lock:
-        session = session_store.get_session(session_id, include_messages=False, include_build=True)
-        if not session:
-            raise LocalChangeRefused("unknown_session", "That session does not exist.", status_code=404)
-        loaded_build = session.get("loaded_build") or {}
-        changes = list(loaded_build.get("local_changes") or [])
-        if not changes:
-            raise LocalChangeRefused("no_local_changes", "This session has no local changes to undo.")
-        base_path = str(loaded_build.get("local_changes_base_xml_path") or "")
-        try:
-            base_xml = Path(base_path).read_text(encoding="utf-8", errors="replace") if base_path else ""
-        except OSError:
-            base_xml = ""
-        if not base_xml:
-            raise LocalChangeRefused(
-                "original_snapshot_missing",
-                "The build from before the local changes is no longer on disk. Press Refresh PoB2 to load "
-                "the build saved in PoB2 instead.",
-            )
-        restored = await rebuild_build_from_xml(base_xml, loaded_build)
-        if not restored.get("pob_xml_path"):
-            raise LocalChangeRefused("snapshot_failed", "The original build could not be restored.")
-        memory = {
-            **session["character_memory"],
-            "equipped_items": _character_memory_from_build(restored)["equipped_items"],
-        }
-        session_store.update_session(session_id, character_memory=memory, loaded_build=restored)
-        comparison = await _refresh_comparison_card(session_id, restored, base_xml, None)
-        _publish_build_updated(session_id, restored)
-        return {
-            "ok": True,
-            "session_id": session_id,
-            "undone": len(changes),
-            "local_changes": [],
-            "message": f"Discarded {len(changes)} local change(s) and restored the build as it was imported from PoB2.",
-            "comparison": comparison,
-            "loaded_build": restored,
-        }
+async def _undo_local_changes(session_id: str) -> JsonDict:
+    return await _ov.run_undo_changes(session_id, ctx=_ov_ctx())
 
 
 @app.post("/api/overlay/equip-item")
@@ -1762,68 +1193,7 @@ async def overlay_undo_local_changes_endpoint(req: OverlayUndoLocalChangesReques
 
 
 def _last_compared_equip_target(session_id: str, slot: str | None) -> tuple[str, str]:
-    """``(raw item text, paperdoll slot)`` of the comparison on screen, or LocalChangeRefused.
-
-    The chat assistant may only equip what the player just compared in this very session.
-    """
-    comparison = overlay_hub.latest_comparison
-    raw = overlay_hub.latest_comparison_raw
-    meta = overlay_hub.latest_comparison_meta
-    if not comparison or not raw:
-        raise LocalChangeRefused(
-            "no_recent_comparison",
-            "Nothing was equipped: there is no item comparison on the overlay. Copy the item in game with "
-            "Ctrl+C so the overlay compares it, then say you equipped it.",
-        )
-    if meta.get("session_id") != session_id:
-        raise LocalChangeRefused(
-            "different_session",
-            "Nothing was equipped: the last overlay comparison belongs to a different session than this chat. "
-            "Compare the item with this session selected in the overlay, or press Equipped on the overlay card.",
-        )
-    age = time.time() - float(meta.get("compared_at") or 0)
-    if age > EQUIP_LAST_COMPARED_MAX_AGE_S:
-        raise LocalChangeRefused(
-            "comparison_too_old",
-            f"Nothing was equipped: the last overlay comparison is {int(age // 60)} minutes old (limit "
-            f"{EQUIP_LAST_COMPARED_MAX_AGE_S // 60}). Copy the item again with Ctrl+C, then say you equipped it.",
-        )
-    applied = meta.get("applied")
-    if applied:
-        raise LocalChangeRefused(
-            "already_equipped",
-            f"Nothing changed: {applied.get('item') or 'that item'} is already equipped as "
-            f"{applied.get('slot_label') or 'that slot'} in this session's build.",
-        )
-    if not (comparison.get("deltas") or {}).get("character"):
-        why = (comparison.get("character_unavailable") or {}).get("message") or (
-            "PoB2 is still calculating it." if comparison.get("character_pending") else ""
-        )
-        raise LocalChangeRefused(
-            "no_character_result",
-            "Nothing was equipped: the last comparison has no PoB2 character result, so PoB2 cannot place "
-            "the item in the build." + (f" {why}" if why else ""),
-        )
-    options = [s for s in comparison.get("available_slots") or [] if s.get("slot")]
-    matched = str(comparison.get("matched_slot") or "")
-    if slot:
-        wanted, _pob = _resolve_equip_slot(slot)
-        if wanted != matched and wanted not in [s["slot"] for s in options]:
-            raise LocalChangeRefused(
-                "slot_not_available",
-                f"Nothing was equipped: this item does not go in {SLOT_LABELS.get(wanted, wanted)}.",
-            )
-        return raw, wanted
-    if len(options) > 1 and not meta.get("slot_fixed"):
-        labels = " or ".join(str(s.get("label") or s["slot"]) for s in options)
-        raise LocalChangeRefused(
-            "slot_required",
-            f"Nothing was equipped: this item fits more than one slot ({labels}). Ask the user which one "
-            "they put it in, then call the tool again with --slot.",
-        )
-    if not matched:
-        raise LocalChangeRefused("no_character_result", "Nothing was equipped: the comparison matched no slot.")
-    return raw, matched
+    return _ov.last_compared_equip_target(session_id, slot, comparison=overlay_hub.latest_comparison, raw=overlay_hub.latest_comparison_raw, meta=overlay_hub.latest_comparison_meta)
 
 
 @app.post("/api/overlay/equip-last-compared")
@@ -1879,103 +1249,50 @@ _overlay_proc: subprocess.Popen | None = None
 
 
 def _overlay_drawer_key_label() -> str:
-    """The drawer key as the user bound it in the overlay settings (default `"`)."""
-    try:
-        label = json.loads(OVERLAY_SETTINGS_PATH.read_text(encoding="utf-8"))["hotkey"]["label"]
-        if isinstance(label, str) and label.strip():
-            return label.strip()
-    except Exception:
-        pass
-    return '"'
+    return _ov.read_drawer_key_label(OVERLAY_SETTINGS_PATH)
 
 
 def _find_running_overlay_hwnd() -> int:
-    if sys.platform != "win32":
-        return 0
-    try:
-        user32 = ctypes.WinDLL("user32")
-        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        user32.FindWindowW.restype = ctypes.c_void_p
-        return int(user32.FindWindowW(None, "Path of Assistant Overlay") or 0)
-    except Exception:
-        return 0
+    return _ov.find_overlay_hwnd()
 
 
 @app.post("/api/open-trade-link", dependencies=[Depends(require_auth)])
 async def open_trade_link_endpoint(req: TradeLinkRequest):
     """Open a trade search in the user's default browser; the app itself may run in another browser's window."""
-    link = urlsplit(req.url)
-    if link.scheme != "https" or link.netloc != "www.pathofexile.com" or not link.path.startswith("/trade2/"):
+    if not _ov.is_safe_trade_url(req.url):
         raise HTTPException(status_code=400, detail="Only links to the official trade site can be opened.")
     try:
         opened = await asyncio.to_thread(webbrowser.open, req.url)
-    except Exception:
+    except BROWSER_ERRORS:
         opened = False
     return {"opened": bool(opened)}
+
+
+def _spawn_overlay_process(cmd: list[str], cwd: str) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 @app.post("/api/overlay/launch", dependencies=[Depends(require_auth)])
 async def overlay_launch_endpoint():
     """Launch the native Windows WebView2 In-Game Overlay from the main workspace (idempotent)."""
     if sys.platform != "win32":
-        raise HTTPException(
-            status_code=400,
-            detail="Native In-Game Overlay is currently supported on Windows.",
-        )
-
+        raise HTTPException(status_code=400, detail="Native In-Game Overlay is currently supported on Windows.")
     global _overlay_proc
     key = _overlay_drawer_key_label()
-    # Boot PoB2's calc engine now so the first in-game Ctrl+C compare is instant
     pob_engine.warm_up()
-    existing_hwnd = _find_running_overlay_hwnd()
-    if not existing_hwnd and _overlay_proc is not None and _overlay_proc.poll() is None:
-        return {
-            "launched": False,
-            "already_running": True,
-            "message": f"In-Game Overlay is starting. Press {key} to toggle the drawer.",
-        }
-    if existing_hwnd:
-        try:
-            user32 = ctypes.WinDLL("user32")
-            user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            user32.ShowWindow(existing_hwnd, 4)  # SW_SHOWNOACTIVATE
-        except Exception:
-            pass
-        return {
-            "launched": False,
-            "already_running": True,
-            "message": f"In-Game Overlay is already running. Press {key} to toggle the drawer.",
-        }
-
+    already = _ov.existing_overlay_response(_find_running_overlay_hwnd(), _overlay_proc, key)
+    if already is not None:
+        return already
     backend_dir = Path(__file__).resolve().parent.parent
     overlay_script = backend_dir / "overlay_app.py"
     if not overlay_script.is_file():
         raise HTTPException(status_code=404, detail="overlay_app.py not found.")
-
-    pythonw = backend_dir / ".venv" / "Scripts" / "pythonw.exe"
-    python_exe = backend_dir / ".venv" / "Scripts" / "python.exe"
-    exe = str(pythonw if pythonw.is_file() else (python_exe if python_exe.is_file() else Path(sys.executable)))
-
-    port_args: list[str] = []
-    port_file = backend_dir / "data" / "server_port.txt"
+    cmd = [_ov.resolve_overlay_executable(backend_dir), str(overlay_script), *_ov.read_overlay_port_args(backend_dir)]
     try:
-        saved_port = port_file.read_text(encoding="utf-8").strip()
-        if saved_port.isdigit():
-            port_args = ["--port", saved_port]
-    except OSError:
-        pass
-
-    try:
-        proc = _overlay_proc = subprocess.Popen(
-            [exe, str(overlay_script), *port_args],
-            cwd=str(backend_dir),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception as exc:
+        proc = _overlay_proc = await asyncio.to_thread(_spawn_overlay_process, cmd, str(backend_dir))
+    except OVERLAY_LAUNCH_ERRORS as exc:
         logger.exception("Failed to launch In-Game Overlay")
-        raise HTTPException(status_code=500, detail=f"Failed to launch overlay: {exc}")
-
+        raise HTTPException(status_code=500, detail=f"Failed to launch overlay: {exc}") from exc
     return {
         "launched": True,
         "already_running": False,
@@ -2045,13 +1362,13 @@ FRONTEND_OUT_DIR = Path(__file__).resolve().parent.parent.parent / "frontend" / 
 
 @app.get("/overlay", include_in_schema=False)
 @app.get("/overlay/", include_in_schema=False)
-async def serve_overlay_page():
-    for candidate in (
-        FRONTEND_OUT_DIR / "overlay.html",
-        FRONTEND_OUT_DIR / "overlay" / "index.html",
-    ):
-        if candidate.is_file():
-            return FileResponse(str(candidate))
+async def serve_overlay_page() -> FileResponse:
+    primary = FRONTEND_OUT_DIR / "overlay.html"
+    if primary.is_file():
+        return FileResponse(str(primary))
+    fallback = FRONTEND_OUT_DIR / "overlay" / "index.html"
+    if fallback.is_file():
+        return FileResponse(str(fallback))
     raise HTTPException(status_code=404, detail="Overlay UI not built yet. Run npm run build in frontend/.")
 
 

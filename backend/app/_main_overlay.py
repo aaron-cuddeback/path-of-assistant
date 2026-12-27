@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import json
 import logging
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import urlsplit
+
+from fastapi import HTTPException
 
 from app._main_builds import (
     engine_last_error as engine_last_error,
@@ -22,6 +26,8 @@ from app._main_builds import (
 )
 from app._main_types import (
     OVERLAY_SETTINGS_ERRORS,
+    TRANSLATED_DPS_ERRORS,
+    TRANSLATION_ERRORS,
     WIN32_ERRORS,
     JsonDict,
     LocalChangeRefused,
@@ -30,16 +36,26 @@ from app._main_types import (
     as_float,
     as_int,
     as_list,
+    as_opt_dict,
     as_str,
     as_str_dict_map,
+    first_variant,
     get_dict,
     get_opt_dict,
     get_str,
 )
-from app.item_compare import SLOT_LABELS, character_unavailable, normalise_slot
-from app.item_parser import parse_single_item
-from app.item_translate import is_english_item
+from app.build_guide import format_guide_context
+from app.item_compare import (
+    SLOT_LABELS,
+    active_weapon_slot,
+    character_unavailable,
+    compare_item_against_build,
+    normalise_slot,
+)
+from app.item_parser import NOT_AN_ITEM_MESSAGE, looks_like_item_copy, parse_single_item
+from app.item_translate import is_english_item, translate_item_offline
 from app.pob_parser import POB_SLOT_MAP, read_build_xml
+from app.squire import merge_squire_gear, merge_squire_skills
 
 logger = logging.getLogger(__name__)
 
@@ -540,16 +556,10 @@ def read_overlay_port_args(backend_dir: Path) -> list[str]:
     return []
 
 
-def prepare_comparison_context(
-    loaded_build: JsonDict | None,
-    *,
-    engine: object,
-    available: bool,
-    read_xml: Callable[[JsonDict], str | None] | None = None,
+def _read_xml_or_missing(
+    loaded_build: JsonDict,
+    read_xml: Callable[[JsonDict], str | None] | None,
 ) -> tuple[str | None, JsonDict | None]:
-    if not loaded_build or not available:
-        reason = as_dict(character_unavailable("no_build")) if not loaded_build else engine_unavailable_reason(engine)
-        return None, reason
     reader = read_xml or read_build_xml
     build_xml = reader(loaded_build)
     if not build_xml:
@@ -557,8 +567,670 @@ def prepare_comparison_context(
     return as_str(build_xml), None
 
 
+def prepare_comparison_context(
+    loaded_build: JsonDict | None,
+    *,
+    engine: object,
+    available: bool,
+    read_xml: Callable[[JsonDict], str | None] | None = None,
+) -> tuple[str | None, JsonDict | None]:
+    if not loaded_build:
+        return None, as_dict(character_unavailable("no_build"))
+    if not available:
+        return None, engine_unavailable_reason(engine)
+    return _read_xml_or_missing(loaded_build, read_xml)
+
+
 def is_safe_trade_url(url: str) -> bool:
     link = urlsplit(url)
     if link.scheme != "https" or link.netloc != "www.pathofexile.com":
         return False
     return link.path.startswith("/trade2/")
+
+
+@dataclass(frozen=True)
+class CompareTextState:
+    pob_text: str | None
+    translation: JsonDict | None
+    reason: JsonDict | None
+    pending: bool
+
+
+@dataclass(frozen=True)
+class TranslatedCompareOutcome:
+    translated_text: str | None
+    pob_calc: object
+    reason: JsonDict | None
+    translation: JsonDict | None
+
+
+def chat_api_base_url(server: object) -> str | None:
+    if isinstance(server, (tuple, list)) and len(server) >= 2 and server[1]:
+        return f"http://127.0.0.1:{server[1]}"
+    return None
+
+
+def chat_guide_build(squire_build: JsonDict | None, chat_build: JsonDict | None) -> JsonDict:
+    merged = chat_build if chat_build else squire_build
+    return {"level": (squire_build or {}).get("level"), **(merged or {})}
+
+
+def _offline_failure_state(offline: JsonDict, recent_failure: str | None) -> CompareTextState:
+    if offline.get("cli_can_help") is False:
+        err = as_dict(character_unavailable("translation_failed", detail=get_str(offline, "error")))
+        return CompareTextState(None, None, err, False)
+    if recent_failure:
+        err = as_dict(character_unavailable("translation_failed", detail=recent_failure))
+        return CompareTextState(None, None, err, False)
+    return CompareTextState(None, None, None, True)
+
+
+def _chosen_translation(translated: JsonDict | None, offline: JsonDict) -> JsonDict:
+    if translated and translated.get("ok"):
+        return translated
+    return offline
+
+
+def resolve_compare_text(
+    raw_text: str,
+    translated: JsonDict | None,
+    *,
+    is_english: bool,
+    offline: JsonDict,
+    recent_failure: str | None,
+) -> CompareTextState:
+    if is_english:
+        return CompareTextState(raw_text, None, None, False)
+    chosen = _chosen_translation(translated, offline)
+    if chosen.get("ok"):
+        return CompareTextState(get_str(chosen, "text"), translation_info(chosen), None, False)
+    logger.info("Game text table could not translate %s (%s): %s", raw_text[:24], chosen.get("error"), chosen.get("unknown"))
+    return _offline_failure_state(chosen, recent_failure)
+
+
+def mark_pending_state(comparison: JsonDict, *, pending: bool, publish: bool, timeout_s: int) -> bool:
+    if pending and not publish:
+        comparison["character_unavailable"] = character_unavailable("translation_failed")
+        return False
+    if pending:
+        comparison["character_pending"] = True
+        comparison["character_pending_timeout_s"] = int(timeout_s)
+    return pending
+
+
+def compare_meta(
+    session_id: str | None,
+    *,
+    pob_text: str | None,
+    pob_calc: object,
+    slot_override: str | None,
+    comparison: JsonDict,
+) -> JsonDict:
+    slot_fixed = bool(slot_override) and comparison.get("matched_slot") == slot_override
+    return {
+        "session_id": session_id,
+        "pob_text": pob_text if pob_calc else None,
+        "slot_fixed": slot_fixed,
+    }
+
+
+def comparison_is_stale(latest_raw: str, latest_at: float | None, raw_text: str, stamp: float | None) -> bool:
+    if latest_raw != raw_text:
+        return True
+    return stamp is not None and latest_at != stamp
+
+
+def cached_pob_text_for_equip(meta: Mapping[str, object], latest_raw: str, raw_text: str) -> str | None:
+    pob_text = get_str(meta, "pob_text")
+    if pob_text and latest_raw.strip() == raw_text.strip():
+        return pob_text
+    return None
+
+
+def make_equip_target(session_id: str, raw_text: str, slot: str) -> EquipTarget:
+    paperdoll_slot, pob_slot = resolve_equip_slot(slot)
+    return EquipTarget(session_id, paperdoll_slot, pob_slot, SLOT_LABELS.get(paperdoll_slot, pob_slot), raw_text)
+
+
+def check_equip_session(session: JsonDict | None, meta: Mapping[str, object], latest_raw: str, target: EquipTarget) -> JsonDict:
+    if session is None:
+        raise LocalChangeRefused("unknown_session", "That session does not exist.", status_code=404)
+    loaded_build = get_opt_dict(session, "loaded_build")
+    if not loaded_build:
+        raise LocalChangeRefused("no_build", "This session has no build loaded, so there is nothing to equip the item into.")
+    check_not_already_equipped(meta, latest_raw, target)
+    return loaded_build
+
+
+def raise_equip_failed(engine: object) -> None:
+    paused_for = engine_paused_seconds(engine)
+    if paused_for > 0:
+        msg = get_str(character_unavailable("engine_paused", retry_in_s=paused_for), "message")
+        raise LocalChangeRefused("engine_paused", msg)
+    raise LocalChangeRefused("equip_failed", engine_last_error(engine) or "PoB2 could not equip this item.")
+
+
+def finalize_equipped_build(
+    new_build: JsonDict,
+    *,
+    loaded_build: JsonDict,
+    target: EquipTarget,
+    active_pob_slot: str,
+    build_slot: str,
+    result: JsonDict,
+    base_path: str,
+) -> JsonDict:
+    old_names = as_str_dict_map(loaded_build.get("local_item_names"))
+    player_name = player_item_name(target.raw_text)
+    apply_item_display_names(new_build, previous=old_names, slot=build_slot, player_name=player_name)
+    final_target = EquipTarget(target.session_id, target.paperdoll_slot, active_pob_slot, target.slot_label, target.raw_text)
+    change = build_equip_change(final_target, player_name=player_name, result=result, old_names=old_names, build_slot=build_slot)
+    new_build["local_changes"] = [*as_list(loaded_build.get("local_changes")), change]
+    new_build["local_changes_base_xml_path"] = base_path
+    return change
+
+
+def check_undo_session(session: JsonDict | None) -> tuple[JsonDict, list[object], str]:
+    if session is None:
+        raise LocalChangeRefused("unknown_session", "That session does not exist.", status_code=404)
+    loaded_build = get_dict(session, "loaded_build")
+    changes = as_list(loaded_build.get("local_changes"))
+    if not changes:
+        raise LocalChangeRefused("no_local_changes", "This session has no local changes to undo.")
+    base_xml = read_undo_base_xml(loaded_build)
+    if not base_xml:
+        raise LocalChangeRefused(
+            "original_snapshot_missing",
+            "The build from before the local changes is no longer on disk. Press Refresh PoB2 to load "
+            "the build saved in PoB2 instead.",
+        )
+    return loaded_build, changes, base_xml
+
+
+def _proc_is_running(proc: object) -> bool:
+    poll = getattr(proc, "poll", None)
+    return callable(poll) and poll() is None
+
+
+def existing_overlay_response(existing_hwnd: int, proc: object, key: str) -> JsonDict | None:
+    if existing_hwnd:
+        show_overlay_window_noactivate(existing_hwnd)
+        msg = f"In-Game Overlay is already running. Press {key} to toggle the drawer."
+        return {"launched": False, "already_running": True, "message": msg}
+    if _proc_is_running(proc):
+        msg = f"In-Game Overlay is starting. Press {key} to toggle the drawer."
+        return {"launched": False, "already_running": True, "message": msg}
+    return None
+
+
+def base_xml_path_for_equip(loaded_build: JsonDict, build_xml: str, cache_fn: Callable[[str], str | None]) -> str | None:
+    if as_list(loaded_build.get("local_changes")):
+        existing = get_str(loaded_build, "local_changes_base_xml_path")
+        if existing:
+            return existing
+    return cache_fn(build_xml)
+
+
+def translated_error_outcome(detail: str = "") -> TranslatedCompareOutcome:
+    return TranslatedCompareOutcome(None, None, as_dict(character_unavailable("translation_failed", detail=detail)), None)
+
+
+def apply_card_metadata(comparison: JsonDict, previous: JsonDict, session_id: str, applied: JsonDict | None) -> None:
+    comparison["session_id"] = session_id
+    if previous.get("item_value"):
+        comparison["item_value"] = previous["item_value"]
+    if applied:
+        comparison["applied"] = applied
+
+
+def pick_compare_text_state(
+    raw_text: str,
+    translated: JsonDict | None,
+    *,
+    build_xml: str | None,
+    reason: JsonDict | None,
+    offline_fn: Callable[[str], object],
+    recent_failure_fn: Callable[[str], str | None],
+) -> CompareTextState:
+    if not build_xml:
+        return CompareTextState(None, None, reason, False)
+    is_en = is_english_item(raw_text)
+    offline = {} if is_en else as_dict(offline_fn(raw_text))
+    return resolve_compare_text(raw_text, translated, is_english=is_en, offline=offline, recent_failure=recent_failure_fn(raw_text))
+
+
+def card_matches_session(raw: str, previous: JsonDict | None, meta: Mapping[str, object], session_id: str) -> bool:
+    if not raw or not previous:
+        return False
+    return meta.get("session_id") == session_id
+
+
+def check_rebuild_saved(new_build: JsonDict, base_path: str | None, message: str) -> str:
+    if not new_build.get("pob_xml_path") or not base_path:
+        raise LocalChangeRefused("snapshot_failed", message)
+    return base_path
+
+
+def equip_translation_result(offline: JsonDict, fallback: JsonDict) -> JsonDict:
+    if offline.get("ok"):
+        return offline
+    return {"ok": False, "error": offline.get("error")} if offline.get("cli_can_help") is False else fallback
+
+
+def raise_equip_translation_failed(translated: JsonDict) -> None:
+    detail = get_str(translated, "error").strip()
+    suffix = f" ({detail})" if detail else ""
+    raise LocalChangeRefused(
+        "translation_failed",
+        f"The item could not be translated to English for PoB2, so it was not equipped.{suffix}",
+    )
+
+
+def require_session_dict(session: JsonDict | None) -> JsonDict:
+    if session is None:
+        raise LocalChangeRefused("unknown_session", "That session does not exist.", status_code=404)
+    return session
+
+
+def require_engine_build_xml(loaded_build: JsonDict, engine: object, available: bool, read_xml: Callable[[JsonDict], str | None]) -> str:
+    if not available:
+        refuse_unavailable_engine(engine)
+    build_xml = read_xml(loaded_build)
+    if not build_xml:
+        refuse_missing_build_xml(loaded_build)
+    return as_str(build_xml)
+
+
+def equip_session_memory(session: JsonDict, equipped_items: object) -> JsonDict:
+    return {**get_dict(session, "character_memory"), "equipped_items": equipped_items}
+
+
+def require_session_id_or_none(active_session: JsonDict | None) -> str | None:
+    return as_str(active_session.get("id")) if active_session else None
+
+
+def resolve_translation_fallback(translated: JsonDict | None, pob_text: str | None, fallback_text: str | None) -> str | None:
+    if pob_text:
+        return pob_text
+    if translated and translated.get("ok"):
+        return get_str(translated, "text")
+    return fallback_text
+
+
+def should_record_comparison(publish: bool) -> bool:
+    return publish
+
+
+def compare_item_or_raise(
+    fn: Callable[..., object],
+    raw_text: str,
+    *,
+    loaded_build: JsonDict | None,
+    slot_override: str | None,
+    pob_calc: object,
+) -> JsonDict | None:
+    try:
+        return as_dict(fn(raw_text, loaded_build=loaded_build, slot_override=slot_override, pob_calc=pob_calc))
+    except ValueError:
+        return None
+
+
+def prune_and_store_translation_failure(
+    failures: dict[str, tuple[float, str]],
+    key: str,
+    *,
+    now: float,
+    ttl_s: float,
+    result: JsonDict,
+) -> None:
+    if result.get("ok"):
+        return
+    prune_translation_failures(failures, now)
+    failures[key] = (now + ttl_s, get_str(result, "error", "unknown error"))
+
+
+class _OverlayHubPort(Protocol):
+    @property
+    def latest_comparison(self) -> JsonDict | None: ...
+    @property
+    def latest_comparison_raw(self) -> str: ...
+    @property
+    def latest_comparison_at(self) -> float | None: ...
+    @property
+    def latest_comparison_meta(self) -> JsonDict: ...
+    def record_comparison(
+        self,
+        raw_text: str,
+        comparison: JsonDict,
+        source: str = ...,
+        update: bool = ...,
+        meta: JsonDict | None = ...,
+    ) -> object: ...
+    def publish(self, event_type: str, payload: JsonDict) -> object: ...
+
+
+class _EnginePort(Protocol):
+    def available(self) -> bool: ...
+    def compare_item(self, build_xml: str, item_text: str) -> object: ...
+    def equip_item(self, build_xml: str, item_text: str, slot: str) -> object: ...
+
+
+class _StorePort(Protocol):
+    def get_session(self, session_id: str, include_messages: bool = False, include_build: bool = False) -> Mapping[str, object] | None: ...
+    def update_session(
+        self,
+        session_id: str,
+        title: str | None = ...,
+        character_memory: JsonDict | None = ...,
+        env_key: str | None = ...,
+        env_title: str | None = ...,
+        loaded_build: JsonDict | None = ...,
+    ) -> Mapping[str, object] | None: ...
+    def get_guide(self, session: JsonDict) -> Mapping[str, object] | None: ...
+    def get_squire_gear(self, session: JsonDict) -> Mapping[str, object] | None: ...
+
+
+class _CompareReqPort(Protocol):
+    @property
+    def raw_text(self) -> str: ...
+    @property
+    def session_id(self) -> str | None: ...
+    slot_override: str | None
+    @property
+    def source(self) -> str: ...
+    @property
+    def without_build(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class OverlayCtx:
+    hub: _OverlayHubPort
+    engine: _EnginePort
+    store: _StorePort
+    read_xml: Callable[[JsonDict], str | None]
+    resolve_session: Callable[[str | None], JsonDict | None]
+    translate_fn: Callable[[str], Awaitable[JsonDict]]
+    create_task: Callable[..., asyncio.Task[None]]
+    cache_xml: Callable[[str], str | None]
+    rebuild_xml: Callable[[str, JsonDict], Awaitable[JsonDict]]
+    add_item_value: Callable[[JsonDict, str | None], Awaitable[None]]
+    memory_fn: Callable[[JsonDict], JsonDict]
+    bg_tasks: set[asyncio.Task[None]]
+    in_flight: dict[str, asyncio.Future[JsonDict]]
+    failures: dict[str, tuple[float, str]]
+    key_fn: Callable[[str], str]
+    failure_ttl_s: float
+    timeout_s: float
+    lock: asyncio.Lock
+    english_text_fn: Callable[[str], str | None]
+    recent_failure_fn: Callable[[str], str | None]
+    translate_shared_fn: Callable[[str], Awaitable[JsonDict]]
+    dps_fn: Callable[..., Awaitable[None]]
+    refresh_card_fn: Callable[[str, JsonDict, str | None, JsonDict | None], Awaitable[JsonDict | None]]
+
+
+def _require_chat_session(session_id: str | None, store: _StorePort) -> JsonDict | None:
+    if not session_id:
+        return None
+    session = as_opt_dict(store.get_session(session_id, include_messages=False, include_build=True))
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+
+def _chat_compare_cb(session_id: str | None, session: JsonDict | None, compare_fn: Callable[..., object], judge_fn: Callable[..., object]) -> Callable[..., object]:
+    if session_id and session and session.get("loaded_build"):
+        return lambda texts: compare_fn(session_id, texts)
+    return judge_fn
+
+
+def _chat_guide_text(store: _StorePort, session: JsonDict | None, squire_build: JsonDict | None, chat_build: JsonDict | None) -> str:
+    if session is None:
+        return ""
+    return format_guide_context(as_opt_dict(store.get_guide(session)), chat_guide_build(squire_build, chat_build))
+
+
+async def prepare_chat_turn(
+    session_id: str | None,
+    loaded_build: JsonDict | None,
+    server: object,
+    *,
+    store: _StorePort,
+    enrich_fn: Callable[[JsonDict | None], Awaitable[JsonDict | None]],
+    chat_build_fn: Callable[[JsonDict | None, JsonDict | None], JsonDict | None],
+    compare_fn: Callable[..., object],
+    judge_fn: Callable[..., object],
+) -> tuple[JsonDict | None, str | None, Callable[..., object], object, object, str]:
+    session = _require_chat_session(session_id, store)
+    chat_build = await enrich_fn(chat_build_fn(loaded_build, session))
+    compare_items = _chat_compare_cb(session_id, session, compare_fn, judge_fn)
+    raw_squire = as_opt_dict(store.get_squire_gear(session)) if session else None
+    squire_build = get_opt_dict(session, "loaded_build") or chat_build
+    guide_block = _chat_guide_text(store, session, squire_build, chat_build)
+    return chat_build, chat_api_base_url(server), compare_items, merge_squire_gear(squire_build, raw_squire), merge_squire_skills(squire_build, raw_squire), guide_block
+
+
+def _forget_translation(in_flight: dict[str, asyncio.Future[JsonDict]], key: str, done: asyncio.Future[JsonDict]) -> None:
+    if in_flight.get(key) is done:
+        in_flight.pop(key, None)
+    if not done.cancelled():
+        done.exception()
+
+
+def _start_or_reuse_translation(ctx: OverlayCtx, key: str, raw_text: str) -> asyncio.Future[JsonDict]:
+    existing = ctx.in_flight.get(key)
+    if existing is not None and not existing.done():
+        return existing
+    task: asyncio.Future[JsonDict] = asyncio.ensure_future(ctx.translate_fn(raw_text))
+    ctx.in_flight[key] = task
+    task.add_done_callback(lambda done: _forget_translation(ctx.in_flight, key, done))
+    return task
+
+
+async def run_translate_item_shared(raw_text: str, ctx: OverlayCtx) -> JsonDict:
+    failed = ctx.recent_failure_fn(raw_text)
+    if failed:
+        return {"ok": False, "error": failed}
+    key = ctx.key_fn(raw_text)
+    task = _start_or_reuse_translation(ctx, key, raw_text)
+    try:
+        result = as_dict(await asyncio.wait_for(asyncio.shield(task), timeout=ctx.timeout_s))
+    except TimeoutError:
+        result = {"ok": False, "error": f"The AI CLI did not finish within {int(ctx.timeout_s)} s."}
+    except TRANSLATION_ERRORS as exc:
+        logger.warning("Item translation failed: %s", exc)
+        result = {"ok": False, "error": "The translation crashed; see the backend log."}
+    prune_and_store_translation_failure(ctx.failures, key, now=time.monotonic(), ttl_s=ctx.failure_ttl_s, result=result)
+    return result
+
+
+async def _run_translated_compare(ctx: OverlayCtx, build_xml: str, raw_text: str) -> TranslatedCompareOutcome:
+    try:
+        translated = await ctx.translate_shared_fn(raw_text)
+        if not translated.get("ok"):
+            return translated_error_outcome(get_str(translated, "error"))
+        text = get_str(translated, "text")
+        pob_calc = await asyncio.to_thread(ctx.engine.compare_item, build_xml, text)
+        reason = None if pob_calc else engine_failure_reason(ctx.engine)
+        return TranslatedCompareOutcome(text, pob_calc, reason, translation_info(translated))
+    except TRANSLATED_DPS_ERRORS as exc:
+        logger.warning("Translated character DPS failed: %s", exc)
+        return translated_error_outcome()
+
+
+def _record_translated_comparison(
+    ctx: OverlayCtx,
+    req: _CompareReqPort,
+    raw_text: str,
+    *,
+    comparison: JsonDict,
+    outcome: TranslatedCompareOutcome,
+) -> None:
+    if ctx.hub.latest_comparison_raw != raw_text:
+        return
+    comparison["session_id"] = ctx.hub.latest_comparison_meta.get("session_id")
+    meta: JsonDict | None = {"pob_text": outcome.translated_text} if outcome.pob_calc else None
+    ctx.hub.record_comparison(raw_text, comparison, source=req.source, update=True, meta=meta)
+
+
+async def run_translated_dps(
+    req: _CompareReqPort,
+    loaded_build: JsonDict | None,
+    build_xml: str,
+    raw_text: str,
+    *,
+    stamp: float | None,
+    ctx: OverlayCtx,
+) -> None:
+    outcome = await _run_translated_compare(ctx, build_xml, raw_text)
+    if comparison_is_stale(ctx.hub.latest_comparison_raw, ctx.hub.latest_comparison_at, raw_text, stamp):
+        return
+    comparison = compare_item_or_raise(compare_item_against_build, raw_text, loaded_build=loaded_build, slot_override=req.slot_override, pob_calc=outcome.pob_calc)
+    if comparison is None:
+        return
+    annotate_comparison(comparison, outcome.reason, outcome.translation)
+    text_for_value = outcome.translated_text if outcome.translation else None
+    await ctx.add_item_value(comparison, text_for_value)
+    _record_translated_comparison(ctx, req, raw_text, comparison=comparison, outcome=outcome)
+
+
+def _check_compare_session(session_id: str | None, store: _StorePort) -> None:
+    if session_id and not store.get_session(session_id, include_messages=False, include_build=False):
+        raise HTTPException(status_code=404, detail="That session does not exist.")
+
+
+def _validate_compare_req(req: _CompareReqPort, store: _StorePort) -> None:
+    if not looks_like_item_copy(req.raw_text):
+        raise HTTPException(status_code=400, detail=NOT_AN_ITEM_MESSAGE)
+    req.slot_override = normalise_slot(req.slot_override) or req.slot_override
+    _check_compare_session(req.session_id, store)
+
+
+async def _eval_pob_calc(ctx: OverlayCtx, build_xml: str | None, state: CompareTextState) -> tuple[object, JsonDict | None]:
+    if not build_xml or not state.pob_text:
+        return None, state.reason
+    pob_calc = await asyncio.to_thread(ctx.engine.compare_item, build_xml, state.pob_text)
+    return pob_calc, state.reason if pob_calc else engine_failure_reason(ctx.engine)
+
+
+def _record_and_schedule(ctx: OverlayCtx, req: _CompareReqPort, *, loaded_build: JsonDict | None, build_xml: str | None, comparison: JsonDict, sid: str | None, state: CompareTextState, pob_calc: object, publish: bool) -> None:
+    pending = mark_pending_state(comparison, pending=state.pending, publish=publish, timeout_s=int(ctx.timeout_s))
+    if publish:
+        ctx.hub.record_comparison(req.raw_text, comparison, source=req.source, meta=compare_meta(sid, pob_text=state.pob_text, pob_calc=pob_calc, slot_override=req.slot_override, comparison=comparison))
+    if pending and build_xml:
+        task = ctx.create_task(ctx.dps_fn(req, loaded_build, build_xml, req.raw_text, ctx.hub.latest_comparison_at))
+        ctx.bg_tasks.add(task)
+        task.add_done_callback(ctx.bg_tasks.discard)
+
+
+async def run_compare_item(
+    req: _CompareReqPort,
+    *,
+    publish: bool,
+    translated: JsonDict | None,
+    ctx: OverlayCtx,
+) -> JsonDict:
+    _validate_compare_req(req, ctx.store)
+    active_session = None if req.without_build else ctx.resolve_session(req.session_id)
+    loaded_build = get_opt_dict(active_session, "loaded_build")
+    build_xml, reason = prepare_comparison_context(loaded_build, engine=ctx.engine, available=bool(ctx.engine.available()), read_xml=ctx.read_xml)
+    state = pick_compare_text_state(req.raw_text, translated, build_xml=build_xml, reason=reason, offline_fn=translate_item_offline, recent_failure_fn=ctx.recent_failure_fn)
+    pob_calc, reason = await _eval_pob_calc(ctx, build_xml, state)
+    comparison = compare_item_or_raise(compare_item_against_build, req.raw_text, loaded_build=loaded_build, slot_override=req.slot_override, pob_calc=pob_calc)
+    if comparison is None:
+        raise HTTPException(status_code=400, detail="Could not compare item.")
+    annotate_comparison(comparison, reason, state.translation)
+    await ctx.add_item_value(comparison, resolve_translation_fallback(translated, state.pob_text, ctx.english_text_fn(req.raw_text)))
+    sid = require_session_id_or_none(active_session)
+    comparison["session_id"] = sid
+    _record_and_schedule(ctx, req, loaded_build=loaded_build, build_xml=build_xml, comparison=comparison, sid=sid, state=state, pob_calc=pob_calc, publish=publish)
+    return {"session_id": sid, "comparison": comparison}
+
+
+async def _card_pob_calc(ctx: OverlayCtx, prev: JsonDict, build_xml: str | None, pob_text: str) -> tuple[object, JsonDict | None]:
+    if not pob_text or not build_xml:
+        return None, get_opt_dict(prev, "character_unavailable")
+    pob_calc = await asyncio.to_thread(ctx.engine.compare_item, build_xml, pob_text)
+    return pob_calc, None if pob_calc else engine_failure_reason(ctx.engine)
+
+
+async def run_refresh_card(
+    session_id: str,
+    build: JsonDict,
+    build_xml: str | None,
+    applied: JsonDict | None,
+    *,
+    ctx: OverlayCtx,
+) -> JsonDict | None:
+    raw, previous, meta = ctx.hub.latest_comparison_raw, ctx.hub.latest_comparison, ctx.hub.latest_comparison_meta
+    if not card_matches_session(raw, previous, meta, session_id):
+        return None
+    prev = as_dict(previous)
+    pob_calc, reason = await _card_pob_calc(ctx, prev, build_xml, get_str(meta, "pob_text"))
+    comparison = compare_item_or_raise(compare_item_against_build, raw, loaded_build=build, slot_override=get_str(prev, "matched_slot") or None, pob_calc=pob_calc)
+    if comparison is None:
+        return None
+    annotate_comparison(comparison, reason, get_opt_dict(prev, "translation"))
+    apply_card_metadata(comparison, prev, session_id, applied)
+    ctx.hub.record_comparison(raw, comparison, update=True, meta={"applied": applied})
+    return comparison
+
+
+async def _translate_equip_text(raw_text: str, ctx: OverlayCtx) -> str:
+    offline = as_dict(translate_item_offline(raw_text))
+    skip_cli = bool(offline.get("ok")) or offline.get("cli_can_help") is False
+    fallback: JsonDict = {} if skip_cli else await ctx.translate_shared_fn(raw_text)
+    translated = equip_translation_result(offline, fallback)
+    if translated.get("ok"):
+        return get_str(translated, "text")
+    raise_equip_translation_failed(translated)
+    return ""
+
+
+async def _pob_text_for_equip_ctx(raw_text: str, ctx: OverlayCtx) -> str:
+    if is_english_item(raw_text):
+        return raw_text
+    cached = cached_pob_text_for_equip(ctx.hub.latest_comparison_meta, ctx.hub.latest_comparison_raw, raw_text)
+    if cached:
+        return cached
+    return await _translate_equip_text(raw_text, ctx)
+
+
+async def _exec_engine_equip(ctx: OverlayCtx, build_xml: str, raw_text: str, active_pob_slot: str) -> JsonDict:
+    pob_text = await _pob_text_for_equip_ctx(raw_text, ctx)
+    result = as_opt_dict(await asyncio.to_thread(ctx.engine.equip_item, build_xml, pob_text, active_pob_slot))
+    if not result or not result.get("xml"):
+        raise_equip_failed(ctx.engine)
+    return as_dict(result)
+
+
+async def run_equip_item(session_id: str, raw_text: str, slot: str, *, ctx: OverlayCtx) -> JsonDict:
+    if not looks_like_item_copy(raw_text):
+        raise LocalChangeRefused("not_an_item", "Nothing was equipped. " + NOT_AN_ITEM_MESSAGE, status_code=400)
+    target = make_equip_target(session_id, raw_text, slot)
+    async with ctx.lock:
+        session = as_opt_dict(ctx.store.get_session(session_id, include_messages=False, include_build=True))
+        loaded_build = check_equip_session(session, ctx.hub.latest_comparison_meta, ctx.hub.latest_comparison_raw, target)
+        build_xml = require_engine_build_xml(loaded_build, ctx.engine, bool(ctx.engine.available()), ctx.read_xml)
+        build_slot, active_pob_slot = active_weapon_slot(first_variant(loaded_build), target.paperdoll_slot, target.pob_slot)
+        res = await _exec_engine_equip(ctx, build_xml, raw_text, active_pob_slot)
+        new_xml = get_str(res, "xml")
+        new_build = as_dict(await ctx.rebuild_xml(new_xml, with_pob_item_names(loaded_build)))
+        base_path = check_rebuild_saved(new_build, base_xml_path_for_equip(loaded_build, build_xml, ctx.cache_xml), "The updated build could not be saved, so nothing was changed.")
+        change = finalize_equipped_build(new_build, loaded_build=loaded_build, target=target, active_pob_slot=active_pob_slot, build_slot=build_slot, result=res, base_path=base_path)
+        ctx.store.update_session(session_id, character_memory=equip_session_memory(as_dict(session), ctx.memory_fn(new_build)["equipped_items"]), loaded_build=new_build)
+        comparison = await ctx.refresh_card_fn(session_id, new_build, new_xml, change)
+        ctx.hub.publish("build_updated", {"session_id": session_id, "local_changes": as_list(new_build.get("local_changes"))})
+        return build_equip_response(session_id, EquipResultData(change, res, comparison, new_build))
+
+
+async def run_undo_changes(session_id: str, *, ctx: OverlayCtx) -> JsonDict:
+    async with ctx.lock:
+        session = as_opt_dict(ctx.store.get_session(session_id, include_messages=False, include_build=True))
+        loaded_build, changes, base_xml = check_undo_session(session)
+        restored = as_dict(await ctx.rebuild_xml(base_xml, loaded_build))
+        check_rebuild_saved(restored, "ok", "The original build could not be restored.")
+        ctx.store.update_session(session_id, character_memory=equip_session_memory(as_dict(session), ctx.memory_fn(restored)["equipped_items"]), loaded_build=restored)
+        comparison = await ctx.refresh_card_fn(session_id, restored, base_xml, None)
+        ctx.hub.publish("build_updated", {"session_id": session_id, "local_changes": as_list(restored.get("local_changes"))})
+        return build_undo_response(session_id, undone=len(changes), comparison=comparison, restored=restored)
