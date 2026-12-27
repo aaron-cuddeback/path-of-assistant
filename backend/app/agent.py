@@ -8,12 +8,12 @@ import json
 import logging
 import re
 import shutil
+import sqlite3
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
 
 from app._agent_build_format import (
     fill_from_snapshot,
@@ -25,20 +25,30 @@ from app._agent_build_format import (
     main_skill_note,
     main_tree_node_ids,
 )
+from app._agent_prompt import (
+    PromptContextSections,
+    build_fresh_prompt,
+    build_resumed_prompt,
+    detect_class_and_nodes,
+    is_equip_statement,
+    passive_plan_block,
+    stated_class_and_nodes,
+)
 from app._agent_text import (
     ENGLISH_ITEM_TEXT_NOTE as _ENGLISH_ITEM_TEXT_NOTE,
 )
 from app._agent_text import (
     extract_attached_pasted_items,
-    format_item_value_block,
+    extract_urls_from_text,
     format_not_calculated_block,
     format_overlay_compare_block,
     format_recent_history,
-    format_swap_block,
+    malformed_trade_urls,
     parse_items_for_chat,
-    pasted_item_texts,
     swap_for_prompt,
+    trade_url_is_tool_shaped,
 )
+from app._agent_turn import TurnPorts, TurnRequest, run_chat_turn
 from app.ai.mcp_chat import oneshot_gemini_text, resolve_gemini_api_key, stream_gemini_mcp_turn
 from app.app_settings import ui_language
 from app.config import get_settings
@@ -145,66 +155,19 @@ def _note_answered_request(provider: str, model: str) -> None:
     """Count an answered request for the usage panel without ever breaking a reply."""
     try:
         session_store.record_cli_request(provider, model or "")
-    except Exception:  # statistics must never cost the user their answer
+    except (OSError, sqlite3.Error, ValueError, RuntimeError):
         logger.warning("Could not record CLI usage", exc_info=True)
+
+
 def _detect_class_and_nodes(
     text: str, fallback_class: str = "", fallback_ascendancy: str = ""
 ) -> tuple[str | None, str | None, list[str]]:
-    tree = get_passive_tree()
-    lower = text.lower()
-
-    # Map common Turkish class words to PoE 2 English classes
-    tr_class_map = {
-        "okçu": "Ranger",
-        "okcu": "Ranger",
-        "büyücü": "Sorceress",
-        "buyucu": "Sorceress",
-        "cadı": "Witch",
-        "cadi": "Witch",
-        "savaşçı": "Warrior",
-        "savasci": "Warrior",
-        "keşiş": "Monk",
-        "kesis": "Monk",
-        "paralı asker": "Mercenary",
-    }
-
-    detected_class: str | None = None
-    detected_asc: str | None = None
-
-    for asc, base_cls in tree.ascendancy_to_class.items():
-        if re.search(rf"\b{re.escape(asc)}\b", lower):
-            detected_asc = asc.title()
-            detected_class = base_cls.title()
-            break
-
-    if not detected_class:
-        for cls_name in tree.class_start_ids:
-            if re.search(rf"\b{re.escape(cls_name)}\b", lower):
-                detected_class = cls_name.title()
-                break
-
-    if not detected_class:
-        for tr_word, eng_cls in tr_class_map.items():
-            if tr_word in lower:
-                detected_class = eng_cls
-                break
-
-    tree = tree.for_character(detected_class or fallback_class, detected_asc or fallback_ascendancy)
-    matched_nodes: list[str] = []
-    seen: set[str] = set()
-    for name_lower, ids in tree._name_to_ids.items():
-        if len(name_lower) < 5 or name_lower in seen:
-            continue
-        first_node = tree.nodes[ids[0]]
-        if not (first_node.get("isKeystone") or first_node.get("isNotable")):
-            continue
-        if name_lower in lower:
-            seen.add(name_lower)
-            matched_nodes.append(first_node["name"])
-            if len(matched_nodes) >= 6:
-                break
-
-    return detected_class, detected_asc, matched_nodes
+    return detect_class_and_nodes(
+        text,
+        fallback_class,
+        fallback_ascendancy,
+        tree_loader=get_passive_tree,
+    )
 
 
 # --- What a message says the user HAS (auto-memory) --------------------------------------------
@@ -266,60 +229,16 @@ def _user_prose(text: str) -> str:
     return "\n".join([*lines[:first], after])
 
 
-def _statement_clauses(prose: str) -> list[str]:
-    """Clauses that state something: no question, no negation, nothing being weighed."""
-    out: list[str] = []
-    for clause in _CLAUSE_RE.findall(prose or ""):
-        if clause.rstrip().endswith("?"):
-            continue
-        if _NEGATION_RE.search(clause) or _QUESTION_RE.search(clause) or _CANDIDATE_RE.search(clause):
-            continue
-        out.append(clause)
-    return out
-
-
-def _user_states_item_ownership(text: str) -> bool:
-    """True when the message plainly says the pasted item is one the user has on."""
-    prose = _user_prose(text)
-    if _CANDIDATE_RE.search(prose):
-        return False
-    return any(_OWNS_ITEM_RE.search(clause) for clause in _statement_clauses(prose))
-
-
 def _stated_class_and_nodes(
     text: str, fallback_class: str = "", fallback_ascendancy: str = ""
 ) -> tuple[str | None, str | None, list[str]]:
     """Class, ascendancy and passives the message states as the user's own (not merely mentions)."""
-    cls: str | None = None
-    asc: str | None = None
-    nodes: list[str] = []
-    for clause in _statement_clauses(_user_prose(text)):
-        owns_passive = bool(_OWNS_PASSIVE_RE.search(clause))
-        found_cls, found_asc, found_nodes = _detect_class_and_nodes(
-            clause, cls or fallback_class, asc or fallback_ascendancy
-        )
-        owns_class = bool(_OWNS_CLASS_RE.search(clause)) or any(
-            re.search(rf"\bmy\s+(?:\w+\s+)?{re.escape(name)}\b|\b{re.escape(name)}['’]?y?[ıiuü]m\b", clause, re.IGNORECASE)
-            for name in (found_cls, found_asc)
-            if name
-        )
-        if owns_class:
-            cls = cls or found_cls
-            asc = asc or found_asc
-        if owns_passive:
-            nodes.extend(n for n in found_nodes if n not in nodes)
-    return cls, asc, nodes
-
-
-def _dedupe_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
-    seen: set[str] = set()
-    out: list[dict[str, str]] = []
-    for s in sources:
-        url = s.get("url", "").strip()
-        if url and url not in seen:
-            seen.add(url)
-            out.append(s)
-    return out
+    return stated_class_and_nodes(
+        text,
+        fallback_class,
+        fallback_ascendancy,
+        tree_loader=get_passive_tree,
+    )
 
 
 def _format_character_memory(mem: dict[str, Any] | None, max_chars: int = 5200) -> str:
@@ -346,12 +265,13 @@ def _main_tree_node_ids(selected_ids: list[Any] | None) -> list[str]:
     return main_tree_node_ids(selected_ids)
 
 
-def _allocated_node_ids(loaded_build: dict[str, Any] | None) -> list[str]:
+def _allocated_node_ids(loaded_build: Mapping[str, object] | None) -> list[str]:
     """Main-tree node ids the loaded build has allocated; empty without a build or without ids."""
     if not loaded_build:
         return []
-    build = _fill_from_snapshot(_flatten_loaded_build(loaded_build))
-    passives = build.get("passives") if isinstance(build.get("passives"), dict) else {}
+    build = _fill_from_snapshot(_flatten_loaded_build(dict(loaded_build)))
+    raw_passives: object = build.get("passives")
+    passives = raw_passives if isinstance(raw_passives, dict) else {}
     return _main_tree_node_ids(passives.get("selected_ids"))
 
 
@@ -365,49 +285,12 @@ def _passive_plan_block(
     With a loaded build the route starts from the character's allocated nodes, so the cost is what
     is still to spend; without one it starts from the class start as before.
     """
-    build = loaded_build or {}
-    memory = character_memory or {}
-    fallback_cls = (
-        build.get("class_name")
-        or build.get("ascendancy")
-        or memory.get("class_name")
-        or memory.get("ascendancy")
-        or ""
-    )
-    fallback_asc = build.get("ascendancy") or memory.get("ascendancy") or ""
-    detected_cls, detected_asc, matched_nodes = _detect_class_and_nodes(
-        latest_user_text, fallback_cls, fallback_asc
-    )
-    active_cls = detected_cls or fallback_cls
-    active_asc = detected_asc or fallback_asc
-    if not matched_nodes:
-        return None
-    tree = get_passive_tree().for_character(active_cls, active_asc)
-    allocated = _allocated_node_ids(loaded_build)
-    if allocated:
-        plan = tree.plan_from_allocated(allocated, matched_nodes)
-        if "error" not in plan:
-            names = " -> ".join(str(step["name"] or step["type"]) for step in plan["path"])
-            count = plan["new_points"]
-            line = (
-                f"from your allocated tree: {count} new point{'' if count == 1 else 's'}"
-                + (f": {names}" if names else " (every node named is already allocated)")
-            )
-            return (
-                "### Exact Passive Path Plan (v1.0)\n"
-                f"Counted {line}\n"
-                "`path` is the order to allocate the new nodes in; nodes the character already has are not "
-                "counted or listed.\n```json\n"
-                + json.dumps(plan, indent=2, ensure_ascii=False)
-                + "\n```"
-            )
-    if not active_cls:
-        return None
-    plan = tree.plan_path(start=active_cls, targets=matched_nodes)
-    return (
-        "### Exact Passive Path Plan (v1.0)\n```json\n"
-        + json.dumps(plan, indent=2, ensure_ascii=False)
-        + "\n```"
+    return passive_plan_block(
+        latest_user_text,
+        character_memory,
+        loaded_build,
+        tree_loader=get_passive_tree,
+        allocated_ids_fn=_allocated_node_ids,
     )
 
 
@@ -518,49 +401,10 @@ _URL_IN_TEXT_RE = re.compile(r"https?://[^\s\)\]>\"']+")
 _TRADE_PATH_RE = re.compile(r"^/trade2(?:/|$)")
 
 
-def _urls_in_text(text: str) -> list[str]:
-    return [url.rstrip(".,;)") for url in _URL_IN_TEXT_RE.findall(text or "")]
+_trade_url_is_tool_shaped = trade_url_is_tool_shaped
 
 
-def _is_trade_url(url: str) -> bool:
-    parts = urlparse(url)
-    host = (parts.hostname or "").lower()
-    return (host == "pathofexile.com" or host.endswith(".pathofexile.com")) and bool(
-        _TRADE_PATH_RE.match(parts.path)
-    )
-
-
-def _trade_url_is_tool_shaped(url: str) -> bool:
-    """Whether a trade link can be one the `trade-link` tool returned.
-
-    The tool always emits ``?q=`` + percent-encoded JSON of exactly
-    ``{"query": {...}, "sort": {"price": "asc"}}`` (``{"statgroup.0": "desc"}`` for a PoB2-weighted
-    search). A link the model retyped tends to break that
-    (unencoded JSON, a filter moved into ``sort``, extra keys). A link without ``q`` (a league page
-    or a saved-search id) cannot be judged and is left alone.
-    """
-    query = parse_qs(urlparse(url).query, keep_blank_values=True)
-    if "q" not in query:
-        return True
-    try:
-        payload = json.loads(query["q"][0])
-    except (ValueError, IndexError):
-        return False
-    return (
-        isinstance(payload, dict)
-        and set(payload) == {"query", "sort"}
-        and isinstance(payload["query"], dict)
-        and payload["sort"] in ({"price": "asc"}, {"statgroup.0": "desc"})
-    )
-
-
-def _malformed_trade_urls(text: str) -> list[str]:
-    """Trade links in an answer that cannot have come from the trade tool unchanged."""
-    out: list[str] = []
-    for url in _urls_in_text(text):
-        if _is_trade_url(url) and not _trade_url_is_tool_shaped(url) and url not in out:
-            out.append(url)
-    return out
+_malformed_trade_urls = malformed_trade_urls
 
 
 # Written by the app, not the model, so it follows the UI language
@@ -582,28 +426,7 @@ def _malformed_trade_link_note(count: int, ui_language: str) -> str:
     return "\n\n> " + _MALFORMED_TRADE_LINK_NOTES[ui_language].format(count=count)
 
 
-def _source_title(url: str, host: str) -> str:
-    """Readable citation title: the league for a trade search, else the decoded last path segment."""
-    segments = [unquote(seg) for seg in urlparse(url).path.split("/") if seg]
-    if _is_trade_url(url):
-        league = ""
-        if "poe2" in segments:
-            league = " ".join(segments[segments.index("poe2") + 1 : segments.index("poe2") + 2]).strip()
-        return f"Trade search: {league[:60]}" if league else "Trade search"
-    slug = " ".join(segments[-1].replace("_", " ").replace("-", " ").split()) if segments else ""
-    return slug[:50].title() if slug else host
-
-
-def _extract_urls_from_text(text: str) -> list[dict[str, str]]:
-    found: list[dict[str, str]] = []
-    allowed = ("poe2wiki.net", "pathofexile.com", "mobalytics.gg", "poe2db.tw")
-    for clean_url in _urls_in_text(text):
-        host = (urlparse(clean_url).hostname or "").replace("www.", "").lower()
-        if any(dom in host for dom in allowed):
-            if _is_trade_url(clean_url) and not _trade_url_is_tool_shaped(clean_url):
-                continue  # a retyped trade link is not a source to send the user to
-            found.append({"title": _source_title(clean_url, host), "url": clean_url, "domain": host})
-    return found
+_extract_urls_from_text = extract_urls_from_text
 
 
 _UI_LANGUAGE_NAMES = {
@@ -674,37 +497,20 @@ def _build_fresh_prompt(
 ) -> str:
     """Build a full initial/fallback prompt with priority budgeting. Never truncates system prompt or latest user message."""
     latest_user_text = str(history[-1].get("content") or "")
-    parts: list[str] = [_build_system_prompt(sources_mode, provider)]
-
-    mem_block = _format_character_memory(character_memory)
-    if mem_block:
-        parts.append(mem_block)
-
-    build_block = _format_compact_build(loaded_build)
-    if build_block:
-        parts.append(build_block)
-
-    squire_block = format_squire_context(squire_gear, loaded_build, squire_skills)
-    if squire_block:
-        parts.append(squire_block)
-
-    if guide_block:
-        parts.append(guide_block)
-
-    prior_history = _format_recent_history(history)
-    if prior_history:
-        parts.append(f"## PRIOR CONVERSATION SUMMARY\n{prior_history}")
-
-    if precomputed_blocks:
-        parts.append("## PRECOMPUTED DETERMINISTIC DATA\n" + "\n\n".join(precomputed_blocks))
-
-    parts.append(f"## LATEST USER MESSAGE\n{latest_user_text}")
-    parts.append(
-        "Use your tools as needed, then give a clear, accurate, grounded response. "
-        + _language_directive(latest_user_text)
+    sections = PromptContextSections(
+        memory=_format_character_memory(character_memory),
+        build=_format_compact_build(loaded_build),
+        squire=format_squire_context(squire_gear, loaded_build, squire_skills),
+        guide=guide_block,
     )
-
-    return "\n\n---\n\n".join(parts)
+    return build_fresh_prompt(
+        history,
+        system_prompt=_build_system_prompt(sources_mode, provider),
+        sections=sections,
+        prior_history=_format_recent_history(history),
+        precomputed_blocks=precomputed_blocks,
+        language_directive=_language_directive(latest_user_text),
+    )
 
 
 def _build_resumed_prompt(
@@ -726,42 +532,31 @@ def _build_resumed_prompt(
     a CLI that summarizes a long conversation can lose single numbers. ``new_instructions`` is the
     system prompt when the conversation started with that of an older app version.
     """
-    parts: list[str] = []
-
-    if new_instructions:
-        parts.append(f"## UPDATED INSTRUCTIONS (These replace all earlier instructions)\n\n{new_instructions}")
-
-    if context_changed:
-        # The overlay and the main app share chats but not this rule
-        parts.append(f"Web sources from now on: {_sources_rule(sources_mode)}")
-        delta_sections: list[str] = []
-        mem_block = _format_character_memory(character_memory)
-        if mem_block:
-            delta_sections.append(mem_block)
-        build_block = _format_compact_build(loaded_build)
-        if build_block:
-            delta_sections.append(build_block)
-        squire_block = format_squire_context(squire_gear, loaded_build, squire_skills)
-        if squire_block:
-            delta_sections.append(squire_block)
-        # The CLI still remembers a guide that was removed since
-        delta_sections.append(guide_block or "No build guide is attached now: disregard any guide from earlier messages.")
-        if delta_sections:
-            parts.append(
-                "## UPDATED BUILD / CHARACTER CONTEXT (Supersedes earlier build data)\n\n"
-                + "\n\n".join(delta_sections)
-            )
-    elif loaded_build:
-        stats = _format_pob_calculated_stats(loaded_build.get("pob_stats"), loaded_build.get("pob_config"))
-        if stats:
-            parts.append("\n".join(stats).strip())
-
-    if precomputed_blocks:
-        parts.append("## PRECOMPUTED DETERMINISTIC DATA\n" + "\n\n".join(precomputed_blocks))
-
-    parts.append(latest_user_text)
-    parts.append(f"{_today_line()} {_language_directive(latest_user_text)}")
-    return "\n\n---\n\n".join(parts)
+    sections = (
+        PromptContextSections(
+            memory=_format_character_memory(character_memory),
+            build=_format_compact_build(loaded_build),
+            squire=format_squire_context(squire_gear, loaded_build, squire_skills),
+            guide=guide_block,
+        )
+        if context_changed
+        else PromptContextSections()
+    )
+    stats_lines = (
+        _format_pob_calculated_stats(loaded_build.get("pob_stats"), loaded_build.get("pob_config"))
+        if (not context_changed and loaded_build)
+        else []
+    )
+    return build_resumed_prompt(
+        latest_user_text,
+        context_changed=context_changed,
+        sources_rule=_sources_rule(sources_mode),
+        new_instructions=new_instructions,
+        sections=sections,
+        stats_lines=stats_lines,
+        precomputed_blocks=precomputed_blocks,
+        closing_line=f"{_today_line()} {_language_directive(latest_user_text)}",
+    )
 
 
 async def _run_ai_turn(
@@ -825,26 +620,9 @@ def _cleanup_temp_images(upload_dir: Path | None) -> None:
         pass
 
 
-def _parse_items_for_chat(raw_text: str) -> list[dict[str, Any]]:
-    """Parse pasted items and attach English game text for non-English copies."""
-    return parse_items_for_chat(raw_text)
-
-
-def _extract_attached_pasted_items(
-    attached_elements: list[dict[str, Any]] | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Separate Ctrl+C pasted item cards from dragged build elements and parse them deterministically."""
-    return extract_attached_pasted_items(attached_elements)
-
-
-def _pasted_item_texts(user_text: str, attached_elements: list[dict[str, Any]] | None) -> list[str]:
-    """Raw text of every item pasted into the message or attached from the paste card."""
-    return pasted_item_texts(user_text, attached_elements)
-
-
-def _swap_for_prompt(comparison: dict[str, Any]) -> dict[str, Any]:
-    """What the model needs of a comparison: the pasted item itself is already in the parser block."""
-    return swap_for_prompt(comparison)
+_parse_items_for_chat = parse_items_for_chat
+_extract_attached_pasted_items = extract_attached_pasted_items
+_swap_for_prompt = swap_for_prompt
 
 
 def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -867,23 +645,8 @@ def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return stored
 
 
-def _format_not_calculated_block(item_texts: list[str]) -> str:
-    """Names pasted gear without a comparison, so the model does not judge it by its mod lines."""
-    return format_not_calculated_block(item_texts)
-
-
-def _format_item_value_block(comparisons: list[dict[str, Any]]) -> str:
-    """Pasted items in a chat without a build: nothing to swap, only their worth to other builds."""
-    return format_item_value_block(comparisons)
-
-
-def _format_swap_block(results: list[dict[str, Any]]) -> str:
-    return format_swap_block(results)
-
-
-def _format_overlay_compare_block(compares: list[dict[str, Any]]) -> str:
-    """Prompt block for items the user Ctrl+C'd in game and compared against their equipped gear."""
-    return format_overlay_compare_block(compares)
+_format_not_calculated_block = format_not_calculated_block
+_format_overlay_compare_block = format_overlay_compare_block
 
 
 # "I equipped it" as a statement. A bare mention of the word is not enough: "what do I have
@@ -913,22 +676,7 @@ _TURKISH_QUESTION_PARTICLE_RE = re.compile(r"\s*m[ıiuü](?:y[ıiuü]m|y[ıiuü]
 
 def _is_equip_statement(text: str) -> bool:
     """Whether the message states that the user has equipped something (English or Turkish)."""
-    for clause in _CLAUSE_RE.findall((text or "").replace("İ", "i")):
-        body = clause.rstrip(",;.!? \t")
-        is_question = clause.rstrip().endswith("?")
-        if not is_question and _EQUIP_BARE_RE.fullmatch(body.strip()):
-            return True
-        for match in _EQUIP_STATEMENT_RE.finditer(body):
-            if _EQUIP_NOT_A_STATEMENT_BEFORE_RE.search(body[: match.start()]):
-                continue
-            rest = body[match.end() :]
-            if _TURKISH_QUESTION_PARTICLE_RE.match(rest):
-                continue
-            # "I equipped it?" asks; "taktım dps ne kadar arttı?" states it and then asks something else.
-            if is_question and len(rest.split()) <= 3:
-                continue
-            return True
-    return False
+    return is_equip_statement(text)
 
 
 def _equip_tool_wanted(session_id: str | None, latest_user_text: str) -> bool:
@@ -1042,6 +790,33 @@ async def stream_poe2_chat(
             yield event
 
 
+def _build_turn_ports() -> TurnPorts:
+    return TurnPorts(
+        settings=get_settings(),
+        session_store=session_store,
+        resolve_api_key=resolve_gemini_api_key,
+        select_model=select_model,
+        run_ai_turn=_run_ai_turn,
+        get_passive_tree=get_passive_tree,
+        record_usage=_note_answered_request,
+        ui_language=ui_language,
+        save_images=_save_attached_images,
+        cleanup_images=_cleanup_temp_images,
+        cards_to_store=_cards_to_store,
+        equip_tool_wanted=_equip_tool_wanted,
+        session_build_marker=_session_build_marker,
+        take_chat_result=take_chat_result,
+        build_system_prompt=_build_system_prompt,
+        build_fresh_prompt=_build_fresh_prompt,
+        format_equip_tool_block=_format_equip_tool_block,
+        format_respec_tool_block=_format_respec_tool_block,
+        malformed_trade_link_note=_malformed_trade_link_note,
+        passive_plan_block=_passive_plan_block,
+        stated_class_and_nodes=_stated_class_and_nodes,
+        english_item_text_note=_ENGLISH_ITEM_TEXT_NOTE,
+    )
+
+
 async def _answer_chat_turn(
     history: list[dict[str, str]],
     mode: str = "auto",
@@ -1060,311 +835,24 @@ async def _answer_chat_turn(
     statuses: list[str],
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Answer one chat turn via shell-free Google Gemini API + 17 PoE 2 MCP tools."""
-    settings = get_settings()
-
-    if not history:
-        yield {"type": "error", "message": "Message history cannot be empty."}
-        return
-
-    latest_user_text = history[-1].get("content", "")
-    if not str(latest_user_text or "").strip() and not images and not attached_elements:
-        yield {"type": "error", "message": "The message is empty."}
-        return
-
-    active_session = (
-        session_store.get_session(session_id, include_messages=False)
-        if session_id
-        else None
+    request = TurnRequest(
+        history=history,
+        mode=mode,
+        sources_mode=sources_mode,
+        session_id=session_id,
+        attached_elements=attached_elements,
+        loaded_build=loaded_build,
+        images=images,
+        api_base_url=api_base_url,
+        compare_items=compare_items,
+        game_state=game_state,
+        squire_gear=squire_gear,
+        squire_skills=squire_skills,
+        guide_block=guide_block,
+        statuses=statuses,
     )
-    if session_id and not active_session:
-        yield {"type": "error", "message": "Session not found. Start a new chat and try again."}
-        return
-
-    if not resolve_gemini_api_key():
-        yield {
-            "type": "error",
-            "message": "GEMINI_API_KEY is not configured. Add your Google Gemini API key in Settings or backend/.env.",
-        }
-        return
-
-    selected = settings.selected_models.get("gemini")
-    if selected:
-        model, route_reason = selected, "Manual"
-    else:
-        model, route_reason = select_model(latest_user_text, mode, sources_mode=sources_mode, provider="gemini")
-    yield {"type": "meta", "model": model, "route_reason": route_reason}
-
-    char_mem = active_session["character_memory"] if active_session else None
-    precomputed_blocks: list[str] = []
-    sources: list[dict[str, str]] = []
-
-    comparison_cards: list[dict[str, Any]] = []
-    item_texts = _pasted_item_texts(latest_user_text, attached_elements) if compare_items else []
-    if item_texts:
-        yield {"type": "status", "tool": "pob2", "label": (
-            "Equipping the item in your PoB2 build..." if loaded_build else "Reading the item's mod tiers..."
-        )}
-        comparison_cards = await compare_items(item_texts)
-        if comparison_cards:
-            yield {
-                "type": "comparisons",
-                "comparisons": [{k: c[k] for k in ("raw_text", "comparison")} for c in comparison_cards],
-            }
-            precomputed_blocks.append(
-                _format_swap_block(
-                    [
-                        _swap_for_prompt(comparison)
-                        for card in comparison_cards
-                        for comparison in [card["comparison"], *card.get("other_slots", [])]
-                    ]
-                )
-                if loaded_build
-                else _format_item_value_block([card["comparison"] for card in comparison_cards])
-            )
-
-        compared = {card["raw_text"] for card in comparison_cards}
-        not_calculated = _format_not_calculated_block([text for text in item_texts if text not in compared])
-        if not_calculated and loaded_build:
-            precomputed_blocks.append(not_calculated)
-
-    parsed_items: list[dict[str, Any]] = []
-    if is_poe_item_text(latest_user_text):
-        parsed_items.extend(_parse_items_for_chat(latest_user_text))
-
-    attached_pasted_items, other_attached_elements = _extract_attached_pasted_items(attached_elements)
-    if attached_pasted_items:
-        parsed_items.extend(attached_pasted_items)
-
-    if parsed_items:
-        yield {
-            "type": "status",
-            "tool": "item_parser",
-            "label": f"Computed exact DPS & stats for {len(parsed_items)} item(s)...",
-        }
-        precomputed_blocks.append(
-            "### Deterministic PoE 2 Item Parser Output\n"
-            + (_ENGLISH_ITEM_TEXT_NOTE if any(i.get("english_text") for i in parsed_items) else "")
-            + "```json\n"
-            + json.dumps(parsed_items, indent=2, ensure_ascii=False)
-            + "\n```"
-        )
-
-    if game_state and game_state.get("zone"):
-        where = {k: game_state[k] for k in ("zone", "area_level", "character_level") if game_state.get(k)}
-        precomputed_blocks.append(
-            "### WHERE THE PLAYER IS NOW (read from the game's Client.txt)\n"
-            + json.dumps(where, ensure_ascii=False)
-            + "\nUse it only when it matters to the question (levelling, zone, resistances for the area)."
-        )
-
-    plan_block = _passive_plan_block(latest_user_text, char_mem, loaded_build)
-    if plan_block:
-        tree = get_passive_tree()
-        precomputed_blocks.append(plan_block)
-        sources.append(
-            {
-                "title": f"PoE 2 Passive Skill Tree (v{tree.version})",
-                "url": "https://www.poe2wiki.net/wiki/Passive_skill",
-                "domain": "poe2wiki.net",
-            }
-        )
-
-    overlay_compares = [
-        el for el in other_attached_elements
-        if isinstance(el.get("data"), dict) and el["data"].get("source") == "overlay_compare"
-    ]
-    other_attached_elements = [el for el in other_attached_elements if el not in overlay_compares]
-    if overlay_compares:
-        precomputed_blocks.append(_format_overlay_compare_block(overlay_compares))
-
-    if other_attached_elements:
-        precomputed_blocks.append(
-            "### DRAGGED / SELECTED BUILD ELEMENTS THE USER IS ASKING ABOUT\n"
-            "Answer what the user asks about them. Only if they ask nothing specific, explain why each selected "
-            "item/skill/node is in this build, its synergies with the build's skills/passives, and the budget or "
-            "endgame alternatives.\n"
-            "```json\n"
-            + json.dumps(other_attached_elements, indent=2, ensure_ascii=False)[:4500]
-            + "\n```"
-        )
-
-    equip_tool_offered = bool(active_session) and _equip_tool_wanted(session_id, latest_user_text)
-    build_marker_before = None
-    if equip_tool_offered and session_id:
-        precomputed_blocks.append(_format_equip_tool_block(session_id))
-        build_marker_before = _session_build_marker(session_id)
-
-    respec_tool_offered = bool(active_session and session_id and (loaded_build or {}).get("pob_xml_path"))
-    if respec_tool_offered:
-        precomputed_blocks.append(_format_respec_tool_block(session_id))
-        take_chat_result(session_id)  # left over from an answer that was stopped
-
-    upload_dir: Path | None = None
-    saved_image_paths: list[str] = []
-    if images:
-        upload_dir, saved_image_paths = _save_attached_images(images)
-
-    try:
-        if loaded_build and loaded_build.get("url"):
-            sources.append(
-                {
-                    "title": loaded_build.get("title") or "Loaded Build",
-                    "url": loaded_build["url"],
-                    "domain": (urlparse(loaded_build["url"]).hostname or "mobalytics.gg").replace("www.", ""),
-                }
-            )
-
-        if session_id and active_session:
-            session_store.append_message(session_id, "user", latest_user_text)
-            build_ctx = loaded_build or {}
-            mem_ctx = char_mem or {}
-            stated_cls, stated_asc, stated_nodes = _stated_class_and_nodes(
-                latest_user_text,
-                fallback_class=(
-                    build_ctx.get("class_name")
-                    or build_ctx.get("ascendancy")
-                    or mem_ctx.get("class_name")
-                    or mem_ctx.get("ascendancy")
-                    or ""
-                ),
-                fallback_ascendancy=build_ctx.get("ascendancy") or mem_ctx.get("ascendancy") or "",
-            )
-            owned_items = (
-                parsed_items
-                if parsed_items and not overlay_compares and _user_states_item_ownership(latest_user_text)
-                else []
-            )
-            updated_session = session_store.merge_auto_memory(
-                session_id,
-                class_name=stated_cls,
-                ascendancy=stated_asc,
-                passive_nodes=stated_nodes,
-                parsed_items=owned_items,
-                user_text_for_title=latest_user_text,
-            )
-            if updated_session:
-                char_mem = updated_session["character_memory"]
-                yield {
-                    "type": "session_updated",
-                    "session": {
-                        "id": updated_session["id"],
-                        "title": updated_session["title"],
-                        "env_key": updated_session["env_key"],
-                        "env_title": updated_session["env_title"],
-                        "has_build": updated_session["has_build"],
-                        "character_memory": updated_session["character_memory"],
-                        "updated_at": updated_session["updated_at"],
-                    },
-                }
-
-        yield {
-            "type": "status",
-            "tool": "gemini",
-            "label": (
-                f"Inspecting {len(saved_image_paths)} screenshot(s) and PoE 2 build data..."
-                if saved_image_paths
-                else "Analyzing build data and live PoE 2 sources..."
-            ),
-        }
-
-        system_prompt = _build_system_prompt(sources_mode, "gemini")
-        prompt = _build_fresh_prompt(
-            history,
-            sources_mode=sources_mode,
-            character_memory=char_mem,
-            loaded_build=loaded_build,
-            precomputed_blocks=precomputed_blocks,
-            provider="gemini",
-            squire_gear=squire_gear,
-            squire_skills=squire_skills,
-            guide_block=guide_block,
-        )
-        timeout_seconds = settings.cli_timeout_for("gemini")
-
-        collected_tokens: list[str] = []
-        usage_out = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
-        }
-        full_resp_text = ""
-        turn_ok = False
-        turn_error = ""
-
-        async for ev in _run_ai_turn(
-            model=model,
-            prompt=prompt,
-            timeout_seconds=timeout_seconds,
-            image_paths=saved_image_paths or None,
-            system_instruction=system_prompt,
-        ):
-            etype = ev.get("type")
-            if etype == "token":
-                t_val = str(ev.get("text") or "")
-                if t_val:
-                    collected_tokens.append(t_val)
-                    yield {"type": "token", "text": t_val}
-            elif etype == "status":
-                yield ev
-            elif etype == "_turn_result":
-                turn_ok = True
-                full_resp_text = str(ev.get("response") or "")
-                u = ev.get("usage")
-                if isinstance(u, dict):
-                    usage_out["input_tokens"] = int(u.get("input_tokens") or 0)
-                    usage_out["output_tokens"] = int(u.get("output_tokens") or 0)
-                    usage_out["cache_read_input_tokens"] = int(u.get("cache_read_tokens") or 0)
-                _note_answered_request("gemini", model)
-                if not ev.get("streamed_any_delta") and full_resp_text:
-                    collected_tokens.append(full_resp_text)
-                    yield {"type": "token", "text": full_resp_text}
-            elif etype == "_turn_error":
-                turn_error = str(ev.get("message") or "Gemini API error.")
-
-        if not turn_ok:
-            yield {"type": "error", "message": turn_error or "Gemini API error."}
-            return
-
-        bad_trade_urls = _malformed_trade_urls("".join(collected_tokens))
-        if bad_trade_urls:
-            note = _malformed_trade_link_note(len(bad_trade_urls), ui_language())
-            collected_tokens.append(note)
-            yield {"type": "token", "text": note}
-        sources.extend(_extract_urls_from_text(full_resp_text or "".join(collected_tokens)))
-    finally:
-        _cleanup_temp_images(upload_dir)
-    sources = _dedupe_sources(sources)
-    final_answer = "".join(collected_tokens).strip()
-    passive_plan = take_chat_result(session_id) if respec_tool_offered else None
-    if passive_plan and not (passive_plan["remove"] or passive_plan["add"]):
-        passive_plan = None
-    if session_id and active_session and final_answer:
-        session_store.append_message(
-            session_id,
-            "assistant",
-            final_answer,
-            sources=sources,
-            comparisons=_cards_to_store(comparison_cards),
-            statuses=statuses,
-            passive_plan=passive_plan,
-        )
-    if passive_plan:
-        yield {"type": "passive_plan", "plan": passive_plan}
-
-    if equip_tool_offered and session_id and _session_build_marker(session_id) != build_marker_before:
-        updated = session_store.get_session(session_id, include_messages=False, include_build=True)
-        if updated and updated.get("loaded_build"):
-            yield {
-                "type": "build_updated",
-                "session_id": session_id,
-                "loaded_build": updated["loaded_build"],
-                "character_memory": updated["character_memory"],
-            }
-
-    if sources:
-        yield {"type": "citations", "sources": sources}
-    yield {"type": "done", "usage": usage_out}
+    async for ev in run_chat_turn(request, _build_turn_ports()):
+        yield ev
 
 
 __all__ = [
@@ -1372,6 +860,8 @@ __all__ = [
     "_build_resumed_prompt",
     "_build_system_prompt",
     "_compute_context_hash",
+    "_detect_class_and_nodes",
+    "_instructions_hash",
     "run_cli_oneshot",
     "select_model",
     "stream_poe2_chat",
