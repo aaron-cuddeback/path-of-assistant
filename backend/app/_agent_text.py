@@ -147,27 +147,47 @@ def _match_ascendancy(tree: PassiveTreeEngine, lower: str) -> tuple[str | None, 
     return None, None
 
 
-def _match_base_class(tree: PassiveTreeEngine, lower: str) -> str | None:
+def _match_english_class(tree: PassiveTreeEngine, lower: str) -> str | None:
     for cls_name in tree.class_start_ids:
         if re.search(rf"\b{re.escape(cls_name)}\b", lower):
             return cls_name.title()
+    return None
+
+
+def _match_turkish_class(lower: str) -> str | None:
     for tr_word, eng_cls in _TR_CLASS_MAP.items():
         if tr_word in lower:
             return eng_cls
     return None
 
 
+def _match_base_class(tree: PassiveTreeEngine, lower: str) -> str | None:
+    return _match_english_class(tree, lower) or _match_turkish_class(lower)
+
+
+def _is_eligible_passive_node(raw_node: ObjMap) -> bool:
+    if raw_node.get("isOnlyImage"):
+        return False
+    return bool(raw_node.get("isKeystone") or raw_node.get("isNotable"))
+
+
+def _is_new_candidate_name(name_lower: str, seen_names: set[str]) -> bool:
+    if len(name_lower) < 5 or name_lower in seen_names:
+        return False
+    seen_names.add(name_lower)
+    return True
+
+
 def _candidate_passive_name(raw_node: ObjMap, seen_names: set[str]) -> str | None:
     name = str(raw_node.get("name") or "").strip()
-    if not name or raw_node.get("isOnlyImage"):
+    if not _is_new_candidate_name(name.lower(), seen_names):
         return None
-    name_lower = name.lower()
-    if len(name_lower) < 5 or name_lower in seen_names:
-        return None
-    seen_names.add(name_lower)
-    if not (raw_node.get("isKeystone") or raw_node.get("isNotable")):
-        return None
-    return name
+    return name if _is_eligible_passive_node(raw_node) else None
+
+
+def _append_if_mentioned(matched: StrList, name: str | None, lower: str) -> None:
+    if name is not None and name.lower() in lower:
+        matched.append(name)
 
 
 def _match_tree_nodes(tree: PassiveTreeEngine, lower: str) -> StrList:
@@ -175,10 +195,7 @@ def _match_tree_nodes(tree: PassiveTreeEngine, lower: str) -> StrList:
     matched: StrList = []
     seen_names: set[str] = set()
     for raw_node in tree.nodes.values():
-        name = _candidate_passive_name(raw_node, seen_names)
-        if name is None or name.lower() not in lower:
-            continue
-        matched.append(name)
+        _append_if_mentioned(matched, _candidate_passive_name(raw_node, seen_names), lower)
         if len(matched) >= 6:
             break
     return matched
@@ -198,28 +215,34 @@ def detect_class_and_nodes(
     return detected_class, detected_asc, _match_tree_nodes(view, lower)
 
 
+def _first_item_header_index(lines: StrList) -> int:
+    headers = ITEM_CLASS_PREFIXES + RARITY_PREFIXES
+    for idx, line in enumerate(lines):
+        if line.strip().startswith(headers):
+            return idx
+    return len(lines)
+
+
 def user_prose(text: str) -> str:
     """The user's own words in a message, without any pasted Ctrl+C item block."""
     normalized = (text or "").replace("\r\n", "\n")
     if not is_poe_item_text(normalized):
         return normalized
     lines = normalized.split("\n")
-    headers = ITEM_CLASS_PREFIXES + RARITY_PREFIXES
-    first = next((i for i, line in enumerate(lines) if line.strip().startswith(headers)), len(lines))
+    first = _first_item_header_index(lines)
     _item, after = split_typed_text("\n".join(lines[first:]))
     return "\n".join([*lines[:first], after])
 
 
+def _is_statement_clause(clause: str) -> bool:
+    if clause.rstrip().endswith("?"):
+        return False
+    return not (NEGATION_RE.search(clause) or QUESTION_RE.search(clause) or CANDIDATE_RE.search(clause))
+
+
 def statement_clauses(prose: str) -> StrList:
     """Clauses that state something: no question, no negation, nothing being weighed."""
-    out: StrList = []
-    for clause in CLAUSE_RE.findall(prose or ""):
-        if clause.rstrip().endswith("?"):
-            continue
-        if NEGATION_RE.search(clause) or QUESTION_RE.search(clause) or CANDIDATE_RE.search(clause):
-            continue
-        out.append(clause)
-    return out
+    return [clause for clause in CLAUSE_RE.findall(prose or "") if _is_statement_clause(clause)]
 
 
 def user_states_item_ownership(text: str) -> bool:
@@ -230,21 +253,31 @@ def user_states_item_ownership(text: str) -> bool:
     return any(OWNS_ITEM_RE.search(clause) for clause in statement_clauses(prose))
 
 
+def _matches_owned_name(clause: str, name: str | None) -> bool:
+    if not name:
+        return False
+    pattern = rf"\bmy\s+(?:\w+\s+)?{re.escape(name)}\b|\b{re.escape(name)}['’]?y?[ıiuü]m\b"
+    return bool(re.search(pattern, clause, re.IGNORECASE))
+
+
 def _clause_owns_class(clause: str, found_cls: str | None, found_asc: str | None) -> bool:
     if OWNS_CLASS_RE.search(clause):
         return True
-    for name in (found_cls, found_asc):
-        if name and re.search(
-            rf"\bmy\s+(?:\w+\s+)?{re.escape(name)}\b|\b{re.escape(name)}['’]?y?[ıiuü]m\b",
-            clause,
-            re.IGNORECASE,
-        ):
-            return True
-    return False
+    return _matches_owned_name(clause, found_cls) or _matches_owned_name(clause, found_asc)
 
 
 def _merge_stated_nodes(nodes: StrList, found_nodes: StrList) -> None:
     nodes.extend(n for n in found_nodes if n not in nodes)
+
+
+def _resolve_owned_class(
+    clause: str,
+    current: tuple[str | None, str | None],
+    found: tuple[str | None, str | None],
+) -> tuple[str | None, str | None]:
+    if not _clause_owns_class(clause, found[0], found[1]):
+        return current
+    return current[0] or found[0], current[1] or found[1]
 
 
 def _apply_stated_clause(
@@ -262,12 +295,9 @@ def _apply_stated_clause(
         cls or fallback_class,
         asc or fallback_ascendancy,
     )
-    if _clause_owns_class(clause, found_cls, found_asc):
-        cls = cls or found_cls
-        asc = asc or found_asc
     if owns_passive:
         _merge_stated_nodes(nodes, found_nodes)
-    return cls, asc
+    return _resolve_owned_class(clause, (cls, asc), (found_cls, found_asc))
 
 
 def stated_class_and_nodes(
@@ -310,6 +340,29 @@ def _trim_history_entry(msg: Mapping[str, str], max_turn_chars: int) -> str:
     return f"[{role}]\n{content}"
 
 
+def _exceeds_history_budget(used_chars: int, entry_len: int, max_total_chars: int, *, has_selected: bool) -> bool:
+    return has_selected and used_chars + entry_len > max_total_chars
+
+
+def _collect_recent_entries(
+    prior: Sequence[Mapping[str, str]],
+    max_prior_turns: int,
+    max_turn_chars: int,
+    *,
+    max_total_chars: int,
+) -> StrList:
+    selected: StrList = []
+    used_chars = 0
+    for msg in reversed(prior[-max_prior_turns:]):
+        entry = _trim_history_entry(msg, max_turn_chars)
+        if _exceeds_history_budget(used_chars, len(entry), max_total_chars, has_selected=bool(selected)):
+            break
+        selected.append(entry)
+        used_chars += len(entry)
+    selected.reverse()
+    return selected
+
+
 def format_recent_history(
     history: Sequence[Mapping[str, str]],
     max_prior_turns: int = 6,
@@ -320,15 +373,7 @@ def format_recent_history(
     prior = history[:-1]
     if not prior:
         return ""
-    selected: StrList = []
-    used_chars = 0
-    for msg in reversed(prior[-max_prior_turns:]):
-        entry = _trim_history_entry(msg, max_turn_chars)
-        if used_chars + len(entry) > max_total_chars and selected:
-            break
-        selected.append(entry)
-        used_chars += len(entry)
-    selected.reverse()
+    selected = _collect_recent_entries(prior, max_prior_turns, max_turn_chars, max_total_chars=max_total_chars)
     return "\n\n".join(selected)
 
 
@@ -366,37 +411,59 @@ def trade_url_is_tool_shaped(url: str) -> bool:
     return _is_valid_trade_payload(raw_payload)
 
 
+def _is_malformed_trade_url(url: str) -> bool:
+    return is_trade_url(url) and not trade_url_is_tool_shaped(url)
+
+
 def malformed_trade_urls(text: str) -> StrList:
     """Trade links in an answer that cannot have come from the trade tool unchanged."""
     out: StrList = []
     for url in urls_in_text(text):
-        if is_trade_url(url) and not trade_url_is_tool_shaped(url) and url not in out:
+        if _is_malformed_trade_url(url) and url not in out:
             out.append(url)
     return out
+
+
+def _trade_source_title(segments: StrList) -> str:
+    league = ""
+    if "poe2" in segments:
+        idx = segments.index("poe2")
+        league = " ".join(segments[idx + 1 : idx + 2]).strip()
+    return f"Trade search: {league[:60]}" if league else "Trade search"
+
+
+def _slug_source_title(segments: StrList, host: str) -> str:
+    slug = " ".join(segments[-1].replace("_", " ").replace("-", " ").split()) if segments else ""
+    return slug[:50].title() if slug else host
 
 
 def source_title(url: str, host: str) -> str:
     """Readable citation title: the league for a trade search, else the decoded last path segment."""
     segments = [unquote(seg) for seg in urlparse(url).path.split("/") if seg]
     if is_trade_url(url):
-        league = ""
-        if "poe2" in segments:
-            idx = segments.index("poe2")
-            league = " ".join(segments[idx + 1 : idx + 2]).strip()
-        return f"Trade search: {league[:60]}" if league else "Trade search"
-    slug = " ".join(segments[-1].replace("_", " ").replace("-", " ").split()) if segments else ""
-    return slug[:50].title() if slug else host
+        return _trade_source_title(segments)
+    return _slug_source_title(segments, host)
+
+
+def _is_allowed_source_host(host: str) -> bool:
+    return any(dom in host for dom in _ALLOWED_SOURCE_DOMAINS)
+
+
+def _source_entry_from_url(clean_url: str) -> StrDict | None:
+    host = (urlparse(clean_url).hostname or "").replace("www.", "").lower()
+    if not _is_allowed_source_host(host):
+        return None
+    if _is_malformed_trade_url(clean_url):
+        return None  # a retyped trade link is not a source to send the user to
+    return {"title": source_title(clean_url, host), "url": clean_url, "domain": host}
 
 
 def extract_urls_from_text(text: str) -> list[StrDict]:
     found: list[StrDict] = []
     for clean_url in urls_in_text(text):
-        host = (urlparse(clean_url).hostname or "").replace("www.", "").lower()
-        if not any(dom in host for dom in _ALLOWED_SOURCE_DOMAINS):
-            continue
-        if is_trade_url(clean_url) and not trade_url_is_tool_shaped(clean_url):
-            continue  # a retyped trade link is not a source to send the user to
-        found.append({"title": source_title(clean_url, host), "url": clean_url, "domain": host})
+        entry = _source_entry_from_url(clean_url)
+        if entry is not None:
+            found.append(entry)
     return found
 
 
@@ -414,6 +481,19 @@ def _resolve_english_text(text: str, offline: ObjMap) -> str:
     return english_text_for_metrics(text) or ""
 
 
+def _missing_translated_lines(offline: ObjMap, english: str) -> StrList:
+    return [str(line) for line in as_obj_list(offline.get("unknown")) if str(line) in english]
+
+
+def _apply_translation_metadata(item: ObjDict, offline: ObjMap, english: str) -> None:
+    note = offline.get("note")
+    if note:
+        item["translation_note"] = note
+    missing = _missing_translated_lines(offline, english)
+    if missing:
+        item["untranslated_lines"] = missing
+
+
 def _enrich_item_translation(text: str, item: ObjDict) -> None:
     offline = as_obj_dict(translate_item_offline(text))
     if offline.get("source") == "english":
@@ -423,12 +503,7 @@ def _enrich_item_translation(text: str, item: ObjDict) -> None:
         return
     apply_english_metrics(item, english)
     item["english_text"] = english
-    note = offline.get("note")
-    if note:
-        item["translation_note"] = note
-    missing = [str(line) for line in as_obj_list(offline.get("unknown")) if str(line) in english]
-    if missing:
-        item["untranslated_lines"] = missing
+    _apply_translation_metadata(item, offline, english)
 
 
 def _parse_and_enrich_pair(pair: tuple[str, Mapping[str, object]]) -> ObjDict:
@@ -443,17 +518,23 @@ def parse_items_for_chat(raw_text: str) -> DictList:
     return list(map(_parse_and_enrich_pair, parse_poe2_items_with_text(raw_text)))
 
 
+def _optional_mapping(val: object) -> ObjDict | None:
+    return as_obj_dict(val) if is_obj_mapping(val) else None
+
+
 def _pasted_raw_text(el: ObjMap) -> tuple[bool, str, ObjDict | None]:
-    data = el.get("data")
-    if not is_obj_mapping(data):
-        return False, "", None
-    data_dict = as_obj_dict(data)
-    if data_dict.get("source") != "pasted_item":
+    data_dict = _optional_mapping(el.get("data"))
+    if data_dict is None or data_dict.get("source") != "pasted_item":
         return False, "", None
     raw_text = str(data_dict.get("raw_text") or "").strip()
-    parsed = data_dict.get("parsed")
-    parsed_dict = as_obj_dict(parsed) if is_obj_mapping(parsed) else None
-    return True, raw_text, parsed_dict
+    return True, raw_text, _optional_mapping(data_dict.get("parsed"))
+
+
+def _append_pasted_item(raw_text: str, parsed: ObjDict | None, pasted_parsed: DictList) -> None:
+    if raw_text and is_poe_item_text(raw_text):
+        pasted_parsed.extend(parse_items_for_chat(raw_text))
+    elif parsed is not None:
+        pasted_parsed.append(parsed)
 
 
 def _extract_one_attached_pasted(el: ObjMap, pasted_parsed: DictList, remaining: DictList) -> None:
@@ -461,10 +542,7 @@ def _extract_one_attached_pasted(el: ObjMap, pasted_parsed: DictList, remaining:
     if not is_pasted:
         remaining.append(dict(el))
         return
-    if raw_text and is_poe_item_text(raw_text):
-        pasted_parsed.extend(parse_items_for_chat(raw_text))
-    elif parsed is not None:
-        pasted_parsed.append(parsed)
+    _append_pasted_item(raw_text, parsed, pasted_parsed)
 
 
 def extract_attached_pasted_items(
@@ -478,11 +556,18 @@ def extract_attached_pasted_items(
     return pasted_parsed, remaining
 
 
+def _attached_raw_text_if_item(el: ObjMap) -> str | None:
+    is_pasted, raw_text, _parsed = _pasted_raw_text(el)
+    if is_pasted and raw_text and is_poe_item_text(raw_text):
+        return raw_text
+    return None
+
+
 def _attached_raw_item_texts(attached_elements: Sequence[ObjMap] | None) -> StrList:
     out: StrList = []
     for el in attached_elements or ():
-        is_pasted, raw_text, _parsed = _pasted_raw_text(el)
-        if is_pasted and raw_text and is_poe_item_text(raw_text):
+        raw_text = _attached_raw_text_if_item(el)
+        if raw_text is not None:
             out.append(raw_text)
     return out
 
@@ -502,22 +587,32 @@ def pasted_item_texts(user_text: str, attached_elements: Sequence[ObjMap] | None
     return list(itertools.chain.from_iterable(map(_texts_from_raw, raw_texts)))
 
 
+def _attach_rune_summary(out: ObjDict, key: str, item: ObjMap) -> None:
+    runes = item_rune_summary(item)
+    if runes:
+        out[key] = runes
+
+
+def _swap_keep_fields(comparison: ObjMap) -> ObjDict:
+    return {k: comparison[k] for k in _SWAP_KEEP_KEYS if comparison.get(k)}
+
+
+def _swap_base_dict(comparison: ObjMap, candidate: ObjMap, equipped: ObjMap) -> ObjDict:
+    return {
+        "item": candidate.get("name") or candidate.get("base_type"),
+        "slot": comparison.get("matched_slot_label"),
+        "replaces": equipped.get("name") or equipped.get("base_type"),
+        **_swap_keep_fields(comparison),
+    }
+
+
 def swap_for_prompt(comparison: ObjMap) -> ObjDict:
     """What the model needs of a comparison: the pasted item itself is already in the parser block."""
     candidate = as_obj_dict(comparison.get("candidate"))
     equipped = as_obj_dict(comparison.get("equipped"))
-    out: ObjDict = {
-        "item": candidate.get("name") or candidate.get("base_type"),
-        "slot": comparison.get("matched_slot_label"),
-        "replaces": equipped.get("name") or equipped.get("base_type"),
-        **{k: comparison[k] for k in _SWAP_KEEP_KEYS if comparison.get(k)},
-    }
-    cand_runes = item_rune_summary(candidate)
-    if cand_runes:
-        out["candidate_runes"] = cand_runes
-    eq_runes = item_rune_summary(equipped)
-    if eq_runes:
-        out["equipped_runes"] = eq_runes
+    out = _swap_base_dict(comparison, candidate, equipped)
+    _attach_rune_summary(out, "candidate_runes", candidate)
+    _attach_rune_summary(out, "equipped_runes", equipped)
     return out
 
 
@@ -626,13 +721,14 @@ def _match_equip_in_body(body: str, *, is_question: bool) -> bool:
     )
 
 
+def _clause_is_equip_statement(clause: str) -> bool:
+    body = clause.rstrip(",;.!? \t")
+    is_question = clause.rstrip().endswith("?")
+    if not is_question and EQUIP_BARE_RE.fullmatch(body.strip()):
+        return True
+    return _match_equip_in_body(body, is_question=is_question)
+
+
 def is_equip_statement(text: str) -> bool:
     """Whether the message states that the user has equipped something (English or Turkish)."""
-    for clause in CLAUSE_RE.findall((text or "").replace("İ", "i")):
-        body = clause.rstrip(",;.!? \t")
-        is_question = clause.rstrip().endswith("?")
-        if not is_question and EQUIP_BARE_RE.fullmatch(body.strip()):
-            return True
-        if _match_equip_in_body(body, is_question=is_question):
-            return True
-    return False
+    return any(_clause_is_equip_statement(clause) for clause in CLAUSE_RE.findall((text or "").replace("İ", "i")))
