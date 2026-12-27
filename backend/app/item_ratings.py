@@ -379,7 +379,6 @@ def rate_item(
     base: Mapping[str, object],
     level: int,
     dps_stat: str,
-    *,
     try_mods: TryMods | None = None,
 ) -> dict[str, object]:
     return _rate_item_with_ctx(entry, _RateContext(base=base, level=level, dps_stat=dps_stat, try_mods=try_mods))

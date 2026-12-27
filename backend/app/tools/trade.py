@@ -410,7 +410,6 @@ def resolve_stat(
     text: str,
     stats_data: object,
     stat_type: str | None = None,
-    *,
     prefer_local: bool = False,
     item_class: str | None = None,
 ) -> dict[str, object]:

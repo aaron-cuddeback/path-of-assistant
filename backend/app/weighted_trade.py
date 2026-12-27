@@ -240,7 +240,6 @@ async def slot_trade_link(
     slot: str,
     extra: Mapping[str, object],
     fallback: Mapping[str, object] | None,
-    *,
     build_link: BuildLink,
 ) -> dict[str, object]:
     """The trade link for a better item in ``slot``: PoB2-weighted when possible, else for ``fallback``.
