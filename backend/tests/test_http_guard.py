@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from app.security.http_guard import (
     write_server_token,
 )
 
-TEST_TOKEN = "unit-test-token-0123456789abcdef0123456789"
+TEST_TOKEN = secrets.token_urlsafe(24)
 TEST_TOKEN_BYTES = TEST_TOKEN.encode("ascii")
 
 

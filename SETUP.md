@@ -19,7 +19,7 @@
 >      - **Option 2 — MCP Server Only ([`mcp-setup.md`](mcp-setup.md)):** Lightweight Python-only `stdio` MCP server (`backend/mcp_server.py`) that exposes all 18 deterministic PoE 2 tools directly inside your AI client (Antigravity, Claude Desktop/Code, Cursor, Codex). **Explicitly warn the user** that MCP-only mode does **NOT** include the visual/interactive UI (no Passive Tree Canvas, Equipment Paperdoll, Skills Grid, Mobalytics visual panel, Drag-to-Chat, Item Paste/Build Memory modals, or Build Environments sidebar).
 >      - **Option 3 — Both:** Set up the Full Hybrid Workspace **and** register the MCP server using the same `backend/.venv`.
 >   2. If the user chooses **Option 2 (MCP Server Only)**, switch to [`mcp-setup.md`](mcp-setup.md) and skip Node.js / frontend / `CLI_PROVIDER` setup.
->   3. If the user chooses **Option 1 or 3**, **ask which local AI CLI** they want to use as the app's runtime (`agy`, `codex`, `claude`, `opencode`, `cursor`, `copilot`, `qwen`, `amp`, or `goose`) before configuring `backend/.env`. **Also ask whether they have a paid AI subscription**; if not, follow [No AI subscription?](#no-ai-subscription) in Step 2.1.
+>   3. If the user chooses **Option 1 or 3**, **ask which local AI CLI** they want to use as the app's runtime (`agy`, `codex`, `claude`, `opencode`, `cursor`, `copilot`, `qwen`, `amp`, or `goose`) before configuring `.env` in `backend/` (copied from `backend/.env.example`). **Also ask whether they have a paid AI subscription**; if not, follow [No AI subscription?](#no-ai-subscription) in Step 2.1.
 > - Do **NOT** ask for paid LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) — this app runs **100% locally via the user's chosen CLI** plus free deterministic PoE 2 tools.
 > - After setup, use the bundled PoE 2 Oracle skill (`.agents/skills/poe2-oracle/SKILL.md` / `.claude/skills/poe2-oracle/SKILL.md`) whenever working on PoE 2 data, passive tree queries, or build debugging.
 
@@ -27,7 +27,7 @@
 
 ## 1. Architecture Overview
 
-- **LLM Engine (`backend/app/agent.py`):** Configurable local AI CLI runtime (`CLI_PROVIDER` in `backend/.env`), supporting:
+- **LLM Engine (`backend/app/agent.py`):** Configurable local AI CLI runtime (`CLI_PROVIDER` in `.env` under `backend/`), supporting:
   - **`agy`** — Antigravity CLI (`gemini-4-neon-*`, or `gemini-4-hydrogen-*` on the free plan) via `stream-json` *(default)*
   - **`codex`** — OpenAI Codex CLI (`codex exec --json --sandbox workspace-write`, with network access for the PoE 2 tools)
   - **`claude`** — Claude Code CLI (`claude -p --output-format stream-json`) *(see ToS warning below)*
@@ -38,7 +38,7 @@
   - **`amp`** — Sourcegraph Amp CLI (`amp -x --stream-json`)
   - **`goose`** — Block Goose CLI (`goose run --output-format stream-json`)
 - **Deterministic PoE 2 Engines (100% Free, Local):**
-  - `backend/data/tree.json`: Full PoE 2 v1.0 Passive Skill Tree (5,443 nodes, x/y coordinates, BFS shortest-path & stat aggregation).
+  - `tree.json` in `backend/data/`: Full PoE 2 v1.0 Passive Skill Tree (5,443 nodes, x/y coordinates, BFS shortest-path & stat aggregation).
   - `backend/app/item_parser.py`: Deterministic PoE 2 `Ctrl+C` item DPS & resistance calculator.
   - `backend/app/pob_parser.py`: Path of Building 2 (PoB2) importer (share code, `pobb.in`, and 1-click local PoB2 XML refresh) extracting authoritative `<PlayerStat>` calculations (DPS, Life/ES/Spirit, EHP, Act-adjusted resistances) and `<Config>` settings, plus `poe2wiki.net` artwork enrichment.
   - `backend/app/tools/wiki.py`: Official `poe2wiki.net` MediaWiki + Cargo JSON API (12h cache).
@@ -52,7 +52,7 @@
 ## 2. Choose Your Local CLI Runtime & Prerequisites Check
 
 ### Step 2.1 — Ask the User Which Local CLI Runtime to Use
-**AI Agent Instruction:** Ask the user directly which CLI runtime they want to configure for this app, and wait for their answer before writing `backend/.env`:
+**AI Agent Instruction:** Ask the user directly which CLI runtime they want to configure for this app, and wait for their answer before writing `.env` in `backend/`:
 
 1. **Antigravity (`agy`)** *(Recommended — default, permitted local binary usage. Replaces Gemini CLI, which personal Google accounts can no longer use and this app no longer supports. Works with a free Google account: the free plan has a weekly quota and Gemini 4 Hydrogen; paid plans add Gemini 4 Neon)*
 2. **OpenAI Codex CLI (`codex`)** *(Uses your local Codex CLI installation)*
@@ -69,7 +69,7 @@ Plans and free model lists change often: check the linked page before relying on
 
 | Option | What it needs | Limits |
 | --- | --- | --- |
-| **Antigravity (`agy`)** — easiest | A Google account, [$0 plan](https://antigravity.google/pricing) | Weekly quota (size not published), Gemini 4 Hydrogen only. Use the free-plan models in [Option A](#configure-backendenv) |
+| **Antigravity (`agy`)** — easiest | A Google account, [$0 plan](https://antigravity.google/pricing) | Weekly quota (size not published), Gemini 4 Hydrogen only. Use the free-plan models in [Option A](#configure-local-environment) |
 | **OpenCode (`opencode`) with a free model** | An OpenCode account, a model marked free in [OpenCode's list](https://opencode.ai/docs/zen/) | Some models are free for a limited time, and some may use your data for training: tell the user to read the list |
 | **OpenCode with [Ollama](LOCAL-AI-GUIDE.md)** | A model downloaded with Ollama, no account | No quota and the model runs on the PC, but it shares the graphics card with the game, and small models answer less reliably. See the step-by-step **[100% Local AI Guide](LOCAL-AI-GUIDE.md)** |
 
@@ -125,8 +125,8 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-### Configure `backend/.env`
-Write the block matching the **user's chosen CLI** into `backend/.env`:
+### Configure Local Environment
+Write the block matching the **user's chosen CLI** into `.env` inside `backend/`:
 
 - **Option A — Antigravity (`agy`):**
 ```env
@@ -179,7 +179,7 @@ CLI_TIMEOUT_SECONDS=120
 - **Option E — Cursor (`cursor`), GitHub Copilot (`copilot`), Qwen Code (`qwen`), Amp (`amp`), or Goose (`goose`):**
   Set `CLI_PROVIDER=<provider>` (and uncomment the matching `<PROVIDER>_BIN` / model variables in `backend/.env.example`; leave models blank to use the CLI's default model).
 
-Common settings (keep in `backend/.env` for all options):
+Common settings (keep in `.env` inside `backend/` for all options):
 ```env
 # Optional
 REDIS_URL=
@@ -191,19 +191,19 @@ TRADE_PRICE_CHECK_ENABLED=false
 ```
 *(Do NOT ask for or configure paid LLM API keys.)*
 
-The main CLI, the fallback CLI and the model of each can also be changed later in the app's **Settings** dialog. Antigravity, Claude Code, Codex, OpenCode and Cursor show a model list there; for the others, type the model name. A choice saved there wins over `CLI_PROVIDER` / `CLI_FALLBACK_PROVIDER` in `backend/.env`.
+The main CLI, the fallback CLI and the model of each can also be changed later in the app's **Settings** dialog. Antigravity, Claude Code, Codex, OpenCode and Cursor show a model list there; for the others, type the model name. A choice saved there wins over `CLI_PROVIDER` / `CLI_FALLBACK_PROVIDER` in `.env` under `backend/`.
 
 ### Live Trade Price Check (Optional — off by default)
 The assistant can build `pathofexile.com/trade2` search links without any setting. The live price check (`trade-price` / `poe2_trade_price`) is separate and **opt-in**: it runs the search and reads the cheapest listings through the trade site's undocumented API (`api/trade2`). That use is not approved by Grinding Gear Games and is at the user's own risk.
 
 **AI Agent Instruction:** Leave `TRADE_PRICE_CHECK_ENABLED=false` unless the user, after being told the sentence above, asks for it. Do not turn it on by default.
 
-- **Turn it on:** open **Settings** (gear button in the app header) and switch on **Live price check**; the choice is saved in `backend/data/app_settings.json` and stays until changed. Without the app, set `TRADE_PRICE_CHECK_ENABLED=true` in `backend/.env`. The setting is read on every check, so the chat, `scripts/poe2_tool.py` and the MCP server all follow it (an environment variable of the same name overrides the file).
+- **Turn it on:** open **Settings** (gear button in the app header) and switch on **Live price check**; the choice is saved in `app_settings.json` under `backend/data/` and stays until changed. Without the app, set `TRADE_PRICE_CHECK_ENABLED=true` in `.env` under `backend/`. The setting is read on every check, so the chat, `scripts/poe2_tool.py` and the MCP server all follow it (an environment variable of the same name overrides the file).
 - **While it is off:** nothing is sent; the tool returns `error: price_check_disabled` and the assistant passes on the explanation and a trade search link instead of a price.
 - **While it is on:** every result carries a `disclosure` with the notice above. The tool uses at most half of each of GGG's rate-limit rules and at most 4 new checks per minute, and answers "try again in N seconds/minutes" instead of going further.
 
 ### Refresh PoE 2 Passive Skill Tree (Optional — `tree.json` is already bundled)
-To update `backend/data/tree.json` for a newer PoE 2 patch:
+To update `tree.json` in `backend/data/` for a newer PoE 2 patch:
 ```bash
 # Windows
 .\.venv\Scripts\python.exe scripts\update_tree.py 1_0
@@ -243,7 +243,7 @@ NEXT_PUBLIC_API_URL="" npm run build
 
 Expected: Static files exported cleanly into `frontend/out/`.
 
-> **Do not create `frontend/.env` or `frontend/.env.local` for the desktop app.** If one exists and sets `NEXT_PUBLIC_API_URL`, remove that line and build again. Windows PowerShell 5.1 deletes a variable that is set to `""`, so the command above does not override the file, and the app and the overlay then show "Failed to fetch".
+> **Do not create `.env` or `.env.local` inside `frontend/` for the desktop app.** If one exists and sets `NEXT_PUBLIC_API_URL`, remove that line and build again. Windows PowerShell 5.1 deletes a variable that is set to `""`, so the command above does not override the file, and the app and the overlay then show "Failed to fetch".
 
 ---
 

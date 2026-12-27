@@ -448,13 +448,15 @@ class PobEngine:
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            if hasattr(proc, "wait"):
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+        if proc is None or proc.poll() is not None:
+            return
+        proc.kill()
+        if not hasattr(proc, "wait"):
+            return
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired as exc:
+            logger.debug("Timed out waiting for killed PoB2 worker to exit: %s", exc)
 
     def _cleanup_user_dir(self) -> None:
         if self._user_dir is not None:
@@ -559,7 +561,7 @@ class PobEngine:
                 self._fail("item", "PoB2 returned no build after changing it")
                 return None
             # The worker re-loaded the build from this exact XML before answering
-            self._loaded_key = hashlib.sha1(new_xml.encode("utf-8")).hexdigest()
+            self._loaded_key = hashlib.sha256(new_xml.encode("utf-8")).hexdigest()
         self.last_error = self.last_error_kind = ""
         return result
 
@@ -592,7 +594,7 @@ class PobEngine:
     ) -> dict[str, object] | None:
         if time.monotonic() < self._disabled_until:
             return None
-        key = hashlib.sha1(build_xml.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(build_xml.encode("utf-8")).hexdigest()
         op = _ItemOpSpec(build_xml=build_xml, key=key, payload=payload, timeout=timeout, verb=verb)
         for attempt in range(2):
             try:

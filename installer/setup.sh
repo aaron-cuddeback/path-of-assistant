@@ -21,6 +21,7 @@ BACKEND_DIR="${ROOT_DIR}/backend"
 DATA_DIR="${BACKEND_DIR}/data"
 VENV_DIR="${BACKEND_DIR}/.venv"
 VENV_PYTHON="${VENV_DIR}/bin/python"
+REQUIREMENTS_LOCK_FILE="${BACKEND_DIR}/requirements.lock.txt"
 REQUIREMENTS_FILE="${BACKEND_DIR}/requirements.txt"
 ENV_EXAMPLE_FILE="${BACKEND_DIR}/.env.example"
 ENV_FILE="${BACKEND_DIR}/.env"
@@ -95,21 +96,18 @@ find_python() {
     return 1
 }
 
-detect_pkg_hint() {
-    local pkg_deb="$1" pkg_arch="$2" pkg_fed="$3" pkg_brew="${4:-$3}"
-    if [ "$IS_MACOS" -eq 1 ]; then
-        if command -v brew >/dev/null 2>&1; then
-            echo "brew install ${pkg_brew}"
-        else
-            echo "Install Homebrew (https://brew.sh), then run: brew install ${pkg_brew}"
-        fi
-        return 0
+macos_pkg_hint() {
+    local pkg_brew="$1"
+    if command -v brew >/dev/null 2>&1; then
+        echo "brew install ${pkg_brew}"
+    else
+        echo "Install Homebrew (https://brew.sh), then run: brew install ${pkg_brew}"
     fi
-    if command -v apt-get >/dev/null 2>&1; then
-        echo "sudo apt update && sudo apt install -y ${pkg_deb}"
-    elif command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S ${pkg_arch}"
-    elif command -v dnf >/dev/null 2>&1; then
+}
+
+rpm_or_fallback_pkg_hint() {
+    local pkg_deb="$1" pkg_arch="$2" pkg_fed="$3"
+    if command -v dnf >/dev/null 2>&1; then
         echo "sudo dnf install -y ${pkg_fed}"
     elif command -v zypper >/dev/null 2>&1; then
         echo "sudo zypper install -y ${pkg_fed}"
@@ -118,24 +116,64 @@ detect_pkg_hint() {
     fi
 }
 
-find_luajit() {
-    if [ "$IS_MACOS" -eq 1 ]; then
-        for lib in \
-            /opt/homebrew/lib/libluajit-5.1.dylib \
-            /usr/local/lib/libluajit-5.1.dylib; do
-            [ -f "$lib" ] && return 0
-        done
-        if command -v brew >/dev/null 2>&1; then
-            local prefix
-            prefix="$(brew --prefix luajit 2>/dev/null || true)"
-            [ -n "$prefix" ] && [ -f "${prefix}/lib/libluajit-5.1.dylib" ] && return 0
-        fi
-        return 1
+linux_pkg_hint() {
+    local pkg_deb="$1" pkg_arch="$2" pkg_fed="$3"
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "sudo apt update && sudo apt install -y ${pkg_deb}"
+    elif command -v pacman >/dev/null 2>&1; then
+        echo "sudo pacman -S ${pkg_arch}"
+    else
+        rpm_or_fallback_pkg_hint "$pkg_deb" "$pkg_arch" "$pkg_fed"
     fi
-    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q "libluajit-5.1"; then
+}
+
+detect_pkg_hint() {
+    local pkg_deb="$1" pkg_arch="$2" pkg_fed="$3" pkg_brew="${4:-$3}"
+    if [ "$IS_MACOS" -eq 1 ]; then
+        macos_pkg_hint "$pkg_brew"
         return 0
     fi
-    for lib in \
+    linux_pkg_hint "$pkg_deb" "$pkg_arch" "$pkg_fed"
+}
+
+any_file_exists() {
+    local candidate
+    for candidate in "$@"; do
+        if [ -f "$candidate" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_brew_luajit() {
+    if ! command -v brew >/dev/null 2>&1; then
+        return 1
+    fi
+    local prefix
+    prefix="$(brew --prefix luajit 2>/dev/null || true)"
+    [ -f "${prefix:-/nonexistent}/lib/libluajit-5.1.dylib" ]
+}
+
+find_macos_luajit() {
+    if any_file_exists /opt/homebrew/lib/libluajit-5.1.dylib /usr/local/lib/libluajit-5.1.dylib; then
+        return 0
+    fi
+    find_brew_luajit
+}
+
+has_ldconfig_luajit() {
+    if ! command -v ldconfig >/dev/null 2>&1; then
+        return 1
+    fi
+    ldconfig -p 2>/dev/null | grep -q "libluajit-5.1"
+}
+
+find_linux_luajit() {
+    if has_ldconfig_luajit; then
+        return 0
+    fi
+    any_file_exists \
         /usr/lib/x86_64-linux-gnu/libluajit-5.1.so.2 \
         /usr/lib/x86_64-linux-gnu/libluajit-5.1.so \
         /usr/lib/aarch64-linux-gnu/libluajit-5.1.so.2 \
@@ -143,10 +181,15 @@ find_luajit() {
         /usr/lib64/libluajit-5.1.so \
         /usr/lib/libluajit-5.1.so.2 \
         /usr/lib/libluajit-5.1.so \
-        /usr/local/lib/libluajit-5.1.so.2; do
-        [ -f "$lib" ] && return 0
-    done
-    return 1
+        /usr/local/lib/libluajit-5.1.so.2
+}
+
+find_luajit() {
+    if [ "$IS_MACOS" -eq 1 ]; then
+        find_macos_luajit
+        return $?
+    fi
+    find_linux_luajit
 }
 
 configured_provider() {
@@ -162,13 +205,9 @@ configured_provider() {
 }
 
 find_agy() {
-    local p
-    p="$(command -v agy 2>/dev/null || true)"
-    if [ -n "$p" ] && [ -x "$p" ]; then
-        echo "$p"
-        return 0
-    fi
-    for p in "$HOME/.local/bin/agy" "$HOME/.antigravity/bin/agy"; do
+    local path_cand p
+    path_cand="$(command -v agy 2>/dev/null)"
+    for p in "$path_cand" "$HOME/.local/bin/agy" "$HOME/.antigravity/bin/agy"; do
         if [ -x "$p" ]; then
             echo "$p"
             return 0
@@ -208,41 +247,38 @@ open(dst, "w", encoding="utf-8", newline="\n").write(text)
     ok_msg "Created backend/.env with free Google (Antigravity) defaults."
 }
 
-install_shortcuts() {
-    chmod +x "${ROOT_DIR}/launch_app.sh" "${ROOT_DIR}/stop_app.sh" "${SCRIPT_DIR}/setup.sh" 2>/dev/null || true
+populate_iconset_sizes() {
+    local png_icon="$1" iconset_dir="$2" sz
+    for sz in 16 32 128 256 512; do
+        sips -z "$sz" "$sz" "$png_icon" --out "${iconset_dir}/icon_${sz}x${sz}.png" >/dev/null 2>&1
+    done
+}
 
-    mkdir -p "$HOME/.local/bin"
-    ln -sf "${ROOT_DIR}/launch_app.sh" "$HOME/.local/bin/path-of-assistant"
-    ln -sf "${ROOT_DIR}/stop_app.sh" "$HOME/.local/bin/path-of-assistant-stop"
+can_build_macos_icns() {
+    local png_icon="$1"
+    [ -f "$png_icon" ] || return 1
+    command -v sips >/dev/null 2>&1 || return 1
+    command -v iconutil >/dev/null 2>&1
+}
 
-    if [ "$IS_MACOS" -eq 1 ]; then
-        local app_bundle="$HOME/Applications/Path of Assistant.app"
-        local macos_dir="${app_bundle}/Contents/MacOS"
-        local res_dir="${app_bundle}/Contents/Resources"
-        mkdir -p "$macos_dir" "$res_dir"
+build_macos_icns() {
+    local png_icon="$1" out_icns="$2"
+    can_build_macos_icns "$png_icon" || return 1
+    local tmp_root iconset_dir built=1
+    tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/poa-icon.XXXXXX")"
+    iconset_dir="${tmp_root}/AppIcon.iconset"
+    mkdir -p "$iconset_dir"
+    populate_iconset_sizes "$png_icon" "$iconset_dir"
+    if iconutil -c icns "$iconset_dir" -o "$out_icns" >/dev/null 2>&1; then
+        built=0
+    fi
+    rm -rf "$tmp_root"
+    return "$built"
+}
 
-        cat > "${macos_dir}/PathOfAssistant" <<EOF
-#!/usr/bin/env bash
-exec "${ROOT_DIR}/launch_app.sh" "\$@"
-EOF
-        chmod +x "${macos_dir}/PathOfAssistant"
-
-        local icon_key=""
-        local png_icon="${ROOT_DIR}/assets/poe2-oracle.png"
-        if [ -f "$png_icon" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-            local iconset_dir
-            iconset_dir="$(mktemp -d "${TMPDIR:-/tmp}/poa-icon.XXXXXX")/AppIcon.iconset"
-            mkdir -p "$iconset_dir"
-            for sz in 16 32 128 256 512; do
-                sips -z "$sz" "$sz" "$png_icon" --out "${iconset_dir}/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
-            done
-            if iconutil -c icns "$iconset_dir" -o "${res_dir}/AppIcon.icns" >/dev/null 2>&1; then
-                icon_key=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
-            fi
-            rm -rf "$(dirname "$iconset_dir")"
-        fi
-
-        cat > "${app_bundle}/Contents/Info.plist" <<EOF
+write_macos_info_plist() {
+    local plist_path="$1" icon_key="$2"
+    cat > "$plist_path" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -252,7 +288,7 @@ EOF
     <key>CFBundleDisplayName</key>
     <string>Path of Assistant</string>
     <key>CFBundleIdentifier</key>
-    <string>com.ariftahab.path-of-assistant</string>
+    <string>com.aaron-cuddeback.path-of-assistant</string>
     <key>CFBundleExecutable</key>
     <string>PathOfAssistant</string>
     <key>CFBundlePackageType</key>
@@ -263,10 +299,29 @@ ${icon_key}
 </dict>
 </plist>
 EOF
-        ok_msg "Created ~/Applications/Path of Assistant.app and ~/.local/bin/path-of-assistant."
-        return 0
-    fi
+}
 
+install_macos_shortcuts() {
+    local app_bundle="$HOME/Applications/Path of Assistant.app"
+    local macos_dir="${app_bundle}/Contents/MacOS"
+    local res_dir="${app_bundle}/Contents/Resources"
+    mkdir -p "$macos_dir" "$res_dir"
+
+    cat > "${macos_dir}/PathOfAssistant" <<EOF
+#!/usr/bin/env bash
+exec "${ROOT_DIR}/launch_app.sh" "\$@"
+EOF
+    chmod +x "${macos_dir}/PathOfAssistant"
+
+    local icon_key=""
+    if build_macos_icns "${ROOT_DIR}/assets/poe2-oracle.png" "${res_dir}/AppIcon.icns"; then
+        icon_key=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
+    fi
+    write_macos_info_plist "${app_bundle}/Contents/Info.plist" "$icon_key"
+    ok_msg "Created ~/Applications/Path of Assistant.app and ~/.local/bin/path-of-assistant."
+}
+
+install_linux_shortcuts() {
     local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     local icon_path="${ROOT_DIR}/assets/poe2-oracle.png"
     mkdir -p "$apps_dir"
@@ -283,9 +338,21 @@ Categories=Game;Utility;
 StartupNotify=false
 EOF
     if command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
+        update-desktop-database "$apps_dir" >/dev/null 2>&1
     fi
     ok_msg "Created application menu entry and ~/.local/bin/path-of-assistant."
+}
+
+install_shortcuts() {
+    chmod +x "${ROOT_DIR}/launch_app.sh" "${ROOT_DIR}/stop_app.sh" "${SCRIPT_DIR}/setup.sh" 2>/dev/null
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "${ROOT_DIR}/launch_app.sh" "$HOME/.local/bin/path-of-assistant"
+    ln -sf "${ROOT_DIR}/stop_app.sh" "$HOME/.local/bin/path-of-assistant-stop"
+    if [ "$IS_MACOS" -eq 1 ]; then
+        install_macos_shortcuts
+        return 0
+    fi
+    install_linux_shortcuts
 }
 
 # --- Main Setup Flow ---
@@ -376,7 +443,14 @@ fi
 
 info_msg "Installing Python packages (first time takes 1-2 minutes)..."
 "$VENV_PYTHON" -m pip install --upgrade pip --disable-pip-version-check --quiet >>"$LOG_FILE" 2>&1 || true
-if ! "$VENV_PYTHON" -m pip install --disable-pip-version-check -r "$REQUIREMENTS_FILE"; then
+if [ -f "$REQUIREMENTS_LOCK_FILE" ]; then
+    PIP_INSTALL_OK=0
+    "$VENV_PYTHON" -m pip install --disable-pip-version-check --require-hashes -r "$REQUIREMENTS_LOCK_FILE" && PIP_INSTALL_OK=1
+else
+    PIP_INSTALL_OK=0
+    "$VENV_PYTHON" -m pip install --disable-pip-version-check -r "$REQUIREMENTS_FILE" && PIP_INSTALL_OK=1
+fi
+if [ "$PIP_INSTALL_OK" -eq 0 ]; then
     die_msg "Could not install Python packages." "Check your internet connection and re-run ${SCRIPT_DIR}/setup.sh."
 fi
 ok_msg "App packages installed."
@@ -397,7 +471,7 @@ if [ ! -f "${ROOT_DIR}/frontend/out/index.html" ]; then
         ok_msg "Web interface built."
     else
         die_msg "Missing prebuilt frontend/out and npm is not installed." \
-            "Download PathOfAssistant-linux.tar.gz from GitHub Releases (no Node.js needed), or install Node.js 20+."
+            "Download PathOfAssistant-linux.tar.gz from https://github.com/aaron-cuddeback/path-of-assistant/releases (no Node.js needed), or install Node.js 20+."
     fi
 fi
 
