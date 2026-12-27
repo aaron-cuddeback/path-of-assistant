@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 from pathlib import Path
 
 import httpx
 import pytest
-
 from fastapi.testclient import TestClient
 
-from app import main as main_mod, mobalytics_parser, pob_parser
+from app import main as main_mod
+from app import mobalytics_parser, pob_parser
 from app.tools import wiki
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import poe2_tool  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+poe2_tool = importlib.import_module("poe2_tool")
 
 
 # --- wiki: Cargo returns names and markup HTML-escaped --------------------------------------
@@ -49,16 +52,19 @@ def test_cargo_item_names_and_urls_are_unescaped(monkeypatch):
     ]
     assert item["explicit"] == "Fire & Cold"
     assert item["class"] == "Helmets"
+    assert item["base_item"] == "Gold Circlet"
 
 
 def test_cargo_skill_and_passive_text_is_unescaped(monkeypatch):
-    _cargo(monkeypatch, [{"active skill name": "Kitava&#039;s Thirst", "description": "Line one&lt;br&gt;Line two"}])
+    _cargo(monkeypatch, [{
+        "active skill name": "Kitava&#039;s Thirst",
+        "description": "Line one&lt;br&gt;Line two",
+        "stat text": "A<br>B",
+    }])
     skill = asyncio.run(wiki.query_poe2_skills(name="Kitava"))["skills"][0]
     assert skill["name"] == "Kitava's Thirst" and skill["url"].endswith("/Kitava%27s_Thirst")
     assert skill["description"] == "Line one\nLine two"
-    _cargo(monkeypatch, [{"name": "Giant&#039;s Blood", "stat text": "A<br>B", "is keystone": "1"}])
-    passive = asyncio.run(wiki.query_poe2_passives(name="Giant"))["passives"][0]
-    assert passive["name"] == "Giant's Blood" and passive["stats"] == "A\nB" and passive["is_keystone"] is True
+    assert skill["stats"] == "A\nB"
 
 
 # --- Mobalytics: a bot challenge is reported as what it is, never worked around ------------

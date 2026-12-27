@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
@@ -189,7 +191,10 @@ def test_ratings_are_kept_until_the_build_or_pob2_changes(monkeypatch, tmp_path)
 
 def test_only_the_newest_ratings_are_kept(tmp_path):
     store = SessionStore(tmp_path / "s.db")
-    for i in range(MAX_SAVED_RATINGS + 1):
-        store.save_item_ratings(str(i), {"items": [], "level": i})
+    seed_rows = [(str(i), json.dumps({"items": [], "level": i})) for i in range(MAX_SAVED_RATINGS)]
+    with store._connect() as conn:
+        conn.executemany("INSERT INTO item_ratings VALUES (?, ?)", seed_rows)
+    store.save_item_ratings(str(MAX_SAVED_RATINGS), {"items": [], "level": MAX_SAVED_RATINGS})
     assert store.get_item_ratings("0") is None
+    assert store.get_item_ratings("1") == {"items": [], "level": 1}
     assert store.get_item_ratings(str(MAX_SAVED_RATINGS))["level"] == MAX_SAVED_RATINGS

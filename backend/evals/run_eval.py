@@ -6,18 +6,19 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Protocol
 
 import httpx
-from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 API_BASE = os.getenv("EVAL_API_URL", "http://127.0.0.1:8000")
-JUDGE_MODEL = os.getenv("CLAUDE_DEEP_MODEL", "claude-sonnet-5-5")
+JUDGE_MODEL = os.getenv("GEMINI_DEEP_MODEL", "gemini-3.1-pro-preview")
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 BOW_A = """Item Class: Bows
 Rarity: Rare
@@ -178,77 +179,138 @@ EVAL_CASES: list[EvalCase] = [
 ]
 
 
-async def run_single_case(
-    case: EvalCase, sources_mode: str = "full"
-) -> dict[str, Any]:
-    start = time.perf_counter()
-    tokens: list[str] = []
-    statuses: list[str] = []
-    sources: list[dict[str, str]] = []
-    meta: dict[str, Any] = {}
-    usage: dict[str, Any] = {}
+class JudgeClient(Protocol):
+    async def evaluate(self, system_prompt: str, user_prompt: str) -> str: ...
+
+
+class GeminiJudgeClient:
+    """Async Gemini REST judge client backed by GEMINI_API_KEY."""
+
+    def __init__(self, api_key: str, model: str = JUDGE_MODEL) -> None:
+        self._api_key = api_key
+        self._model = model
+
+    async def evaluate(self, system_prompt: str, user_prompt: str) -> str:
+        url = f"{GEMINI_API_BASE}/{self._model}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(url, headers={"x-goog-api-key": self._api_key}, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return ""
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+
+
+@dataclass
+class _CaseStreamAccumulator:
+    tokens: list[str] = field(default_factory=list)
+    statuses: list[str] = field(default_factory=list)
+    sources: list[dict[str, str]] = field(default_factory=list)
+    meta: dict[str, object] = field(default_factory=dict)
+    usage: dict[str, object] = field(default_factory=dict)
     error: str | None = None
 
+    def apply_event(self, ev: Mapping[str, object]) -> None:
+        t = ev.get("type")
+        if t == "meta":
+            self.meta = dict(ev)
+        elif t == "status":
+            self.statuses.append(str(ev.get("label") or ""))
+        elif t == "token":
+            self.tokens.append(str(ev.get("text") or ""))
+        elif t == "citations":
+            raw_src = ev.get("sources")
+            if isinstance(raw_src, list):
+                self.sources = [{str(k): str(v) for k, v in s.items()} for s in raw_src if isinstance(s, dict)]
+        elif t == "done":
+            raw_usage = ev.get("usage")
+            self.usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        elif t == "error":
+            raw_err = ev.get("message")
+            self.error = str(raw_err) if raw_err is not None else None
+
+
+def _check_domain_hit(expected_domains: Sequence[str], sources: Sequence[Mapping[str, str]]) -> bool:
+    if not expected_domains:
+        return True
+    cited_domains = {s.get("domain", "").lower() for s in sources}
+    return any(any(exp in cd for cd in cited_domains) for exp in expected_domains)
+
+
+async def run_single_case(
+    case: EvalCase,
+    sources_mode: str = "full",
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, object]:
+    start = time.perf_counter()
+    acc = _CaseStreamAccumulator()
     body = {
         "mode": case.mode,
         "sources_mode": sources_mode,
         "messages": [{"role": "user", "content": case.prompt}],
     }
 
-    async with httpx.AsyncClient(timeout=150.0) as client:
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=150.0)
+    try:
         async with client.stream("POST", f"{API_BASE}/api/chat", json=body) as resp:
             async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                ev = json.loads(line[6:])
-                t = ev.get("type")
-                if t == "meta":
-                    meta = ev
-                elif t == "status":
-                    statuses.append(ev.get("label", ""))
-                elif t == "token":
-                    tokens.append(ev.get("text", ""))
-                elif t == "citations":
-                    sources = ev.get("sources", [])
-                elif t == "done":
-                    usage = ev.get("usage", {})
-                elif t == "error":
-                    error = ev.get("message")
+                if line.startswith("data: "):
+                    acc.apply_event(json.loads(line[6:]))
+    finally:
+        if owns_client:
+            await client.aclose()
 
     elapsed = round(time.perf_counter() - start, 2)
-    answer = "".join(tokens).strip()
+    answer = "".join(acc.tokens).strip()
     answer_lower = answer.lower()
-
-    cited_domains = {s.get("domain", "").lower() for s in sources}
-    domain_hit = (
-        True
-        if not case.expected_domains
-        else any(
-            any(exp in cd for cd in cited_domains) for exp in case.expected_domains
-        )
-    )
-    keyword_hits = [kw for kw in case.must_contain_any if kw.lower() in answer_lower]
-
     return {
         "id": case.id,
         "category": case.category,
         "latency_s": elapsed,
-        "model": meta.get("model", "unknown"),
-        "route_reason": meta.get("route_reason", ""),
-        "statuses": statuses,
-        "sources": sources,
-        "domain_hit": domain_hit,
-        "keyword_hits": keyword_hits,
+        "model": str(acc.meta.get("model") or "unknown"),
+        "route_reason": str(acc.meta.get("route_reason") or ""),
+        "statuses": acc.statuses,
+        "sources": acc.sources,
+        "domain_hit": _check_domain_hit(case.expected_domains, acc.sources),
+        "keyword_hits": [kw for kw in case.must_contain_any if kw.lower() in answer_lower],
         "expected_keywords": case.must_contain_any,
-        "usage": usage,
-        "error": error,
+        "usage": acc.usage,
+        "error": acc.error,
         "answer": answer,
     }
 
 
+def _parse_judge_json(text: str) -> dict[str, object]:
+    match = re.search(r"\{[\s\S]*\}", text)
+    candidate = match.group(0) if match else text
+    try:
+        raw = json.loads(candidate)
+        acc = int(raw["accuracy"])
+        grd = int(raw["grounding"])
+        act = int(raw["actionability"])
+        verdict = str(raw.get("verdict") or "")
+    except (ValueError, KeyError, TypeError):
+        acc, grd, act = 3, 3, 3
+        verdict = f"Judge parse fallback: {text[:200]}"
+    return {
+        "accuracy": acc,
+        "grounding": grd,
+        "actionability": act,
+        "overall": round((acc + grd + act) / 3.0, 2),
+        "verdict": verdict,
+    }
+
+
 async def judge_case(
-    anthropic: AsyncAnthropic, case: EvalCase, result: dict[str, Any]
-) -> dict[str, Any]:
+    judge: JudgeClient, case: EvalCase, result: Mapping[str, object]
+) -> dict[str, object]:
     if result.get("error") or not result.get("answer"):
         return {
             "accuracy": 1,
@@ -284,44 +346,25 @@ Return ONLY valid JSON with these exact keys:
   "verdict": "<1 concise sentence explaining strengths or any factual/source gap>"
 }}"""
 
-    resp = await anthropic.messages.create(
-        model=JUDGE_MODEL,
-        max_tokens=1024,
-        system="You are a strict JSON-only technical evaluator. Output ONLY a single raw JSON object with no markdown fences or extra text.",
-        messages=[{"role": "user", "content": judge_prompt}],
+    system_prompt = (
+        "You are a strict JSON-only technical evaluator. Output ONLY a single raw JSON object "
+        "with no markdown fences or extra text."
     )
-    text = "".join(
-        getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"
-    ).strip()
-
-    match = re.search(r"\{[\s\S]*\}", text)
-    json_candidate = match.group(0) if match else text
-    try:
-        parsed = json.loads(json_candidate)
-    except Exception:
-        parsed = {
-            "accuracy": 3,
-            "grounding": 3,
-            "actionability": 3,
-            "verdict": f"Judge parse fallback: {text[:200]}",
-        }
-
-    overall = round(
-        (parsed["accuracy"] + parsed["grounding"] + parsed["actionability"]) / 3.0, 2
-    )
-    parsed["overall"] = overall
-    return parsed
+    text = await judge.evaluate(system_prompt, judge_prompt)
+    return _parse_judge_json(text)
 
 
 async def run_suite(
-    anthropic: AsyncAnthropic, sources_mode: str
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    print(f"\n=== Running {len(EVAL_CASES)} cases [sources_mode={sources_mode}] ===")
-    for case in EVAL_CASES:
+    judge: JudgeClient,
+    sources_mode: str,
+    cases: Sequence[EvalCase] = EVAL_CASES,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    print(f"\n=== Running {len(cases)} cases [sources_mode={sources_mode}] ===")
+    for case in cases:
         print(f"-> [{sources_mode}] {case.id}...", flush=True)
         res = await run_single_case(case, sources_mode=sources_mode)
-        score = await judge_case(anthropic, case, res)
+        score = await judge_case(judge, case, res)
         res["sources_mode"] = sources_mode
         res["score"] = score
         rows.append(res)
@@ -333,149 +376,105 @@ async def run_suite(
     return rows
 
 
-async def main() -> None:
-    anthropic = AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    out_dir = Path(__file__).resolve().parent
+def _score_dict(row: Mapping[str, object]) -> Mapping[str, object]:
+    sc = row.get("score")
+    return sc if isinstance(sc, Mapping) else {}
 
-    if "--wiki-only" in sys.argv:
-        wiki_rows = await run_suite(anthropic, "wiki_only")
-        prev_full_path = out_dir / "latest_report.json"
-        full_rows = (
-            json.loads(prev_full_path.read_text(encoding="utf-8"))
-            if prev_full_path.exists()
-            else []
-        )
 
-        def avg(rows: list[dict[str, Any]], key: str) -> float:
-            return round(sum(r["score"][key] for r in rows) / len(rows), 2) if rows else 0.0
+def _avg_metric(rows: Sequence[Mapping[str, object]], key: str) -> float:
+    if not rows:
+        return 0.0
+    total = sum(float(_score_dict(r).get(key) or 0.0) for r in rows)
+    return round(total / len(rows), 2)
 
-        def avg_lat(rows: list[dict[str, Any]]) -> float:
-            return round(sum(r["latency_s"] for r in rows) / len(rows), 2) if rows else 0.0
 
-        wiki_json = out_dir / "wiki_only_report.json"
-        ab_md = out_dir / "ab_comparison.md"
-        wiki_json.write_text(
-            json.dumps(wiki_rows, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+def _avg_latency(rows: Sequence[Mapping[str, object]]) -> float:
+    if not rows:
+        return 0.0
+    return round(sum(float(r.get("latency_s") or 0.0) for r in rows) / len(rows), 2)
 
-        lines = [
-            "# PoE 2 A/B Eval: `wiki_only` (Cargo + Table Parser, $0 Credits) vs Previous `full` (Tavily + Firecrawl)",
-            "",
-            "| Metric | `wiki_only` (MediaWiki + Cargo) | Previous `full` (Tavily + Firecrawl) | Delta (`wiki_only` - `full`) |",
-            "| --- | ---: | ---: | ---: |",
-            f"| **Overall Score** | **{avg(wiki_rows, 'overall')} / 5.0** | **{avg(full_rows, 'overall')} / 5.0** | {round(avg(wiki_rows, 'overall') - avg(full_rows, 'overall'), 2):+0.2f} |",
-            f"| Accuracy | {avg(wiki_rows, 'accuracy')} / 5.0 | {avg(full_rows, 'accuracy')} / 5.0 | {round(avg(wiki_rows, 'accuracy') - avg(full_rows, 'accuracy'), 2):+0.2f} |",
-            f"| Grounding | {avg(wiki_rows, 'grounding')} / 5.0 | {avg(full_rows, 'grounding')} / 5.0 | {round(avg(wiki_rows, 'grounding') - avg(full_rows, 'grounding'), 2):+0.2f} |",
-            f"| Actionability | {avg(wiki_rows, 'actionability')} / 5.0 | {avg(full_rows, 'actionability')} / 5.0 | {round(avg(wiki_rows, 'actionability') - avg(full_rows, 'actionability'), 2):+0.2f} |",
-            f"| Avg Latency | {avg_lat(wiki_rows)}s | {avg_lat(full_rows)}s | {round(avg_lat(wiki_rows) - avg_lat(full_rows), 2):+0.2f}s |",
-            "",
-            "## Per-Case Comparison",
-            "",
-            "| Case | `wiki_only` Score (Latency) | Previous `full` Score (Latency) | Verdict (`wiki_only`) |",
-            "| --- | --- | --- | --- |",
-        ]
 
-        full_by_id = {r["id"]: r for r in full_rows}
-        for w in wiki_rows:
-            f = full_by_id.get(w["id"])
-            f_str = f"**{f['score']['overall']}** ({f['latency_s']}s)" if f else "N/A"
-            verdict = str(w["score"].get("verdict", "")).replace("|", "/")
-            lines.append(
-                f"| `{w['id']}` | **{w['score']['overall']}** ({w['latency_s']}s) | {f_str} | {verdict} |"
-            )
-
-        ab_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"\n=== WIKI-ONLY SUMMARY ===")
-        print(
-            f"Overall: {avg(wiki_rows, 'overall')}/5.0 (vs Full: {avg(full_rows, 'overall')}/5.0) | "
-            f"Avg Latency: {avg_lat(wiki_rows)}s (vs Full: {avg_lat(full_rows)}s)"
-        )
-        print(f"Saved A/B comparison to: {ab_md}")
-        return
-
-    if "--compare" in sys.argv:
-        wiki_rows = await run_suite(anthropic, "wiki_only")
-        full_rows = await run_suite(anthropic, "full")
-
-        def avg(rows: list[dict[str, Any]], key: str) -> float:
-            return round(sum(r["score"][key] for r in rows) / len(rows), 2)
-
-        def avg_lat(rows: list[dict[str, Any]]) -> float:
-            return round(sum(r["latency_s"] for r in rows) / len(rows), 2)
-
-        ab_json = out_dir / "ab_comparison.json"
-        ab_md = out_dir / "ab_comparison.md"
-        ab_json.write_text(
-            json.dumps({"wiki_only": wiki_rows, "full": full_rows}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-        lines = [
-            "# PoE 2 A/B Eval: `wiki_only` vs `full` (Wiki + Tavily + Firecrawl)",
-            "",
-            "| Metric | `wiki_only` (Free MediaWiki API) | `full` (Wiki + Tavily + Firecrawl) | Delta |",
-            "| --- | ---: | ---: | ---: |",
-            f"| **Overall Score** | **{avg(wiki_rows, 'overall')} / 5.0** | **{avg(full_rows, 'overall')} / 5.0** | {round(avg(full_rows, 'overall') - avg(wiki_rows, 'overall'), 2):+0.2f} |",
-            f"| Accuracy | {avg(wiki_rows, 'accuracy')} / 5.0 | {avg(full_rows, 'accuracy')} / 5.0 | {round(avg(full_rows, 'accuracy') - avg(wiki_rows, 'accuracy'), 2):+0.2f} |",
-            f"| Grounding | {avg(wiki_rows, 'grounding')} / 5.0 | {avg(full_rows, 'grounding')} / 5.0 | {round(avg(full_rows, 'grounding') - avg(wiki_rows, 'grounding'), 2):+0.2f} |",
-            f"| Actionability | {avg(wiki_rows, 'actionability')} / 5.0 | {avg(full_rows, 'actionability')} / 5.0 | {round(avg(full_rows, 'actionability') - avg(wiki_rows, 'actionability'), 2):+0.2f} |",
-            f"| Avg Latency | {avg_lat(wiki_rows)}s | {avg_lat(full_rows)}s | {round(avg_lat(full_rows) - avg_lat(wiki_rows), 2):+0.2f}s |",
-            "",
-            "## Per-Case Side-by-Side",
-            "",
-            "| Case | `wiki_only` Score (Latency) | `full` Score (Latency) | Winner | Notes |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-
-        for w, f in zip(wiki_rows, full_rows):
-            ws, fs = w["score"]["overall"], f["score"]["overall"]
-            winner = "Tie" if ws == fs else ("`full`" if fs > ws else "`wiki_only`")
-            note = f"wiki: {w['score'].get('verdict', '')[:95]} / full: {f['score'].get('verdict', '')[:95]}".replace("|", "/")
-            lines.append(
-                f"| `{w['id']}` | **{ws}** ({w['latency_s']}s) | **{fs}** ({f['latency_s']}s) | {winner} | {note} |"
-            )
-
-        ab_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"\nSaved A/B comparison to: {ab_md}")
-        return
-
-    json_path = out_dir / "latest_report.json"
-    md_path = out_dir / "latest_report.md"
-
-    rejudge = "--rejudge" in sys.argv and json_path.exists()
-    existing_by_id: dict[str, dict[str, Any]] = {}
-    if rejudge:
-        existing_by_id = {
-            r["id"]: r for r in json.loads(json_path.read_text(encoding="utf-8"))
-        }
-
-    report_rows: list[dict[str, Any]] = []
-
-    print(
-        f"{'Re-judging' if rejudge else 'Running'} {len(EVAL_CASES)} PoE 2 accuracy evals against {API_BASE}...\n"
+async def _run_wiki_only_mode(judge: JudgeClient, out_dir: Path, cases: Sequence[EvalCase]) -> None:
+    wiki_rows = await run_suite(judge, "wiki_only", cases=cases)
+    prev_full_path = out_dir / "latest_report.json"
+    full_rows: list[dict[str, object]] = (
+        json.loads(prev_full_path.read_text(encoding="utf-8")) if prev_full_path.exists() else []
     )
-    for case in EVAL_CASES:
-        print(f"-> {'Judging' if rejudge else 'Running'} [{case.id}] ({case.category})...", flush=True)
-        res = existing_by_id[case.id] if rejudge and case.id in existing_by_id else await run_single_case(case)
-        score = await judge_case(anthropic, case, res)
-        res["score"] = score
-        report_rows.append(res)
-        print(
-            f"   Done in {res['latency_s']}s | Model: {res['model']} | "
-            f"Overall: {score['overall']}/5 (Acc:{score['accuracy']} Grd:{score['grounding']} Act:{score['actionability']}) | "
-            f"DomainHit: {res['domain_hit']}",
-            flush=True,
-        )
+    (out_dir / "wiki_only_report.json").write_text(
+        json.dumps(wiki_rows, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    lines = [
+        "# PoE 2 A/B Eval: `wiki_only` (Cargo + Table Parser, $0 Credits) vs Previous `full`",
+        "",
+        "| Metric | `wiki_only` (MediaWiki + Cargo) | Previous `full` | Delta (`wiki_only` - `full`) |",
+        "| --- | ---: | ---: | ---: |",
+        f"| **Overall Score** | **{_avg_metric(wiki_rows, 'overall')} / 5.0** | **{_avg_metric(full_rows, 'overall')} / 5.0** | {round(_avg_metric(wiki_rows, 'overall') - _avg_metric(full_rows, 'overall'), 2):+0.2f} |",
+        f"| Accuracy | {_avg_metric(wiki_rows, 'accuracy')} / 5.0 | {_avg_metric(full_rows, 'accuracy')} / 5.0 | {round(_avg_metric(wiki_rows, 'accuracy') - _avg_metric(full_rows, 'accuracy'), 2):+0.2f} |",
+        f"| Grounding | {_avg_metric(wiki_rows, 'grounding')} / 5.0 | {_avg_metric(full_rows, 'grounding')} / 5.0 | {round(_avg_metric(wiki_rows, 'grounding') - _avg_metric(full_rows, 'grounding'), 2):+0.2f} |",
+        f"| Actionability | {_avg_metric(wiki_rows, 'actionability')} / 5.0 | {_avg_metric(full_rows, 'actionability')} / 5.0 | {round(_avg_metric(wiki_rows, 'actionability') - _avg_metric(full_rows, 'actionability'), 2):+0.2f} |",
+        f"| Avg Latency | {_avg_latency(wiki_rows)}s | {_avg_latency(full_rows)}s | {round(_avg_latency(wiki_rows) - _avg_latency(full_rows), 2):+0.2f}s |",
+        "",
+        "## Per-Case Comparison",
+        "",
+        "| Case | `wiki_only` Score (Latency) | Previous `full` Score (Latency) | Verdict (`wiki_only`) |",
+        "| --- | --- | --- | --- |",
+    ]
+    full_by_id = {str(r["id"]): r for r in full_rows}
+    for w in wiki_rows:
+        f = full_by_id.get(str(w["id"]))
+        f_str = f"**{_score_dict(f).get('overall')}** ({f['latency_s']}s)" if f else "N/A"
+        verdict = str(_score_dict(w).get("verdict", "")).replace("|", "/")
+        lines.append(f"| `{w['id']}` | **{_score_dict(w).get('overall')}** ({w['latency_s']}s) | {f_str} | {verdict} |")
+    ab_md = out_dir / "ab_comparison.md"
+    ab_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Saved A/B comparison to: {ab_md}")
 
-    avg_acc = round(sum(r["score"]["accuracy"] for r in report_rows) / len(report_rows), 2)
-    avg_grd = round(sum(r["score"]["grounding"] for r in report_rows) / len(report_rows), 2)
-    avg_act = round(sum(r["score"]["actionability"] for r in report_rows) / len(report_rows), 2)
-    avg_all = round(sum(r["score"]["overall"] for r in report_rows) / len(report_rows), 2)
-    avg_lat = round(sum(r["latency_s"] for r in report_rows) / len(report_rows), 2)
-    domain_pass = sum(1 for r in report_rows if r["domain_hit"])
 
-    json_path.write_text(json.dumps(report_rows, indent=2, ensure_ascii=False), encoding="utf-8")
+async def _run_compare_mode(judge: JudgeClient, out_dir: Path, cases: Sequence[EvalCase]) -> None:
+    wiki_rows = await run_suite(judge, "wiki_only", cases=cases)
+    full_rows = await run_suite(judge, "full", cases=cases)
+    (out_dir / "ab_comparison.json").write_text(
+        json.dumps({"wiki_only": wiki_rows, "full": full_rows}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    lines = [
+        "# PoE 2 A/B Eval: `wiki_only` vs `full`",
+        "",
+        "| Metric | `wiki_only` (Free MediaWiki API) | `full` | Delta |",
+        "| --- | ---: | ---: | ---: |",
+        f"| **Overall Score** | **{_avg_metric(wiki_rows, 'overall')} / 5.0** | **{_avg_metric(full_rows, 'overall')} / 5.0** | {round(_avg_metric(full_rows, 'overall') - _avg_metric(wiki_rows, 'overall'), 2):+0.2f} |",
+        f"| Accuracy | {_avg_metric(wiki_rows, 'accuracy')} / 5.0 | {_avg_metric(full_rows, 'accuracy')} / 5.0 | {round(_avg_metric(full_rows, 'accuracy') - _avg_metric(wiki_rows, 'accuracy'), 2):+0.2f} |",
+        f"| Grounding | {_avg_metric(wiki_rows, 'grounding')} / 5.0 | {_avg_metric(full_rows, 'grounding')} / 5.0 | {round(_avg_metric(full_rows, 'grounding') - _avg_metric(wiki_rows, 'grounding'), 2):+0.2f} |",
+        f"| Actionability | {_avg_metric(wiki_rows, 'actionability')} / 5.0 | {_avg_metric(full_rows, 'actionability')} / 5.0 | {round(_avg_metric(full_rows, 'actionability') - _avg_metric(wiki_rows, 'actionability'), 2):+0.2f} |",
+        f"| Avg Latency | {_avg_latency(wiki_rows)}s | {_avg_latency(full_rows)}s | {round(_avg_latency(full_rows) - _avg_latency(wiki_rows), 2):+0.2f}s |",
+        "",
+        "## Per-Case Side-by-Side",
+        "",
+        "| Case | `wiki_only` Score (Latency) | `full` Score (Latency) | Winner | Notes |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for w, f in zip(wiki_rows, full_rows, strict=False):
+        ws = float(_score_dict(w).get("overall") or 0.0)
+        fs = float(_score_dict(f).get("overall") or 0.0)
+        winner = "Tie" if ws == fs else ("`full`" if fs > ws else "`wiki_only`")
+        note = f"wiki: {str(_score_dict(w).get('verdict', ''))[:95]} / full: {str(_score_dict(f).get('verdict', ''))[:95]}".replace("|", "/")
+        lines.append(f"| `{w['id']}` | **{ws}** ({w['latency_s']}s) | **{fs}** ({f['latency_s']}s) | {winner} | {note} |")
+    ab_md = out_dir / "ab_comparison.md"
+    ab_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"\nSaved A/B comparison to: {ab_md}")
 
+
+def _write_standard_report(report_rows: Sequence[dict[str, object]], out_dir: Path) -> None:
+    avg_acc = _avg_metric(report_rows, "accuracy")
+    avg_grd = _avg_metric(report_rows, "grounding")
+    avg_act = _avg_metric(report_rows, "actionability")
+    avg_all = _avg_metric(report_rows, "overall")
+    avg_lat = _avg_latency(report_rows)
+    domain_pass = sum(1 for r in report_rows if r.get("domain_hit"))
+
+    (out_dir / "latest_report.json").write_text(
+        json.dumps(list(report_rows), indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     md_lines = [
         "# PoE 2 Live Assistant — Accuracy Eval Report",
         "",
@@ -487,20 +486,58 @@ async def main() -> None:
         "| Case | Model | Latency | Sources | Accuracy | Grounding | Actionability | Overall | Verdict |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
-
     for r in report_rows:
-        s = r["score"]
+        s = _score_dict(r)
         verdict = str(s.get("verdict", "")).replace("|", "/")
+        srcs = r.get("sources")
+        nsrc = len(srcs) if isinstance(srcs, list) else 0
         md_lines.append(
-            f"| `{r['id']}` | `{r['model']}` | {r['latency_s']}s | {len(r['sources'])} | "
-            f"{s['accuracy']}/5 | {s['grounding']}/5 | {s['actionability']}/5 | **{s['overall']}** | {verdict} |"
+            f"| `{r['id']}` | `{r['model']}` | {r['latency_s']}s | {nsrc} | "
+            f"{s.get('accuracy')}/5 | {s.get('grounding')}/5 | {s.get('actionability')}/5 | **{s.get('overall')}** | {verdict} |"
         )
-
+    md_path = out_dir / "latest_report.md"
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    print("\n=== EVAL SUMMARY ===")
-    print(f"Overall: {avg_all}/5.0 | Acc: {avg_acc} | Grd: {avg_grd} | Act: {avg_act}")
-    print(f"Domain Hit Rate: {domain_pass}/{len(report_rows)} | Avg Latency: {avg_lat}s")
     print(f"Saved report to: {md_path}")
+
+
+async def _run_default_mode(
+    judge: JudgeClient,
+    out_dir: Path,
+    *,
+    rejudge: bool,
+    cases: Sequence[EvalCase],
+) -> None:
+    json_path = out_dir / "latest_report.json"
+    existing_by_id: dict[str, dict[str, object]] = {}
+    if rejudge and json_path.exists():
+        existing_by_id = {str(r["id"]): r for r in json.loads(json_path.read_text(encoding="utf-8"))}
+
+    report_rows: list[dict[str, object]] = []
+    for case in cases:
+        res = dict(existing_by_id[case.id]) if (rejudge and case.id in existing_by_id) else await run_single_case(case)
+        res["score"] = await judge_case(judge, case, res)
+        report_rows.append(res)
+    _write_standard_report(report_rows, out_dir)
+
+
+async def main(
+    argv: Sequence[str] | None = None,
+    *,
+    judge: JudgeClient | None = None,
+    out_dir: Path | None = None,
+    cases: Sequence[EvalCase] = EVAL_CASES,
+) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    active_judge = judge or GeminiJudgeClient(api_key=os.environ["GEMINI_API_KEY"])
+    target_dir = out_dir or Path(__file__).resolve().parent
+
+    if "--wiki-only" in args:
+        await _run_wiki_only_mode(active_judge, target_dir, cases)
+        return
+    if "--compare" in args:
+        await _run_compare_mode(active_judge, target_dir, cases)
+        return
+    await _run_default_mode(active_judge, target_dir, rejudge="--rejudge" in args, cases=cases)
 
 
 if __name__ == "__main__":

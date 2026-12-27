@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.client_log import ClientLogWatcher, parse_client_log_line
 from app.item_compare import compare_item_against_build, infer_candidate_slots
 from app.main import app
-
 
 SAMPLE_BOW_NEW = """Item Class: Bows
 Rarity: Rare
@@ -295,22 +295,25 @@ def test_compare_without_loaded_build_returns_inspect():
     assert res["candidate"]["dps"]["total_dps"] > 0
 
 
-def test_game_client_class_names_find_the_same_slot_as_english():
-    from app.item_text_table import load_table
-
+def test_game_client_specific_class_names_find_expected_slots():
     # 'Ayakkabı' (boots) and 'Sadak' (quivers) were missing, so those items showed as "Unmatched"
     assert infer_candidate_slots({"item_class": "Ayakkabı", "base_type": "Dolgulu Bacaklık"}) == ["boots"]
     assert infer_candidate_slots({"item_class": "Sadak"}) == ["offHand"]
     assert infer_candidate_slots({"item_class": "Dövüş Sopası"}) == ["mainHand"]
     assert infer_candidate_slots({"item_class": "Talisman"}) == ["mainHand"]
-    for local, english in load_table().item_classes.items():
-        assert infer_candidate_slots({"item_class": local}) == infer_candidate_slots({"item_class": english}), local
-
     # Spanish client: the class names find the equipped slot too ('Cascos' -> 'Helmets' -> helmet)
     assert infer_candidate_slots({"item_class": "Cascos"}) == ["helmet"]
     assert infer_candidate_slots({"item_class": "Botas"}) == ["boots"]
     assert infer_candidate_slots({"item_class": "Anillos"}) == ["leftRing", "rightRing"]
     assert infer_candidate_slots({"item_class": "Armaduras corporales"}) == ["body"]
+
+
+@pytest.mark.parametrize(
+    ("local", "english"),
+    sorted(__import__("app.item_text_table", fromlist=["load_table"]).load_table().item_classes.items()),
+)
+def test_game_client_class_names_find_the_same_slot_as_english(local: str, english: str):
+    assert infer_candidate_slots({"item_class": local}) == infer_candidate_slots({"item_class": english}), local
 
 
 def test_compare_spanish_helmet_and_weapon_end_to_end():
@@ -449,6 +452,7 @@ def test_overlay_api_endpoints(monkeypatch, tmp_path: Path):
 
 def test_overlay_launch_endpoint_spawns_or_reuses(monkeypatch):
     import sys
+
     import app.main as main_mod
 
     monkeypatch.setattr(sys, "platform", "win32")
@@ -492,6 +496,7 @@ def test_overlay_launch_endpoint_spawns_or_reuses(monkeypatch):
 
 def test_overlay_launch_message_uses_bound_drawer_key(monkeypatch, tmp_path: Path):
     import sys
+
     import app.main as main_mod
 
     settings = tmp_path / "overlay_settings.json"
@@ -619,15 +624,9 @@ def test_compare_traditional_chinese_helmet_and_bow_end_to_end():
     assert bc["dps"]["critical_hit_chance_pct"] == 6.5
 
 
-def test_compare_french_portuguese_japanese_helmets_end_to_end():
-    from app.item_compare import compare_item_against_build
-
-    build = {
-        "equipment": [
-            {"slot": "helmet", "name": "Old Helm", "base_type": "Brimmed Helm", "rarity": "Rare", "mods": ["+30 to maximum Life"]},
-        ]
-    }
-    samples = [
+@pytest.mark.parametrize(
+    "sample",
+    [
         (
             "Classe d'objet : Casques\nRareté : Rare\nCouronne\nCasque cabasset\n--------\n"
             "Qualité : +20% (augmenté)\nArmure : 240 (augmenté)\n--------\nNiveau de l'objet : 78\n--------\n"
@@ -643,17 +642,25 @@ def test_compare_french_portuguese_japanese_helmets_end_to_end():
             "品質：+20%（強化）\nアーマー：240（強化）\n--------\nアイテムレベル：78\n--------\n"
             "最大ライフ +85\n冷気耐性 +32%\n"
         ),
-    ]
-    for sample in samples:
-        cmp = compare_item_against_build(sample, build)
-        cand = cmp["candidate"]
-        assert cmp["matched_slot"] == "helmet"
-        assert cand["item_class"] == "Helmets"
-        assert cand["rarity"] == "Rare"
-        assert cand["defences"]["armour"] == 240
-        assert cand["quality"] == 20
-        assert cand["item_level"] == 78
-        assert cand["resistances"]["cold"] == 32
+    ],
+)
+def test_compare_french_portuguese_japanese_helmets_end_to_end(sample: str):
+    from app.item_compare import compare_item_against_build
+
+    build = {
+        "equipment": [
+            {"slot": "helmet", "name": "Old Helm", "base_type": "Brimmed Helm", "rarity": "Rare", "mods": ["+30 to maximum Life"]},
+        ]
+    }
+    cmp = compare_item_against_build(sample, build)
+    cand = cmp["candidate"]
+    assert cmp["matched_slot"] == "helmet"
+    assert cand["item_class"] == "Helmets"
+    assert cand["rarity"] == "Rare"
+    assert cand["defences"]["armour"] == 240
+    assert cand["quality"] == 20
+    assert cand["item_level"] == 78
+    assert cand["resistances"]["cold"] == 32
 
 
 def test_compare_korean_helmet_and_bow_end_to_end():

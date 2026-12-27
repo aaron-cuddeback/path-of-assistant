@@ -14,7 +14,6 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
 
 import httpx
 
@@ -51,33 +50,50 @@ _FIELDS = {
     "AttackRateBase": "attacks_per_second",
 }
 
+type WeaponEntry = dict[str, str | int | float]
 
-def parse_bases(lua_src: str) -> dict[str, dict[str, Any]]:
+
+def _parse_weapon_fields(weapon_body: str) -> WeaponEntry:
+    fields: WeaponEntry = {}
+    for key, raw in _FIELD_RE.findall(weapon_body):
+        mapped = _FIELDS.get(key)
+        if mapped is not None:
+            num = float(raw)
+            fields[mapped] = int(num) if num.is_integer() and key != "AttackRateBase" else num
+    return fields
+
+
+def _parse_weapon_block(block: str) -> tuple[str, WeaponEntry] | None:
+    name_m = _NAME_RE.search(block)
+    weapon_m = _WEAPON_RE.search(block)
+    if not name_m or not weapon_m:
+        return None
+    entry = _parse_weapon_fields(weapon_m.group(1))
+    if "attacks_per_second" not in entry:
+        return None
+    type_m = _TYPE_RE.search(block)
+    if type_m:
+        sub_m = _SUBTYPE_RE.search(block)
+        weapon_type = f"{sub_m.group(1)} {type_m.group(1)}" if sub_m else type_m.group(1)
+        entry = {"type": weapon_type, **entry}
+    return name_m.group(1), entry
+
+
+def parse_bases(lua_src: str) -> dict[str, WeaponEntry]:
     """Return {base name: weapon stats} for every base in one PoB2 Data/Bases file that has weapon stats."""
-    bases: dict[str, dict[str, Any]] = {}
+    bases: dict[str, WeaponEntry] = {}
     for block in _BLOCK_RE.findall(lua_src):
-        name_m = _NAME_RE.search(block)
-        weapon_m = _WEAPON_RE.search(block)
-        if not name_m or not weapon_m:
-            continue
-        entry: dict[str, Any] = {}
-        type_m = _TYPE_RE.search(block)
-        if type_m:
-            sub_m = _SUBTYPE_RE.search(block)
-            entry["type"] = f"{sub_m.group(1)} {type_m.group(1)}" if sub_m else type_m.group(1)
-        for key, raw in _FIELD_RE.findall(weapon_m.group(1)):
-            if key in _FIELDS:
-                num = float(raw)
-                entry[_FIELDS[key]] = int(num) if num.is_integer() and key != "AttackRateBase" else num
-        if "attacks_per_second" in entry:
-            bases[name_m.group(1)] = entry
+        parsed = _parse_weapon_block(block)
+        if parsed is not None:
+            bases[parsed[0]] = parsed[1]
     return bases
 
 
 def _read_source(name: str, local_dir: Path | None, client: httpx.Client | None) -> str:
     if local_dir is not None:
         return (local_dir / f"{name}.lua").read_text(encoding="utf-8")
-    assert client is not None
+    if client is None:
+        raise RuntimeError("HTTP client is required when local_dir is omitted")
     resp = client.get(RAW_URL_TEMPLATE.format(name=name))
     resp.raise_for_status()
     return resp.text
@@ -85,10 +101,14 @@ def _read_source(name: str, local_dir: Path | None, client: httpx.Client | None)
 
 def main() -> int:
     local_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    bases: dict[str, dict[str, Any]] = {}
-    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+    bases: dict[str, WeaponEntry] = {}
+    if local_dir is not None:
         for name in WEAPON_FILES:
-            bases.update(parse_bases(_read_source(name, local_dir, client)))
+            bases.update(parse_bases((local_dir / f"{name}.lua").read_text(encoding="utf-8")))
+    else:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            for name in WEAPON_FILES:
+                bases.update(parse_bases(_read_source(name, None, client)))
     OUT_PATH.write_text(
         json.dumps(dict(sorted(bases.items())), indent=1, ensure_ascii=False) + "\n",
         encoding="utf-8",

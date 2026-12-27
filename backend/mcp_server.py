@@ -19,25 +19,17 @@ import inspect
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal, overload
 
 import httpx
-from pydantic import BaseModel, Field
-
-BACKEND_DIR = Path(__file__).resolve().parent
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
-
-try:
-    from mcp.server.mcpserver import MCPServer as _MCPServer
-except ModuleNotFoundError:
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
-
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 
 from app.item_parser import parse_poe2_items
 from app.mobalytics_parser import MobalyticsBlockedError, fetch_and_parse_mobalytics_build
+from app.passive_respec import MAX_POINTS
 from app.passive_tree import get_passive_tree
 from app.pob_details import build_section
 from app.pob_engine import pob_engine
@@ -47,7 +39,6 @@ from app.pob_parser import (
     import_local_pob2_xml,
     import_pob2_build,
 )
-from app.passive_respec import MAX_POINTS
 from app.tools.equip_compared import equip_last_compared
 from app.tools.passive_respec_tool import respec_for_build, respec_for_session
 from app.tools.trade import EQUIPMENT_FILTERS, build_trade_search_link
@@ -60,8 +51,31 @@ from app.tools.wiki import (
 )
 from app.weighted_trade import build_trade_link
 
+try:
+    from mcp.server import mcpserver as _mcpserver_mod
+
+    _create_mcp_server = _mcpserver_mod.MCPServer
+except ModuleNotFoundError:
+    from mcp.server import fastmcp as _fastmcp_mod
+
+    _create_mcp_server = _fastmcp_mod.FastMCP
+
+BACKEND_DIR = Path(__file__).resolve().parent
+
 # Log strictly to stderr so stdout stays clean for MCP JSON-RPC frames.
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+
+_TOOL_RECOVERABLE_ERRORS = (
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+    AttributeError,
+    RuntimeError,
+    OSError,
+    httpx.HTTPError,
+    MobalyticsBlockedError,
+)
 
 _OFFLINE_READONLY = ToolAnnotations(
     readOnlyHint=True,
@@ -86,7 +100,7 @@ _LOCAL_WRITE = ToolAnnotations(
 )
 
 
-def _failure(tool: str, exc: Exception) -> dict[str, Any]:
+def _failure(tool: str, exc: Exception) -> dict[str, object]:
     """A failed tool call as a result the client can read: MCP clients show only a bare
     'Error executing tool ...' for a raised exception, without its reason."""
     if isinstance(exc, ValueError):
@@ -101,13 +115,23 @@ def _failure(tool: str, exc: Exception) -> dict[str, Any]:
         code = "tool_failed"
     reason = str(exc).strip() or type(exc).__name__
     logging.getLogger(__name__).warning("%s failed: %s", tool, reason)
-    out: dict[str, Any] = {"error": code, "message": reason, "tool": tool}
+    out: dict[str, object] = {"error": code, "message": reason, "tool": tool}
     if isinstance(exc, httpx.HTTPStatusError):
         out["status"] = exc.response.status_code
     return out
 
 
-def _reports_errors(fn):
+@overload
+def _reports_errors[**P](fn: Callable[P, Awaitable[dict[str, object]]]) -> Callable[P, Awaitable[dict[str, object]]]: ...
+
+
+@overload
+def _reports_errors[**P](fn: Callable[P, dict[str, object]]) -> Callable[P, dict[str, object]]: ...
+
+
+def _reports_errors[**P](
+    fn: Callable[P, Awaitable[dict[str, object]]] | Callable[P, dict[str, object]],
+) -> Callable[P, Awaitable[dict[str, object]]] | Callable[P, dict[str, object]]:
     """Return `{error, message, tool}` instead of raising, for every tool alike.
 
     `error` is `invalid_input` (the tool rejected an argument; `message` says why),
@@ -115,20 +139,22 @@ def _reports_errors(fn):
     (+ `status`), `network_error` or `tool_failed`.
     """
     if inspect.iscoroutinefunction(fn):
+
         @functools.wraps(fn)
-        async def run_async(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        async def run_async(*args: P.args, **kwargs: P.kwargs) -> dict[str, object]:
             try:
                 return await fn(*args, **kwargs)
-            except Exception as exc:
+            except _TOOL_RECOVERABLE_ERRORS as exc:
                 return _failure(fn.__name__, exc)
 
         return run_async
 
     @functools.wraps(fn)
-    def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    def run(*args: P.args, **kwargs: P.kwargs) -> dict[str, object]:
         try:
-            return fn(*args, **kwargs)
-        except Exception as exc:
+            res = fn(*args, **kwargs)
+            return res if isinstance(res, dict) else {"result": res}
+        except _TOOL_RECOVERABLE_ERRORS as exc:
             return _failure(fn.__name__, exc)
 
     return run
@@ -139,7 +165,7 @@ def _build_id(build: str) -> str:
     return PurePosixPath(build.strip().replace("\\", "/")).stem
 
 
-def _unknown_class_origin(class_origin: str | None) -> dict[str, Any] | None:
+def _unknown_class_origin(class_origin: str | None) -> dict[str, object] | None:
     """An error for a `class_origin` that names nothing on the tree (it used to be ignored silently)."""
     if not class_origin or not class_origin.strip():
         return None
@@ -155,7 +181,7 @@ def _unknown_class_origin(class_origin: str | None) -> dict[str, Any] | None:
     }
 
 
-mcp = _MCPServer(
+mcp = _create_mcp_server(
     "poe2-oracle",
     instructions=(
         "Deterministic Path of Exile 2 (PoE 2) build and mechanics server. Every tool is read-only except "
@@ -240,7 +266,7 @@ def poe2_tree_search(
             description="Maximum number of matching nodes to return (1-25, default 12).",
         ),
     ] = 12,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     unknown = _unknown_class_origin(class_origin)
     if unknown:
         return unknown
@@ -318,7 +344,7 @@ def poe2_tree_path(
             ),
         ),
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     ids = [str(nid).strip() for nid in (allocated or []) if str(nid).strip()]
     if ids:
         return get_passive_tree().plan_from_allocated(ids, targets, class_name=class_name, ascendancy=ascendancy)
@@ -402,7 +428,7 @@ def poe2_tree_nearby(
             ),
         ),
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     ids = [str(nid).strip() for nid in (allocated or []) if str(nid).strip()]
     if ids:
         return get_passive_tree().find_nearby_unallocated(
@@ -454,7 +480,7 @@ async def poe2_wiki_search(
             description="Maximum number of wiki search results to return (1-8, default 5).",
         ),
     ] = 5,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await search_poe2_wiki(query, limit=limit)
 
 
@@ -481,7 +507,7 @@ async def poe2_wiki_page(
             ),
         ),
     ],
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await get_poe2_wiki_page(title)
 
 
@@ -537,7 +563,7 @@ async def poe2_query_items(
             description="Maximum number of matching items to return (1-15, default 8).",
         ),
     ] = 8,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await query_poe2_items(
         name=name,
         item_class=item_class,
@@ -587,7 +613,7 @@ async def poe2_query_skills(
             description="Maximum number of matching skills to return (1-15, default 8).",
         ),
     ] = 8,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await query_poe2_skills(
         name=name,
         item_class_restriction=weapon_restriction,
@@ -619,7 +645,7 @@ def poe2_parse_items(
             ),
         ),
     ],
-) -> dict[str, Any]:
+) -> dict[str, object]:
     items = parse_poe2_items(raw_text)
     return {"count": len(items), "items": items}
 
@@ -648,7 +674,7 @@ async def poe2_import_pob(
             ),
         ),
     ],
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await import_pob2_build(code_or_url)
 
 
@@ -664,7 +690,7 @@ async def poe2_import_pob(
     annotations=_OFFLINE_READONLY,
 )
 @_reports_errors
-def poe2_list_local_pob_builds() -> dict[str, Any]:
+def poe2_list_local_pob_builds() -> dict[str, object]:
     builds = find_local_pob2_builds()
     return {"count": len(builds), "builds": builds}
 
@@ -692,7 +718,7 @@ async def poe2_import_local_pob(
             )
         ),
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await import_local_pob2_xml(file_path=file_path)
 
 
@@ -724,8 +750,8 @@ async def poe2_search_gems(
         Literal["all", "skill", "support"], Field(description="Gem kind. Not needed with `for_skill`, which returns supports only.")
     ] = "all",
     limit: Annotated[int, Field(ge=1, le=100, description="Maximum gems returned in full (1-100).")] = 40,
-) -> dict[str, Any]:
-    def search() -> dict[str, Any]:
+) -> dict[str, object]:
+    def search() -> dict[str, object]:
         try:
             return search_gems(name, for_skill, query, gem_type, limit)
         finally:
@@ -754,7 +780,7 @@ def poe2_pob_build_section(
     section: Annotated[
         str | None, Field(description="Part to read, e.g. 'Items', 'Skills', 'Tree', 'Config', 'Notes' or 'Build'. Omit for the list.")
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     out = build_section(_build_id(build), section)
     if "error" in out and "sections" not in out:
         out["error"] = "No stored PoB2 build with that id. Import it first and pass the `pob_xml_path` of the result."
@@ -795,7 +821,7 @@ async def poe2_passive_respec(
         int | None,
         Field(ge=0, le=3, description="0: shared passives only; 1-3: that weapon set's only (the one PoB2 has active). Omit normally."),
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     options = {"goal": goal, "points": points, "mode": mode, "weapon_set": weapon_set}
     sid = (session_id or "").strip()
     if sid:
@@ -827,7 +853,7 @@ async def poe2_equip_compared(
     slot: Annotated[
         str | None, Field(description="Only when the item fits two slots, e.g. 'left' or 'right' for a ring. Otherwise omit.")
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     sid = (session_id or "").strip() or None
     return await asyncio.to_thread(equip_last_compared, sid, slot=slot)
 
@@ -855,7 +881,7 @@ async def poe2_parse_mobalytics(
             description="Full public Mobalytics PoE 2 build URL starting with `https://mobalytics.gg/poe-2/builds/...`.",
         ),
     ],
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return await fetch_and_parse_mobalytics_build(url)
 
 
@@ -946,7 +972,17 @@ _TRADE_PRICE_DESCRIPTION = (
 )
 
 
-def _trade_tool(name: str, title: str, description: str, runner: Any, *, weighted: bool = False) -> Any:
+_TradeRunner = Callable[[dict[str, object]], Awaitable[dict[str, object]]]
+
+
+def _trade_tool(
+    name: str,
+    title: str,
+    description: str,
+    runner: _TradeRunner,
+    *,
+    weighted: bool = False,
+) -> Callable[..., Awaitable[dict[str, object]]]:
     """Register one trade tool. Both take the same filters, so the signature is written once.
 
     Only a ``weighted`` tool offers ``build`` and ``slot``.
@@ -1023,9 +1059,9 @@ def _trade_tool(name: str, title: str, description: str, runner: Any, *, weighte
             str | None,
             Field(description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'."),
         ] = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         given = dict(locals())
-        spec = {key: given[key] for key in _TRADE_SPEC_KEYS if given.get(key) is not None}
+        spec: dict[str, object] = {key: given[key] for key in _TRADE_SPEC_KEYS if given.get(key) is not None}
         if stats:
             spec["stats"] = [s.model_dump(exclude_none=True) if isinstance(s, TradeStat) else s for s in stats]
         if build or slot:
@@ -1038,7 +1074,7 @@ def _trade_tool(name: str, title: str, description: str, runner: Any, *, weighte
     if not weighted:
         signature = inspect.signature(tool, eval_str=True)
         kept = [p for key, p in signature.parameters.items() if key not in ("build", "slot")]
-        tool.__signature__ = signature.replace(parameters=kept)  # type: ignore[attr-defined]
+        tool.__signature__ = signature.replace(parameters=kept)
     return mcp.tool(name=name, title=title, description=description, annotations=_NETWORK_READONLY)(_reports_errors(tool))
 
 
@@ -1049,11 +1085,11 @@ _TRADE_SPEC_KEYS = (
 )
 
 
-async def _run_trade_link(spec: dict[str, Any]) -> dict[str, Any]:
+async def _run_trade_link(spec: dict[str, object]) -> dict[str, object]:
     return await build_trade_search_link(spec)
 
 
-async def _run_trade_price(spec: dict[str, Any]) -> dict[str, Any]:
+async def _run_trade_price(spec: dict[str, object]) -> dict[str, object]:
     return await price_check(spec)
 
 

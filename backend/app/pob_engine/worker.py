@@ -47,47 +47,78 @@ _POSIX_LUAJIT_SONAMES = (
 _LUA_CFUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 
 
-def find_luajit_library(install_dir: Path | None = None) -> str | None:
-    """Locate the LuaJIT 5.1 shared library for the current platform."""
-    if sys.platform == "win32":
-        if install_dir is not None:
-            dll = install_dir / "lua51.dll"
-            if dll.is_file():
-                return str(dll)
+def _find_win32_luajit(install_dir: Path | None) -> str | None:
+    if install_dir is None:
         return None
+    dll = install_dir / "lua51.dll"
+    return str(dll) if dll.is_file() else None
 
+
+def _find_env_luajit() -> str | None:
     for env_name in ("POB2_LUAJIT_LIB", "POA_LUAJIT_LIB"):
         custom = os.environ.get(env_name, "").strip()
         if custom and Path(custom).is_file():
             return custom
+    return None
 
+
+def _find_system_luajit() -> str | None:
     for name in ("luajit-5.1", "luajit"):
         found = ctypes.util.find_library(name)
         if found:
             return found
+    return next((cand for cand in _POSIX_LUAJIT_PATHS if Path(cand).is_file()), None)
 
-    for candidate in _POSIX_LUAJIT_PATHS:
-        if Path(candidate).is_file():
-            return candidate
 
-    for soname in _POSIX_LUAJIT_SONAMES:
+def _try_load_first_cdll(candidates: tuple[str, ...] | list[str]) -> str | None:
+    for candidate in candidates:
         try:
-            ctypes.CDLL(soname)
-            return soname
+            ctypes.CDLL(candidate)
+            return candidate
         except OSError:
             continue
-
-    # The native macOS PoB2 app ships its own: <app>/Contents/Frameworks, next to Contents/Resources/src.
-    # Only when it loads: it is built for Apple Silicon and an Intel Python cannot use it
-    if sys.platform == "darwin" and install_dir is not None:
-        for bundled in sorted((install_dir.parent.parent / "Frameworks").glob("libluajit-5.1*.dylib")):
-            try:
-                ctypes.CDLL(str(bundled))
-                return str(bundled)
-            except OSError:
-                continue
-
     return None
+
+
+def _find_macos_bundled_luajit(install_dir: Path | None) -> str | None:
+    if sys.platform != "darwin" or install_dir is None:
+        return None
+    bundled = [str(p) for p in sorted((install_dir.parent.parent / "Frameworks").glob("libluajit-5.1*.dylib"))]
+    return _try_load_first_cdll(bundled)
+
+
+def find_luajit_library(install_dir: Path | None = None) -> str | None:
+    """Locate the LuaJIT 5.1 shared library for the current platform."""
+    if sys.platform == "win32":
+        return _find_win32_luajit(install_dir)
+    return (
+        _find_env_luajit()
+        or _find_system_luajit()
+        or _try_load_first_cdll(_POSIX_LUAJIT_SONAMES)
+        or _find_macos_bundled_luajit(install_dir)
+    )
+
+
+def _is_relative_subpath_syntax(rel: str) -> bool:
+    if not rel or "\x00" in rel:
+        return False
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return False
+    return ".." not in norm.split("/")
+
+
+def _is_safe_relative_pob_path(root: Path, raw: bytes | None) -> bool:
+    if not raw:
+        return False
+    try:
+        rel = raw.decode("utf-8")
+        if not _is_relative_subpath_syntax(rel):
+            return False
+        resolved = (root / rel.replace("\\", "/")).resolve(strict=False)
+        return resolved == root or resolved.is_relative_to(root)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
 
 
 class LuaJit:
@@ -131,18 +162,8 @@ class LuaJit:
         root = install_dir.resolve()
 
         def _check(state: ctypes.c_void_p) -> int:
-            raw = self.lib.lua_tolstring(state, 1, None)
-            allowed = False
-            if raw:
-                try:
-                    rel = raw.decode("utf-8")
-                    if rel and "\x00" not in rel and ".." not in rel.replace("\\", "/").split("/"):
-                        norm = rel.replace("\\", "/")
-                        if not norm.startswith("/") and not (len(norm) >= 2 and norm[1] == ":"):
-                            resolved = (root / norm).resolve(strict=False)
-                            allowed = resolved == root or resolved.is_relative_to(root)
-                except (OSError, ValueError, UnicodeDecodeError):
-                    allowed = False
+            raw: bytes | None = self.lib.lua_tolstring(state, 1, None)
+            allowed = _is_safe_relative_pob_path(root, raw)
             self.lib.lua_pushboolean(state, 1 if allowed else 0)
             return 1
 
@@ -186,7 +207,7 @@ def _ascii_path(path: Path) -> str | None:
         if windll is not None and windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
             return buf.value
     except (AttributeError, OSError):
-        pass
+        return None
     return None
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -10,8 +11,10 @@ import mcp_server
 from app import agent
 from app.passive_tree import get_passive_tree
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import poe2_tool  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+poe2_tool = importlib.import_module("poe2_tool")
 
 
 def _ranger_with_first_notable() -> tuple[list[str], str, str]:

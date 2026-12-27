@@ -6,7 +6,6 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 # PoE 2 Client.txt patterns (read-only log parsing — 100% ToS-safe, never touches game memory/files)
 _TIMESTAMP_PREFIX = r"^(?P<ts>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+.*?\]\s*"
@@ -38,128 +37,123 @@ AREA_GEN_RE = re.compile(
 STEAM_LIBRARY_PATH_RE = re.compile(r'"path"\s+"([^"]+)"')
 
 INITIAL_TAIL_BYTES = 256 * 1024  # Read only last 256 KB on startup (fast even for 500 MB logs)
+_IGNORED_LOADING_ZONES = frozenset({"(null)", "null", "login"})
+
+
+def _read_vdf_text(vdf: Path | None) -> str:
+    if vdf is None:
+        return ""
+    try:
+        return vdf.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
 
 
 def _discover_steam_libraries() -> list[Path]:
     """Read Steam libraryfolders.vdf to locate custom Steam library drives on Windows & Linux."""
     home = Path.home()
-    candidates = [
+    native_candidates = (
         Path(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf"),
         Path(r"C:\Program Files\Steam\steamapps\libraryfolders.vdf"),
         home / ".local/share/Steam/steamapps/libraryfolders.vdf",
         home / ".steam/steam/steamapps/libraryfolders.vdf",
+    )
+    flatpak_candidates = (
         home / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf",
         home / ".var/app/com.valvesoftware.Steam/.steam/steam/steamapps/libraryfolders.vdf",
-    ]
+    )
+    native_vdf = next((p for p in native_candidates if p.is_file()), None)
+    flatpak_vdf = next((p for p in flatpak_candidates if p.is_file()), None)
+    combined_text = _read_vdf_text(native_vdf) + "\n" + _read_vdf_text(flatpak_vdf)
+
     roots: list[Path] = []
     seen: set[str] = set()
-    for vdf in candidates:
-        if not vdf.is_file():
-            continue
-        try:
-            text = vdf.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for raw_path in STEAM_LIBRARY_PATH_RE.findall(text):
-            cleaned = raw_path.replace("\\\\", "\\")
-            p = Path(cleaned)
-            key = str(p).lower()
-            if key not in seen:
-                seen.add(key)
-                roots.append(p)
+    for raw_path in STEAM_LIBRARY_PATH_RE.findall(combined_text):
+        p = Path(raw_path.replace("\\\\", "\\"))
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            roots.append(p)
     return roots
 
 
-def detect_client_txt_path(configured_path: str = "") -> Path | None:
-    """Locate Path of Exile 2's logs/Client.txt automatically (Steam & Standalone installs)."""
-    if configured_path:
-        custom = Path(configured_path).expanduser()
-        if custom.is_file():
-            return custom
+def _resolve_override_client_txt(configured_path: str) -> Path | None:
+    for raw in (configured_path, os.environ.get("POE2_CLIENT_TXT", "").strip()):
+        if raw:
+            candidate = Path(raw).expanduser()
+            if candidate.is_file():
+                return candidate
+    return None
 
-    env_override = os.environ.get("POE2_CLIENT_TXT", "").strip()
-    if env_override:
-        p = Path(env_override).expanduser()
-        if p.is_file():
-            return p
 
-    candidates: list[Path] = []
-
-    # 1. Dynamic Steam library folders from libraryfolders.vdf
-    for lib_root in _discover_steam_libraries():
-        candidates.append(lib_root / "steamapps/common/Path of Exile 2/logs/Client.txt")
-
-    # 2. Common Windows drives & standalone GGG client locations
-    if sys.platform == "win32":
-        for drive in ("C", "D", "E", "F", "G"):
-            candidates.extend(
-                [
-                    Path(f"{drive}:/Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"),
-                    Path(f"{drive}:/SteamLibrary/steamapps/common/Path of Exile 2/logs/Client.txt"),
-                    Path(f"{drive}:/Games/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"),
-                    Path(f"{drive}:/Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt"),
-                    Path(f"{drive}:/Program Files/Grinding Gear Games/Path of Exile 2/logs/Client.txt"),
-                    Path(f"{drive}:/Games/Path of Exile 2/logs/Client.txt"),
-                ]
-            )
-
-    # 3. Proton / Linux Steam & Flatpak Steam fallbacks
-    home = Path.home()
-    candidates.extend(
-        [
-            home / ".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-            home / ".steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-            home / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-        ]
+def _windows_drive_candidates() -> list[Path]:
+    if sys.platform != "win32":
+        return []
+    rel_paths = (
+        "Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+        "SteamLibrary/steamapps/common/Path of Exile 2/logs/Client.txt",
+        "Games/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+        "Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
+        "Program Files/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
+        "Games/Path of Exile 2/logs/Client.txt",
     )
+    return [Path(f"{drive}:/{rel}") for drive in ("C", "D", "E", "F", "G") for rel in rel_paths]
 
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _existing_unique_files(candidates: list[Path]) -> list[Path]:
     found: list[Path] = []
     seen: set[str] = set()
     for p in candidates:
         key = str(p).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if p.is_file():
+        if key not in seen:
+            seen.add(key)
+            if _safe_is_file(p):
                 found.append(p)
-        except OSError:
-            continue
+    return found
 
+
+def detect_client_txt_path(configured_path: str = "") -> Path | None:
+    """Locate Path of Exile 2's logs/Client.txt automatically (Steam & Standalone installs)."""
+    override = _resolve_override_client_txt(configured_path)
+    if override is not None:
+        return override
+
+    home = Path.home()
+    candidates: list[Path] = [
+        *(lib_root / "steamapps/common/Path of Exile 2/logs/Client.txt" for lib_root in _discover_steam_libraries()),
+        *_windows_drive_candidates(),
+        home / ".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+        home / ".steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+        home / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+    ]
+    found = _existing_unique_files(candidates)
     if not found:
         return None
-
-    # Prefer the most recently modified Client.txt if multiple installs exist
     found.sort(key=lambda item: item.stat().st_mtime, reverse=True)
     return found[0]
 
 
-def parse_client_log_line(line: str) -> dict[str, Any] | None:
-    """Parse a single PoE 2 Client.txt line into a structured event dict (or None if irrelevant)."""
-    stripped = line.strip()
-    if not stripped:
-        return None
-
+def _parse_zone_event(stripped: str) -> dict[str, object] | None:
     m_zone = ZONE_ENTERED_RE.match(stripped)
     if m_zone:
         zone = (m_zone.group("zone") or m_zone.group("zone_tr") or "").strip()
-        if zone:
-            return {
-                "event": "zone_entered",
-                "timestamp": m_zone.group("ts"),
-                "zone": zone,
-            }
-
+        return {"event": "zone_entered", "timestamp": m_zone.group("ts"), "zone": zone} if zone else None
     m_loading = LOADING_SCREEN_ZONE_RE.match(stripped)
     if m_loading:
         zone = m_loading.group("zone").strip()
-        if zone and zone.lower() not in {"(null)", "null", "login"}:
-            return {
-                "event": "zone_entered",
-                "timestamp": m_loading.group("ts"),
-                "zone": zone,
-            }
+        if zone and zone.lower() not in _IGNORED_LOADING_ZONES:
+            return {"event": "zone_entered", "timestamp": m_loading.group("ts"), "zone": zone}
+    return None
 
+
+def _parse_character_or_area_event(stripped: str) -> dict[str, object] | None:
     m_level = LEVEL_UP_RE.match(stripped)
     if m_level:
         return {
@@ -169,7 +163,6 @@ def parse_client_log_line(line: str) -> dict[str, Any] | None:
             "character_class": m_level.group("cls").strip(),
             "character_level": int(m_level.group("level")),
         }
-
     m_area = AREA_GEN_RE.match(stripped)
     if m_area:
         return {
@@ -178,8 +171,15 @@ def parse_client_log_line(line: str) -> dict[str, Any] | None:
             "area_level": int(m_area.group("area_level")),
             "area_id": m_area.group("area_id").strip(),
         }
-
     return None
+
+
+def parse_client_log_line(line: str) -> dict[str, object] | None:
+    """Parse a single PoE 2 Client.txt line into a structured event dict (or None if irrelevant)."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    return _parse_zone_event(stripped) or _parse_character_or_area_event(stripped)
 
 
 @dataclass
@@ -194,9 +194,9 @@ class ClientLogState:
     character_level: int | None = None
     last_event_at: str = ""
     updated_at: float = 0.0
-    recent_zones: list[dict[str, Any]] = field(default_factory=list)
+    recent_zones: list[dict[str, object]] = field(default_factory=lambda: [])
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "found": self.found,
             "log_path": self.log_path,
@@ -223,7 +223,7 @@ class ClientLogWatcher:
         self._last_redetect: float = 0.0
         self.state = ClientLogState()
 
-    def set_path(self, new_path: str) -> dict[str, Any]:
+    def set_path(self, new_path: str) -> dict[str, object]:
         """Override the Client.txt path and immediately re-scan its tail."""
         self._configured_path = new_path.strip()
         self._resolved_path = None
@@ -233,114 +233,122 @@ class ClientLogWatcher:
         self.poll()
         return self.state.to_dict()
 
-    def _apply_event(self, ev: dict[str, Any]) -> bool:
+    def _apply_zone_entered(self, zone: str, ts: str) -> bool:
+        if zone == self.state.zone and ts == self.state.last_event_at:
+            return False
+        self.state.zone = zone
+        self.state.last_event_at = ts
+        entry: dict[str, object] = {
+            "zone": zone,
+            "area_level": self.state.area_level,
+            "timestamp": ts,
+        }
+        if not self.state.recent_zones or self.state.recent_zones[0].get("zone") != zone:
+            self.state.recent_zones = [entry, *self.state.recent_zones[:4]]
+        else:
+            self.state.recent_zones[0] = entry
+        return True
+
+    def _apply_area_generated(self, ev: dict[str, object], ts: str) -> bool:
+        raw_lvl = ev.get("area_level")
+        area_lvl = raw_lvl if isinstance(raw_lvl, int) else None
+        area_id = str(ev.get("area_id") or "")
+        if area_lvl == self.state.area_level and area_id == self.state.area_id:
+            return False
+        self.state.area_level = area_lvl
+        self.state.area_id = area_id
+        self.state.last_event_at = ts
+        return True
+
+    def _apply_event(self, ev: dict[str, object]) -> bool:
         changed = False
-        etype = ev["event"]
-        ts = ev.get("timestamp") or ""
-
+        etype = ev.get("event")
+        ts = str(ev.get("timestamp") or "")
         if etype == "area_generated":
-            area_lvl = ev.get("area_level")
-            area_id = ev.get("area_id") or ""
-            if area_lvl != self.state.area_level or area_id != self.state.area_id:
-                self.state.area_level = area_lvl
-                self.state.area_id = area_id
-                self.state.last_event_at = ts
-                changed = True
-
+            changed = self._apply_area_generated(ev, ts)
         elif etype == "zone_entered":
-            zone = ev["zone"]
-            if zone != self.state.zone or ts != self.state.last_event_at:
-                self.state.zone = zone
-                self.state.last_event_at = ts
-                entry = {
-                    "zone": zone,
-                    "area_level": self.state.area_level,
-                    "timestamp": ts,
-                }
-                if not self.state.recent_zones or self.state.recent_zones[0]["zone"] != zone:
-                    self.state.recent_zones = [entry, *self.state.recent_zones[:4]]
-                else:
-                    self.state.recent_zones[0] = entry
-                changed = True
-
+            changed = self._apply_zone_entered(str(ev.get("zone") or ""), ts)
         elif etype == "level_up":
-            self.state.character_name = ev["character_name"]
-            self.state.character_class = ev["character_class"]
-            self.state.character_level = ev["character_level"]
+            raw_lvl = ev.get("character_level")
+            self.state.character_name = str(ev.get("character_name") or "")
+            self.state.character_class = str(ev.get("character_class") or "")
+            self.state.character_level = raw_lvl if isinstance(raw_lvl, int) else None
             self.state.last_event_at = ts
             changed = True
-
         if changed:
             self.state.updated_at = time.time()
         return changed
 
-    def poll(self) -> tuple[bool, dict[str, Any]]:
-        """Read any newly appended lines from Client.txt. Returns (changed, state_dict)."""
+    def _ensure_resolved_path(self) -> tuple[Path | None, bool]:
+        if self._resolved_path is not None and self._resolved_path.is_file():
+            return self._resolved_path, False
         now = time.time()
-        if self._resolved_path is None or not self._resolved_path.is_file():
-            # Avoid hammering the filesystem every second if PoE 2 isn't installed yet
-            if self._initialized and (now - self._last_redetect) < 15.0:
-                return False, self.state.to_dict()
-            self._last_redetect = now
-            self._resolved_path = detect_client_txt_path(self._configured_path)
-            if self._resolved_path is None:
-                self._initialized = True
-                was_found = self.state.found
-                self.state.found = False
-                self.state.log_path = self._configured_path
-                return was_found, self.state.to_dict()
-            self._offset = 0
-            self._initialized = False
+        if self._initialized and (now - self._last_redetect) < 15.0:
+            return None, False
+        self._last_redetect = now
+        self._resolved_path = detect_client_txt_path(self._configured_path)
+        if self._resolved_path is None:
+            self._initialized = True
+            was_found = self.state.found
+            self.state.found = False
+            self.state.log_path = self._configured_path
+            return None, was_found
+        self._offset = 0
+        self._initialized = False
+        return self._resolved_path, False
 
-        path = self._resolved_path
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return False, self.state.to_dict()
-
-        changed = False
-        if not self.state.found or self.state.log_path != str(path):
-            self.state.found = True
-            self.state.log_path = str(path)
-            changed = True
-
-        jumped_mid_file = False
+    def _prepare_offset(self, size: int) -> bool:
         if not self._initialized:
             start = max(0, size - INITIAL_TAIL_BYTES)
-            jumped_mid_file = start > 0
             self._offset = start
             self._initialized = True
-        elif size < self._offset:
-            # File was truncated / rotated
+            return start > 0
+        if size < self._offset:
             self._offset = 0
+        return False
 
-        if size == self._offset:
-            return changed, self.state.to_dict()
-
+    def _read_complete_lines(self, path: Path, jumped_mid_file: bool) -> list[str] | None:
         try:
             with path.open("rb") as fh:
                 fh.seek(self._offset)
                 chunk = fh.read()
         except OSError:
-            return changed, self.state.to_dict()
-
-        # PoE may be mid-way through writing the last line: consume only complete lines and pick the rest up
-        # on the next poll, so a zone/level line is never split in two and lost.
+            return None
         last_newline = chunk.rfind(b"\n")
         if last_newline < 0:
-            return changed, self.state.to_dict()
-        chunk = chunk[: last_newline + 1]
-        self._offset += len(chunk)
+            return None
+        complete = chunk[: last_newline + 1]
+        self._offset += len(complete)
+        lines = complete.decode("utf-8", errors="ignore").splitlines()
+        return lines[1:] if (jumped_mid_file and lines) else lines
 
-        text = chunk.decode("utf-8", errors="ignore")
-        # Only drop the first potentially partial line when initial seek jumped into the middle of a large file
-        lines = text.splitlines()
-        if jumped_mid_file and lines:
-            lines = lines[1:]
-
+    def _apply_lines(self, lines: list[str]) -> bool:
+        any_changed = False
         for line in lines:
             ev = parse_client_log_line(line)
             if ev and self._apply_event(ev):
-                changed = True
+                any_changed = True
+        return any_changed
 
+    def poll(self) -> tuple[bool, dict[str, object]]:
+        """Read any newly appended lines from Client.txt. Returns (changed, state_dict)."""
+        path, lost_found = self._ensure_resolved_path()
+        if path is None:
+            return lost_found, self.state.to_dict()
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False, self.state.to_dict()
+
+        changed = not self.state.found or self.state.log_path != str(path)
+        self.state.found = True
+        self.state.log_path = str(path)
+
+        jumped_mid_file = self._prepare_offset(size)
+        if size == self._offset:
+            return changed, self.state.to_dict()
+
+        lines = self._read_complete_lines(path, jumped_mid_file)
+        if lines is not None and self._apply_lines(lines):
+            changed = True
         return changed, self.state.to_dict()

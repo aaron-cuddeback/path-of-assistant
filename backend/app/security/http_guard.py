@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import secrets
 from pathlib import Path
@@ -12,6 +13,8 @@ from urllib.parse import SplitResult, urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_TOKEN_FILE = REPO_ROOT / "backend" / "data" / "server_token"
@@ -59,8 +62,8 @@ def write_server_token() -> str:
         os.close(fd)
     try:
         os.chmod(str(tmp), 0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("chmod 0600 skipped on %s: %s", tmp, exc)
     os.replace(str(tmp), str(tf))
     return tok
 
@@ -73,8 +76,8 @@ def cleanup_server_token(expected_token: str | None = None) -> None:
             current = tf.read_text(encoding="utf-8").strip()
             if expected_token is None or current == expected_token:
                 tf.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Could not remove token file %s during cleanup: %s", tf, exc)
     if expected_token is None or _cached_token == expected_token:
         _cached_token = None
 

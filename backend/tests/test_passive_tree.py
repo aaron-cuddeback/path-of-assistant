@@ -63,15 +63,23 @@ def test_class_options_preserve_graph_and_isolate_search_results():
     assert any(n["name"] == "Weak Points" for n in nearby)
 
 
+def _assert_resolved_option_fields(resolved: dict, option: dict, nid: str) -> None:
+    assert resolved["id"] == nid
+    for field in ("name", "stats", "ascendancyName"):
+        if field in option:
+            assert resolved[field] == option[field]
+
+
 def test_all_switchable_options_use_the_original_graph_id():
     tree = get_passive_tree()
-    for nid, node in tree.nodes.items():
-        for character, option in node.get("options", {}).items():
-            resolved = tree.for_character(character).nodes[nid]
-            assert resolved["id"] == nid
-            for field in ("name", "stats", "ascendancyName"):
-                if field in option:
-                    assert resolved[field] == option[field]
+    option_pairs = [
+        (nid, character, option)
+        for nid, node in tree.nodes.items()
+        for character, option in node.get("options", {}).items()
+    ]
+    assert len(option_pairs) > 0
+    for nid, character, option in option_pairs:
+        _assert_resolved_option_fields(tree.for_character(character).nodes[nid], option, nid)
 
 
 def test_abyssal_lich_override_is_isolated_from_lich():
@@ -85,6 +93,7 @@ def test_abyssal_lich_override_is_isolated_from_lich():
 
 def test_layout_switches_between_classes():
     import asyncio
+
     from app.main import passive_tree_layout_endpoint
 
     for character, nid, name in (
@@ -205,6 +214,7 @@ def test_passive_plan_block_and_auto_memory_carry_class_and_ascendancy_fallback(
 
 def test_mobalytics_parser_resolves_class_variant_passives():
     import json
+
     from app.mobalytics_parser import _resolve_passive_nodes, parse_mobalytics_html
 
     tree_data = {"mainTree": {"selectedSlugs": ["node-13829"]}}

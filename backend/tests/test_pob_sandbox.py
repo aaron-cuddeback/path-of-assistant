@@ -127,17 +127,22 @@ def test_pob_sandbox_blocks_network_sets_nnp_rlimits_and_minimal_env(monkeypatch
 
 
 def test_linux_fs_isolation_masks_home_and_enforces_ro_binds():
+    import shutil
+
     from app.security import pob_sandbox
 
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux mount namespace FS isolation test")
     home = Path.home().resolve()
-    canary = home / f".poa_fs_canary_{os.getpid()}"
-    ro_dir = home / f".poa_fs_ro_{os.getpid()}"
-    rw_dir = home / f".poa_fs_rw_{os.getpid()}"
+    probe_root = home / f".poa_fs_probe_{os.getpid()}"
+    canary = probe_root / "canary.txt"
+    ro_dir = probe_root / "ro"
+    rw_dir = probe_root / "rw"
+    masked_data_dir = probe_root / "data"
+    ro_dir.mkdir(parents=True, exist_ok=True)
+    rw_dir.mkdir(parents=True, exist_ok=True)
+    masked_data_dir.mkdir(parents=True, exist_ok=True)
     canary.write_text("secret", encoding="utf-8")
-    ro_dir.mkdir(exist_ok=True)
-    rw_dir.mkdir(exist_ok=True)
     (ro_dir / "ok.txt").write_text("readable", encoding="utf-8")
     probe = (
         "import errno, json, os, socket, sys\n"
@@ -179,7 +184,7 @@ def test_linux_fs_isolation_masks_home_and_enforces_ro_binds():
                 str(canary),
                 str(ro_dir),
                 str(rw_dir),
-                str(REPO / "backend" / "data"),
+                str(masked_data_dir),
             ],
         )
         proc = subprocess.run(
@@ -202,12 +207,7 @@ def test_linux_fs_isolation_masks_home_and_enforces_ro_binds():
         assert info["net_errno"] in (errno.ENETUNREACH, errno.EACCES, errno.EPERM)
         assert info["env"] == ["LANG", "PATH"]
     finally:
-        canary.unlink(missing_ok=True)
-        for d in (ro_dir, rw_dir):
-            if d.exists():
-                for f in d.iterdir():
-                    f.unlink(missing_ok=True)
-                d.rmdir()
+        shutil.rmtree(probe_root, ignore_errors=True)
 
 
 def test_windows_job_object_suspended_assign_and_resume():
@@ -446,7 +446,7 @@ def test_idle_worker_crash_cleans_prior_user_dir_and_job_handle_before_restart(m
         user_dir_1 = created_dirs[0]
         assert user_dir_1.exists()
 
-        setattr(procs[0], "_alive", False)
+        procs[0]._alive = False
         r2 = eng.compare_item("<PathOfBuilding2/>", SAMPLE_RING)
         assert r2 is not None and r2.get("ok") is True
         assert not user_dir_1.exists(), "prior user_dir leaked after idle worker crash"

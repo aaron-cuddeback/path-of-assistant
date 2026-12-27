@@ -122,97 +122,114 @@ def validate_gemini_model(model: str, default: str = "gemini-3.5-flash") -> str:
     return candidate
 
 
-def _convert_schema(schema: object) -> dict[str, object]:
-    """Convert MCP JSON Schema fragments into Gemini Schema syntax."""
-    schema_dict = _as_str_dict(schema)
-    if not schema_dict:
-        return {"type": "STRING"}
+_GEMINI_TYPE_MAP: dict[str, str] = {
+    "string": "STRING",
+    "integer": "INTEGER",
+    "number": "NUMBER",
+    "boolean": "BOOLEAN",
+    "array": "ARRAY",
+    "object": "OBJECT",
+}
+_IMAGE_MIME_BY_EXT: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
+
+def _resolve_any_of_branch(schema_dict: dict[str, object]) -> dict[str, object] | None:
     any_of = _as_obj_list(schema_dict.get("anyOf"))
-    if any_of:
-        non_null = [b for b in (_as_str_dict(item) for item in any_of) if b and b.get("type") != "null"]
-        if non_null:
-            merged = dict(non_null[0])
-            if "description" in schema_dict and "description" not in merged:
-                merged["description"] = schema_dict["description"]
-            return _convert_schema(merged)
-        return {"type": "STRING"}
+    if not any_of:
+        return None
+    non_null = [b for b in (_as_str_dict(item) for item in any_of) if b and b.get("type") != "null"]
+    if not non_null:
+        return {}
+    merged = dict(non_null[0])
+    if "description" in schema_dict and "description" not in merged:
+        merged["description"] = schema_dict["description"]
+    return merged
 
+
+def _resolve_gemini_type(schema_dict: dict[str, object]) -> str:
     raw_type = schema_dict.get("type")
+    type_list = _as_obj_list(raw_type)
     if isinstance(raw_type, list):
-        non_null_types = [t for t in _as_obj_list(schema_dict.get("type")) if t != "null"]
-        raw_type = non_null_types[0] if non_null_types else "string"
+        raw_type = next((t for t in type_list if t != "null"), "string")
+    return _GEMINI_TYPE_MAP.get(str(raw_type or "string").lower(), "STRING")
 
-    type_map = {
-        "string": "STRING",
-        "integer": "INTEGER",
-        "number": "NUMBER",
-        "boolean": "BOOLEAN",
-        "array": "ARRAY",
-        "object": "OBJECT",
-    }
-    g_type = type_map.get(str(raw_type or "string").lower(), "STRING")
-    out: dict[str, object] = {"type": g_type}
 
+def _populate_object_schema(schema_dict: dict[str, object], out: dict[str, object]) -> None:
+    props_in = _as_str_dict(schema_dict.get("properties"))
+    if not props_in:
+        return
+    converted_props: dict[str, object] = {k: _convert_schema(v) for k, v in props_in.items()}
+    out["properties"] = converted_props
+    req = _as_obj_list(schema_dict.get("required"))
+    valid_req = [str(r) for r in req if str(r) in converted_props]
+    if valid_req:
+        out["required"] = valid_req
+
+
+def _apply_common_schema_metadata(schema_dict: dict[str, object], out: dict[str, object]) -> None:
     desc = schema_dict.get("description")
     if isinstance(desc, str) and desc:
         out["description"] = desc
     enum_vals = _as_obj_list(schema_dict.get("enum"))
     if enum_vals:
         out["enum"] = [str(v) for v in enum_vals]
+
+
+def _convert_schema(schema: object) -> dict[str, object]:
+    """Convert MCP JSON Schema fragments into Gemini Schema syntax."""
+    schema_dict = _as_str_dict(schema)
+    if not schema_dict:
+        return {"type": "STRING"}
+
+    any_of_branch = _resolve_any_of_branch(schema_dict)
+    if any_of_branch is not None:
+        return _convert_schema(any_of_branch) if any_of_branch else {"type": "STRING"}
+
+    g_type = _resolve_gemini_type(schema_dict)
+    out: dict[str, object] = {"type": g_type}
+    _apply_common_schema_metadata(schema_dict, out)
     if g_type == "ARRAY":
         out["items"] = _convert_schema(schema_dict.get("items") or {"type": "string"})
-    if g_type == "OBJECT":
-        props_in = _as_str_dict(schema_dict.get("properties"))
-        if props_in:
-            converted_props: dict[str, object] = {k: _convert_schema(v) for k, v in props_in.items()}
-            out["properties"] = converted_props
-            req = _as_obj_list(schema_dict.get("required"))
-            valid_req = [str(r) for r in req if str(r) in converted_props]
-            if valid_req:
-                out["required"] = valid_req
+    elif g_type == "OBJECT":
+        _populate_object_schema(schema_dict, out)
     return out
 
 
 def mcp_tools_to_gemini_declarations(tools: Sequence[mcp_types.Tool]) -> list[dict[str, object]]:
     """Build Gemini functionDeclarations exclusively from discovered MCP tools."""
-    declarations: list[dict[str, object]] = []
-    for tool in tools:
-        declarations.append(
-            {
-                "name": tool.name,
-                "description": (tool.description or "")[:1024],
-                "parameters": _convert_schema(tool.input_schema),
-            }
-        )
-    return declarations
+    return [
+        {
+            "name": tool.name,
+            "description": (tool.description or "")[:1024],
+            "parameters": _convert_schema(tool.input_schema),
+        }
+        for tool in tools
+    ]
+
+
+def _encode_one_image_part(raw_path: str) -> dict[str, object] | None:
+    path = Path(raw_path)
+    mime = _IMAGE_MIME_BY_EXT.get(path.suffix.lower())
+    if not mime or not path.is_file():
+        return None
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"inline_data": {"mime_type": mime, "data": encoded}}
 
 
 def _extract_image_parts(image_paths: Sequence[str] | None) -> list[dict[str, object]]:
-    parts: list[dict[str, object]] = []
-    mime_by_ext = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".gif": "image/gif",
-    }
-    for raw_path in image_paths or ():
-        path = Path(raw_path)
-        if not path.is_file():
-            continue
-        mime = mime_by_ext.get(path.suffix.lower())
-        if not mime:
-            continue
-        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(path.read_bytes()).decode("ascii")}})
-    return parts
+    if not image_paths:
+        return []
+    return [part for part in map(_encode_one_image_part, image_paths) if part is not None]
 
 
 def _extract_tool_text(result: mcp_types.CallToolResult) -> str:
-    chunks: list[str] = []
-    for item in result.content:
-        if isinstance(item, mcp_types.TextContent):
-            chunks.append(item.text)
+    chunks = [item.text for item in result.content if isinstance(item, mcp_types.TextContent)]
     if not chunks:
         chunks.append(json.dumps(result.model_dump(mode="json"), ensure_ascii=False))
     joined = "\n".join(chunks).strip()
@@ -255,6 +272,132 @@ async def _post_gemini(
     return _as_str_dict(resp.json())
 
 
+def _build_turn_request_body(
+    contents: list[dict[str, object]],
+    declarations: list[dict[str, object]],
+    system_instruction: str | None,
+) -> dict[str, object]:
+    body: dict[str, object] = {
+        "contents": contents,
+        "tools": [{"functionDeclarations": declarations}] if declarations else [],
+    }
+    if system_instruction:
+        body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    return body
+
+
+def _parse_first_candidate_parts(data: dict[str, object]) -> list[dict[str, object]] | None:
+    candidates = _as_obj_list(data.get("candidates"))
+    if not candidates:
+        return None
+    first_candidate = _as_str_dict(candidates[0])
+    content_obj = _as_str_dict(first_candidate.get("content"))
+    raw_parts = _as_obj_list(content_obj.get("parts"))
+    return [part_dict for p in raw_parts if (part_dict := _as_str_dict(p))]
+
+
+def _joined_text_from_parts(parts_dicts: Sequence[dict[str, object]]) -> str:
+    return "".join(
+        text_val
+        for text_val in (p.get("text") for p in parts_dicts)
+        if isinstance(text_val, str) and text_val
+    ).strip()
+
+
+def _parse_tool_output_json(result_text: str) -> dict[str, object]:
+    try:
+        parsed: object = json.loads(result_text)
+    except ValueError:
+        return {"result": result_text}
+    parsed_dict = _as_str_dict(parsed)
+    return parsed_dict if parsed_dict else {"result": parsed}
+
+
+async def _call_allowed_mcp_tool(
+    session: ClientSession,
+    tool_name: str,
+    tool_args: dict[str, object],
+) -> dict[str, object]:
+    try:
+        result = await session.call_tool(tool_name, tool_args)
+        return _parse_tool_output_json(_extract_tool_text(result))
+    except _TURN_ERRORS as exc:
+        return {"error": str(exc)[:300]}
+
+
+async def _execute_tool_calls(
+    session: ClientSession,
+    func_calls: Sequence[dict[str, object]],
+    allowed_names: set[str],
+) -> AsyncGenerator[tuple[dict[str, object] | None, dict[str, object] | None], None]:
+    for fc in func_calls:
+        t_name = str(fc.get("name") or "")
+        t_args = _as_str_dict(fc.get("args"))
+        if t_name not in allowed_names:
+            err_resp = {"error": f"Tool '{t_name}' is not in the MCP allowlist."}
+            yield None, {"functionResponse": {"name": t_name, "response": err_resp}}
+            continue
+        yield {"type": "status", "tool": t_name, "label": f"Calling {t_name}..."}, None
+        payload_out = await _call_allowed_mcp_tool(session, t_name, t_args)
+        yield None, {"functionResponse": {"name": t_name, "response": payload_out}}
+
+
+async def _run_mcp_rounds(
+    session: ClientSession,
+    client: httpx.AsyncClient,
+    model_and_key: tuple[str, str],
+    contents: list[dict[str, object]],
+    system_instruction: str | None,
+) -> AsyncGenerator[dict[str, object], None]:
+    safe_model, api_key = model_and_key
+    await session.initialize()
+    mcp_tools = list((await session.list_tools()).tools)
+    allowed_names = {t.name for t in mcp_tools}
+    declarations = mcp_tools_to_gemini_declarations(mcp_tools)
+    usage_total: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+    streamed_any = False
+
+    for _round in range(MAX_TOOL_ROUNDS):
+        body = _build_turn_request_body(contents, declarations, system_instruction)
+        data = await _post_gemini(client, safe_model, api_key, body)
+        _add_usage(usage_total, _extract_usage(data))
+
+        parts_dicts = _parse_first_candidate_parts(data)
+        if parts_dicts is None:
+            yield {"type": "_turn_error", "message": "Gemini returned no candidates.", "streamed_any_delta": streamed_any}
+            return
+        contents.append({"role": "model", "parts": parts_dicts})
+
+        func_calls = [_as_str_dict(p.get("functionCall")) for p in parts_dicts if "functionCall" in p]
+        if not func_calls:
+            full_text = _joined_text_from_parts(parts_dicts)
+            if full_text:
+                streamed_any = True
+                yield {"type": "token", "text": full_text}
+            yield {
+                "type": "_turn_result",
+                "conversation_id": "",
+                "response": full_text,
+                "usage": usage_total,
+                "streamed_any_delta": streamed_any,
+            }
+            return
+
+        response_parts: list[dict[str, object]] = []
+        async for status_ev, resp_part in _execute_tool_calls(session, func_calls, allowed_names):
+            if status_ev is not None:
+                yield status_ev
+            if resp_part is not None:
+                response_parts.append(resp_part)
+        contents.append({"role": "user", "parts": response_parts})
+
+    yield {
+        "type": "_turn_error",
+        "message": f"Exceeded maximum MCP tool rounds ({MAX_TOOL_ROUNDS}).",
+        "streamed_any_delta": streamed_any,
+    }
+
+
 async def stream_gemini_mcp_turn(
     model: str,
     prompt: str,
@@ -280,133 +423,36 @@ async def stream_gemini_mcp_turn(
         yield {"type": "_turn_error", "message": str(exc), "streamed_any_delta": False}
         return
 
-    server_script = mcp_server_path or MCP_SERVER_PATH
     params = StdioServerParameters(
         command=sys.executable,
-        args=[str(server_script)],
+        args=[str(mcp_server_path or MCP_SERVER_PATH)],
         cwd=str(BACKEND_DIR),
         env=scrub_env(),
     )
-
-    usage_total: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+    user_parts: list[dict[str, object]] = [{"text": prompt}, *_extract_image_parts(image_paths)]
+    contents: list[dict[str, object]] = [{"role": "user", "parts": user_parts}]
     streamed_any = False
 
     try:
-        async with stdio_client(params) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                try:
-                    await session.initialize()
-                    tool_listing = await session.list_tools()
-                    mcp_tools = list(tool_listing.tools)
-                    allowed_names = {t.name for t in mcp_tools}
-                    declarations = mcp_tools_to_gemini_declarations(mcp_tools)
-
-                    user_parts: list[dict[str, object]] = [{"text": prompt}]
-                    user_parts.extend(_extract_image_parts(image_paths))
-                    contents: list[dict[str, object]] = [{"role": "user", "parts": user_parts}]
-
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client:
-                        for _round in range(MAX_TOOL_ROUNDS):
-                            body: dict[str, object] = {
-                                "contents": contents,
-                                "tools": [{"functionDeclarations": declarations}] if declarations else [],
-                            }
-                            if system_instruction:
-                                body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-
-                            data = await _post_gemini(client, safe_model, api_key, body)
-                            _add_usage(usage_total, _extract_usage(data))
-
-                            candidates = _as_obj_list(data.get("candidates"))
-                            if not candidates:
-                                yield {
-                                    "type": "_turn_error",
-                                    "message": "Gemini returned no candidates.",
-                                    "streamed_any_delta": streamed_any,
-                                }
-                                return
-                            first_candidate = _as_str_dict(candidates[0])
-                            content_obj = _as_str_dict(first_candidate.get("content"))
-                            raw_parts = _as_obj_list(content_obj.get("parts"))
-                            parts_dicts = [_as_str_dict(p) for p in raw_parts if _as_str_dict(p)]
-                            contents.append({"role": "model", "parts": parts_dicts})
-
-                            func_calls = [
-                                _as_str_dict(p.get("functionCall"))
-                                for p in parts_dicts
-                                if "functionCall" in p
-                            ]
-                            text_chunks = [
-                                text_val
-                                for text_val in (p.get("text") for p in parts_dicts)
-                                if isinstance(text_val, str) and text_val
-                            ]
-
-                            if not func_calls:
-                                full_text = "".join(text_chunks).strip()
-                                if full_text:
-                                    streamed_any = True
-                                    yield {"type": "token", "text": full_text}
-                                yield {
-                                    "type": "_turn_result",
-                                    "conversation_id": "",
-                                    "response": full_text,
-                                    "usage": usage_total,
-                                    "streamed_any_delta": streamed_any,
-                                }
-                                return
-
-                            response_parts: list[dict[str, object]] = []
-                            for fc in func_calls:
-                                t_name = str(fc.get("name") or "")
-                                t_args = _as_str_dict(fc.get("args"))
-                                if t_name not in allowed_names:
-                                    response_parts.append(
-                                        {
-                                            "functionResponse": {
-                                                "name": t_name,
-                                                "response": {"error": f"Tool '{t_name}' is not in the MCP allowlist."},
-                                            }
-                                        }
-                                    )
-                                    continue
-                                yield {"type": "status", "tool": t_name, "label": f"Calling {t_name}..."}
-                                try:
-                                    result = await session.call_tool(t_name, t_args)
-                                    result_text = _extract_tool_text(result)
-                                    payload_out: dict[str, object]
-                                    try:
-                                        parsed: object = json.loads(result_text)
-                                        parsed_dict = _as_str_dict(parsed)
-                                        payload_out = parsed_dict if parsed_dict else {"result": parsed}
-                                    except ValueError:
-                                        payload_out = {"result": result_text}
-                                except _TURN_ERRORS as exc:
-                                    payload_out = {"error": str(exc)[:300]}
-                                response_parts.append(
-                                    {"functionResponse": {"name": t_name, "response": payload_out}}
-                                )
-                            contents.append({"role": "user", "parts": response_parts})
-
-                        yield {
-                            "type": "_turn_error",
-                            "message": f"Exceeded maximum MCP tool rounds ({MAX_TOOL_ROUNDS}).",
-                            "streamed_any_delta": streamed_any,
-                        }
-                except _TURN_ERRORS as exc:
-                    logger.warning("Gemini MCP turn failed: %s", exc)
-                    yield {
-                        "type": "_turn_error",
-                        "message": str(exc)[:400],
-                        "streamed_any_delta": streamed_any,
-                    }
+        async with (
+            stdio_client(params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+            httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client,
+        ):
+            async for ev in _run_mcp_rounds(session, client, (safe_model, api_key), contents, system_instruction):
+                if ev.get("type") == "token":
+                    streamed_any = True
+                yield ev
     except _TURN_ERRORS as exc:
         logger.warning("Gemini MCP turn failed: %s", exc)
-        yield {
-            "type": "_turn_error",
-            "message": str(exc)[:400],
-            "streamed_any_delta": streamed_any,
-        }
+        yield {"type": "_turn_error", "message": str(exc)[:400], "streamed_any_delta": streamed_any}
+
+
+def _select_oneshot_model(explicit_model: str | None) -> str:
+    if explicit_model:
+        return explicit_model
+    settings = get_settings()
+    return settings.selected_models.get("gemini") or settings.gemini_fast_model
 
 
 async def oneshot_gemini_text(prompt: str, timeout_seconds: int = 60, model: str | None = None) -> str | None:
@@ -414,8 +460,7 @@ async def oneshot_gemini_text(prompt: str, timeout_seconds: int = 60, model: str
     api_key = resolve_gemini_api_key()
     if not api_key:
         return None
-    settings = get_settings()
-    chosen = model or settings.selected_models.get("gemini") or settings.gemini_fast_model
+    chosen = _select_oneshot_model(model)
     try:
         safe_model = validate_gemini_model(chosen, default="gemini-3.5-flash-lite")
         async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client:
@@ -428,15 +473,7 @@ async def oneshot_gemini_text(prompt: str, timeout_seconds: int = 60, model: str
     except _TURN_ERRORS as exc:
         logger.warning("Gemini one-shot failed: %s", exc)
         return None
-    candidates = _as_obj_list(data.get("candidates"))
-    if not candidates:
+    parts_dicts = _parse_first_candidate_parts(data)
+    if not parts_dicts:
         return None
-    first_candidate = _as_str_dict(candidates[0])
-    content_obj = _as_str_dict(first_candidate.get("content"))
-    parts = _as_obj_list(content_obj.get("parts"))
-    text = "".join(
-        str(part_dict.get("text") or "")
-        for part_dict in (_as_str_dict(p) for p in parts)
-        if part_dict
-    ).strip()
-    return text or None
+    return _joined_text_from_parts(parts_dicts) or None

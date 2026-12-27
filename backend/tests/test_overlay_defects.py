@@ -11,7 +11,12 @@ from app.item_compare import compare_item_against_build
 from app.pob_engine import pob_safe_item_text
 from tests.test_item_parser import ARMOUR_ADVANCED, ARMOUR_PLAIN, RING_ADVANCED, RING_PLAIN, SPEAR_ADVANCED, SPEAR_PLAIN
 from tests.test_overlay import SAMPLE_BOW_NEW, SAMPLE_RING_NEW, _mock_loaded_build
-from tests.test_overlay_equip import _build_of, _compare, _equip, _items, _tool, env  # noqa: F401 - env is a fixture
+from tests.test_overlay_equip import _build_of, _compare, _equip, _items, _tool, build_overlay_test_env
+
+
+@pytest.fixture(name="env")
+def _overlay_env_fixture(monkeypatch, tmp_path: Path):
+    yield from build_overlay_test_env(monkeypatch, tmp_path)
 
 TURKISH_RING = """Eşya Sınıfı: Yüzük
 Nadirlik: Nadir
@@ -63,7 +68,7 @@ def test_advanced_copy_gives_the_same_verdict_and_summary():
     "Ali: selam\nVeli: naber\n--------\nAli: 5 dk sonra gelirim\n--------\nok",
     "# Heading\nNote: text\n--------\n| a | b |\n--------\ndone",
 ])
-def test_text_that_is_not_an_item_is_refused_before_any_translation_or_pob2_call(env, monkeypatch, junk):  # noqa: F811
+def test_text_that_is_not_an_item_is_refused_before_any_translation_or_pob2_call(env, monkeypatch, junk):
     sid = env.new_session()["id"]
 
     def _never(*_a, **_k):
@@ -90,7 +95,7 @@ def test_text_that_is_not_an_item_is_refused_before_any_translation_or_pob2_call
     assert out["ok"] is False and out["error"] == "not_an_item" and env.engine.equips == []
 
 
-def test_real_items_of_any_kind_are_still_compared(env):  # noqa: F811
+def test_real_items_of_any_kind_are_still_compared(env):
     sid = env.new_session()["id"]
     assert _compare(env, sid, TURKISH_RING)["candidate"]["name"] == "Engerek Halkası"
     unidentified = "Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\nItem Level: 80\n--------\nUnidentified\n"
@@ -100,7 +105,7 @@ def test_real_items_of_any_kind_are_still_compared(env):  # noqa: F811
 
 
 # -- 4. Turkish names -----------------------------------------------------------------------------
-def test_equipped_turkish_item_keeps_its_name_everywhere(env, monkeypatch):  # noqa: F811
+def test_equipped_turkish_item_keeps_its_name_everywhere(env, monkeypatch):
     """PoB2 gets an ASCII name (it would store 'Halkas??'); the build shows the player's own spelling."""
     fake_equip = env.engine.equip_item
     # The real PobEngine.equip_item folds the name before PoB2 sees it; the fake engine replaces that method
@@ -186,7 +191,7 @@ def test_summary_life_and_resistances_come_from_pob2_when_it_calculated_them():
 
 
 # -- 7. session, slot and header checks ---------------------------------------------------------------
-def test_unknown_session_is_a_404_for_compare_but_state_stays_lenient(env):  # noqa: F811
+def test_unknown_session_is_a_404_for_compare_but_state_stays_lenient(env):
     sid = env.new_session()["id"]
     r = env.client.post("/api/overlay/compare-item", json={"raw_text": SAMPLE_RING_NEW, "session_id": "no-such-session"})
     assert r.status_code == 404 and "session does not exist" in r.json()["detail"]
@@ -198,7 +203,7 @@ def test_unknown_session_is_a_404_for_compare_but_state_stays_lenient(env):  # n
     assert state.status_code == 200 and state.json()["active_session"]["id"] == sid
 
 
-def test_slot_override_the_item_cannot_go_into_is_refused(env):  # noqa: F811
+def test_slot_override_the_item_cannot_go_into_is_refused(env):
     sid = env.new_session({"Helmet": "Old Helm", "Ring 1": "Old Ring A", "Ring 2": "Old Ring B"})["id"]
     r = env.client.post(
         "/api/overlay/compare-item", json={"raw_text": SAMPLE_RING_NEW, "session_id": sid, "slot_override": "helmet"}
@@ -208,7 +213,7 @@ def test_slot_override_the_item_cannot_go_into_is_refused(env):  # noqa: F811
     assert _compare(env, sid, SAMPLE_RING_NEW, slot_override="rightRing")["matched_slot"] == "rightRing"
 
 
-def test_compare_accepts_the_same_slot_names_as_equip(env):  # noqa: F811
+def test_compare_accepts_the_same_slot_names_as_equip(env):
     from app.item_compare import SLOT_LABELS, normalise_slot
     from app.pob_parser import POB_SLOT_MAP
 

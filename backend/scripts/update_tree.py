@@ -12,8 +12,8 @@ import json
 import math
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import httpx
 
@@ -23,6 +23,12 @@ RAW_URL_TEMPLATE = (
     "src/TreeData/{version}/tree.lua"
 )
 OUT_PATH = Path(__file__).resolve().parent.parent / "data" / "tree.json"
+
+_LUA_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_DEFAULT_ORBIT_RADII = [0, 82, 162, 335, 493, 662, 846, 251, 1080, 1322]
+_DEFAULT_SKILLS_PER_ORBIT = [1, 12, 24, 24, 72, 72, 72, 24, 72, 144]
+
+type LuaValue = dict[str, "LuaValue"] | list["LuaValue"] | str | int | float | bool | None
 
 
 class LuaTableParser:
@@ -44,13 +50,13 @@ class LuaTableParser:
             else:
                 break
 
-    def parse(self) -> Any:
+    def parse(self) -> LuaValue:
         self._skip_ws()
         if self.src.startswith("return", self.pos):
             self.pos += 6
         return self._parse_value()
 
-    def _parse_value(self) -> Any:
+    def _parse_value(self) -> LuaValue:
         self._skip_ws()
         ch = self.src[self.pos]
         if ch == "{":
@@ -59,27 +65,22 @@ class LuaTableParser:
             return self._parse_string()
         if ch == "-" or ch.isdigit():
             return self._parse_number()
-        if self.src.startswith("true", self.pos):
-            self.pos += 4
-            return True
-        if self.src.startswith("false", self.pos):
-            self.pos += 5
-            return False
-        if self.src.startswith("nil", self.pos):
-            self.pos += 3
-            return None
-        raise ValueError(f"Unexpected token at pos {self.pos}: {self.src[self.pos:self.pos+30]!r}")
+        for literal, length, result in (("true", 4, True), ("false", 5, False), ("nil", 3, None)):
+            if self.src.startswith(literal, self.pos):
+                self.pos += length
+                return result
+        raise ValueError(f"Unexpected token at pos {self.pos}: {self.src[self.pos:self.pos + 30]!r}")
 
     def _parse_string(self) -> str:
         quote = self.src[self.pos]
         self.pos += 1
         out: list[str] = []
+        mapping = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'"}
         while self.pos < self.n:
             ch = self.src[self.pos]
             if ch == "\\":
                 self.pos += 1
                 esc = self.src[self.pos]
-                mapping = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'"}
                 out.append(mapping.get(esc, esc))
                 self.pos += 1
             elif ch == quote:
@@ -91,18 +92,12 @@ class LuaTableParser:
         raise ValueError("Unterminated string")
 
     def _parse_number(self) -> int | float:
-        start = self.pos
-        if self.src[self.pos] == "-":
-            self.pos += 1
-        is_float = False
-        while self.pos < self.n and (self.src[self.pos].isdigit() or self.src[self.pos] in ".eE+-"):
-            if self.src[self.pos] in ".eE":
-                is_float = True
-            if self.src[self.pos] in "+-" and self.src[self.pos - 1] not in "eE":
-                break
-            self.pos += 1
-        token = self.src[start : self.pos]
-        return float(token) if is_float else int(token)
+        match = _LUA_NUM_RE.match(self.src, self.pos)
+        if not match:
+            raise ValueError(f"Expected Lua number at pos {self.pos}")
+        self.pos = match.end()
+        token = match.group(0)
+        return float(token) if any(c in token for c in ".eE") else int(token)
 
     def _parse_ident(self) -> str:
         start = self.pos
@@ -110,11 +105,47 @@ class LuaTableParser:
             self.pos += 1
         return self.src[start : self.pos]
 
-    def _parse_table(self) -> dict[Any, Any] | list[Any]:
+    def _expect_char(self, expected: str) -> None:
+        self._skip_ws()
+        if self.pos >= self.n or self.src[self.pos] != expected:
+            raise ValueError(f"Expected {expected!r} at pos {self.pos}")
+        self.pos += 1
+
+    def _parse_bracket_entry(self, auto_idx: int) -> tuple[LuaValue, LuaValue, int, bool]:
+        self.pos += 1
+        key = self._parse_value()
+        self._expect_char("]")
+        self._expect_char("=")
+        val = self._parse_value()
+        if key == auto_idx:
+            return key, val, auto_idx + 1, False
+        return key, val, auto_idx, True
+
+    def _parse_ident_or_item(self, auto_idx: int) -> tuple[LuaValue, LuaValue, int, bool]:
+        saved = self.pos
+        ident = self._parse_ident()
+        self._skip_ws()
+        if ident and self.pos < self.n and self.src[self.pos] == "=":
+            self.pos += 1
+            return ident, self._parse_value(), auto_idx, True
+        self.pos = saved
+        return auto_idx, self._parse_value(), auto_idx + 1, False
+
+    def _parse_next_table_entry(self, auto_idx: int) -> tuple[LuaValue, LuaValue, int, bool]:
+        if self.src[self.pos] == "[":
+            return self._parse_bracket_entry(auto_idx)
+        return self._parse_ident_or_item(auto_idx)
+
+    def _skip_optional_comma(self) -> None:
+        self._skip_ws()
+        if self.pos < self.n and self.src[self.pos] in ",;":
+            self.pos += 1
+
+    def _parse_table(self) -> dict[str, LuaValue] | list[LuaValue]:
         self.pos += 1  # skip '{'
-        entries: list[tuple[Any, Any]] = []
+        entries: list[tuple[LuaValue, LuaValue]] = []
         auto_idx = 1
-        has_non_seq_key = False
+        is_dict = False
 
         while True:
             self._skip_ws()
@@ -123,48 +154,13 @@ class LuaTableParser:
             if self.src[self.pos] == "}":
                 self.pos += 1
                 break
+            key, val, auto_idx, non_seq = self._parse_next_table_entry(auto_idx)
+            if non_seq:
+                is_dict = True
+            entries.append((key, val))
+            self._skip_optional_comma()
 
-            if self.src[self.pos] == "[":
-                self.pos += 1
-                key = self._parse_value()
-                self._skip_ws()
-                if self.src[self.pos] != "]":
-                    raise ValueError(f"Expected ']' at pos {self.pos}")
-                self.pos += 1
-                self._skip_ws()
-                if self.src[self.pos] != "=":
-                    raise ValueError(f"Expected '=' at pos {self.pos}")
-                self.pos += 1
-                val = self._parse_value()
-                if key != auto_idx:
-                    has_non_seq_key = True
-                else:
-                    auto_idx += 1
-                entries.append((key, val))
-            else:
-                saved = self.pos
-                ident = self._parse_ident()
-                self._skip_ws()
-                if ident and self.pos < self.n and self.src[self.pos] == "=":
-                    self.pos += 1
-                    val = self._parse_value()
-                    has_non_seq_key = True
-                    entries.append((ident, val))
-                else:
-                    self.pos = saved
-                    val = self._parse_value()
-                    entries.append((auto_idx, val))
-                    auto_idx += 1
-
-            self._skip_ws()
-            if self.pos < self.n and self.src[self.pos] in ",;":
-                self.pos += 1
-
-        if not entries:
-            return []
-        if not has_non_seq_key:
-            return [v for _, v in entries]
-        return {str(k): v for k, v in entries}
+        return {str(k): v for k, v in entries} if is_dict else [v for _, v in entries]
 
 
 _STRAY_NEWLINE_RE = re.compile(r"^n(?=[A-Z])")
@@ -199,173 +195,237 @@ def _text_lines(stat: str) -> list[str]:
     return [line for line in stat.split("\n") if line.strip()]
 
 
-def merge_previous(tree: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+def _merge_single_option(
+    options: dict[str, dict[str, object]],
+    key: str,
+    old_option: dict[str, object],
+    node: Mapping[str, object],
+) -> None:
+    if key in options:
+        cur = options[key]
+        cur_stats = cur.get("stats")
+        old_stats = old_option.get("stats")
+        if isinstance(cur_stats, list):
+            old_list = [str(s) for s in old_stats] if isinstance(old_stats, list) else []
+            cur["stats"] = _regroup([str(s) for s in cur_stats], old_list)
+    elif "id" in old_option:
+        # The default class now has the node's own text
+        options[key] = {**old_option, "name": node["name"], "stats": node["stats"]}
+
+
+def _merge_one_node_from_previous(node: dict[str, object], old: Mapping[str, object]) -> None:
+    old_stats_raw = old.get("stats")
+    old_stats = [str(s) for s in old_stats_raw] if isinstance(old_stats_raw, list) else []
+    cur_stats_raw = node.get("stats")
+    cur_stats = [str(s) for s in cur_stats_raw] if isinstance(cur_stats_raw, list) else []
+    node["stats"] = _regroup(cur_stats, old_stats)
+
+    raw_old_opts = old.get("options")
+    if not isinstance(raw_old_opts, dict) or not raw_old_opts:
+        return
+    options = node.setdefault("options", {})
+    if not isinstance(options, dict):
+        return
+    for key, old_opt in raw_old_opts.items():
+        if isinstance(old_opt, dict):
+            _merge_single_option(options, str(key), old_opt, node)
+
+
+def merge_previous(tree: dict[str, object], previous: Mapping[str, object]) -> dict[str, object]:
     """Keep what the previous file knows and PoB2's export leaves out.
 
     That is which lines belong to one stat, and the effect ids of the class a node belongs to by
     default: other tools still write those ids, and ``canonical_id`` maps them to the node.
     """
-    old_nodes = previous.get("nodes") or {}
-    for nid, node in tree["nodes"].items():
+    old_nodes = previous.get("nodes")
+    tree_nodes = tree.get("nodes")
+    if not isinstance(old_nodes, dict) or not isinstance(tree_nodes, dict):
+        return tree
+    for nid, node in tree_nodes.items():
         old = old_nodes.get(nid)
-        if not old:
-            continue
-        node["stats"] = _regroup(node["stats"], old.get("stats") or [])
-        for key, old_option in (old.get("options") or {}).items():
-            options = node.setdefault("options", {})
-            if key in options:
-                if "stats" in options[key]:
-                    options[key]["stats"] = _regroup(options[key]["stats"], old_option.get("stats") or [])
-            elif "id" in old_option:
-                # The default class now has the node's own text
-                options[key] = {**old_option, "name": node["name"], "stats": node["stats"]}
+        if isinstance(old, dict) and isinstance(node, dict):
+            _merge_one_node_from_previous(node, old)
     return tree
 
 
-def normalize_tree(raw: dict[str, Any], version: str) -> dict[str, Any]:
-    raw_classes = raw.get("classes", {})
-    classes: list[dict[str, Any]] = []
+def _values_seq(container: object) -> list[object]:
+    if isinstance(container, dict):
+        return list(container.values())
+    if isinstance(container, list):
+        return container
+    return []
+
+
+def _extract_ascendancy_names(cdata: Mapping[str, object]) -> list[str]:
+    return [
+        str(a["name"])
+        for a in _values_seq(cdata.get("ascendancies"))
+        if isinstance(a, dict) and a.get("name")
+    ]
+
+
+def _normalize_classes(raw_classes: object) -> list[dict[str, object]]:
     if isinstance(raw_classes, dict):
-        for idx, cdata in raw_classes.items():
-            if not isinstance(cdata, dict):
-                continue
-            ascs = []
-            raw_ascs = cdata.get("ascendancies", {})
-            if isinstance(raw_ascs, dict):
-                ascs = [a.get("name") for a in raw_ascs.values() if isinstance(a, dict) and a.get("name")]
-            elif isinstance(raw_ascs, list):
-                ascs = [a.get("name") for a in raw_ascs if isinstance(a, dict) and a.get("name")]
-            classes.append(
-                {
-                    "index": int(idx) if str(idx).isdigit() else idx,
-                    "name": cdata.get("name", ""),
-                    "integerId": cdata.get("integerId"),
-                    "ascendancies": ascs,
-                }
-            )
+        pairs: list[tuple[int | str, object]] = [
+            (int(idx) if str(idx).isdigit() else str(idx), cdata) for idx, cdata in raw_classes.items()
+        ]
     elif isinstance(raw_classes, list):
-        for i, cdata in enumerate(raw_classes):
-            if isinstance(cdata, dict):
-                ascs = [
-                    a.get("name")
-                    for a in (cdata.get("ascendancies") or [])
-                    if isinstance(a, dict) and a.get("name")
-                ]
-                classes.append({
-                    "index": i,
-                    "name": cdata.get("name", ""),
-                    "integerId": cdata.get("integerId"),
-                    "ascendancies": ascs,
-                })
-
-    raw_groups = raw.get("groups") or {}
-    constants = raw.get("constants") or {}
-    orbit_radii = constants.get("orbitRadii") or [0, 82, 162, 335, 493, 662, 846, 251, 1080, 1322]
-    skills_per_orbit = constants.get("skillsPerOrbit") or [1, 12, 24, 24, 72, 72, 72, 24, 72, 144]
-
-    def _get_orbit_val(arr: Any, idx: int, default: float) -> float:
-        if isinstance(arr, list) and 0 <= idx < len(arr):
-            return float(arr[idx])
-        if isinstance(arr, dict):
-            for k in (str(idx), str(idx + 1)):
-                if k in arr:
-                    return float(arr[k])
-        return default
-
-    def _compute_xy(node_dict: dict[str, Any]) -> tuple[float | None, float | None]:
-        grp_id = node_dict.get("group")
-        if grp_id is None:
-            return None, None
-        grp = (
-            raw_groups.get(str(grp_id))
-            if isinstance(raw_groups, dict)
-            else (raw_groups[int(grp_id) - 1] if isinstance(raw_groups, list) and 0 < int(grp_id) <= len(raw_groups) else None)
-        )
-        if not isinstance(grp, dict) or "x" not in grp or "y" not in grp:
-            return None, None
-        gx, gy = float(grp["x"]), float(grp["y"])
-        orbit = int(node_dict.get("orbit") or 0)
-        orbit_idx = int(node_dict.get("orbitIndex") or 0)
-        radius = _get_orbit_val(orbit_radii, orbit, 0.0)
-        per_orbit = _get_orbit_val(skills_per_orbit, orbit, 1.0)
-        if radius == 0.0 or per_orbit <= 1:
-            return round(gx, 1), round(gy, 1)
-        angle = (2.0 * math.pi * orbit_idx) / per_orbit
-        return round(gx + radius * math.sin(angle), 1), round(gy - radius * math.cos(angle), 1)
-
-    raw_nodes = raw.get("nodes", {})
-    nodes: dict[str, dict[str, Any]] = {}
-    adjacency: dict[str, set[str]] = {}
-
-    if isinstance(raw_nodes, dict):
-        items = raw_nodes.items()
+        pairs = list(enumerate(raw_classes))
     else:
-        items = [(str(i), n) for i, n in enumerate(raw_nodes)]
+        return []
+    return [
+        {
+            "index": idx,
+            "name": cdata.get("name", ""),
+            "integerId": cdata.get("integerId"),
+            "ascendancies": _extract_ascendancy_names(cdata),
+        }
+        for idx, cdata in pairs
+        if isinstance(cdata, dict)
+    ]
 
-    for key, n in items:
-        if not isinstance(n, dict):
+
+def _get_orbit_val(arr: object, idx: int, default: float) -> float:
+    if isinstance(arr, list) and 0 <= idx < len(arr):
+        val = arr[idx]
+        return float(val) if isinstance(val, (int, float)) else default
+    if isinstance(arr, dict):
+        for k in (str(idx), str(idx + 1)):
+            if k in arr and isinstance(arr[k], (int, float)):
+                return float(arr[k])
+    return default
+
+
+def _resolve_group_coords(raw_groups: object, grp_id: object) -> tuple[float, float] | None:
+    if grp_id is None:
+        return None
+    grp: object = None
+    if isinstance(raw_groups, dict):
+        grp = raw_groups.get(str(grp_id))
+    elif isinstance(raw_groups, list):
+        g_idx = int(str(grp_id))
+        if 0 < g_idx <= len(raw_groups):
+            grp = raw_groups[g_idx - 1]
+    if not isinstance(grp, dict) or "x" not in grp or "y" not in grp:
+        return None
+    return float(grp["x"]), float(grp["y"])
+
+
+def _compute_xy(
+    node_dict: Mapping[str, object],
+    raw_groups: object,
+    orbit_radii: object,
+    skills_per_orbit: object,
+) -> tuple[float | None, float | None]:
+    coords = _resolve_group_coords(raw_groups, node_dict.get("group"))
+    if coords is None:
+        return None, None
+    gx, gy = coords
+    orbit = int(str(node_dict.get("orbit") or 0))
+    orbit_idx = int(str(node_dict.get("orbitIndex") or 0))
+    radius = _get_orbit_val(orbit_radii, orbit, 0.0)
+    per_orbit = _get_orbit_val(skills_per_orbit, orbit, 1.0)
+    if radius == 0.0 or per_orbit <= 1:
+        return round(gx, 1), round(gy, 1)
+    angle = (2.0 * math.pi * orbit_idx) / per_orbit
+    return round(gx + radius * math.sin(angle), 1), round(gy - radius * math.cos(angle), 1)
+
+
+def _extract_node_neighbors(n: Mapping[str, object]) -> set[str]:
+    neighbors: set[str] = set()
+    for c in _values_seq(n.get("connections")):
+        if isinstance(c, dict) and "id" in c:
+            neighbors.add(str(c["id"]))
+        elif isinstance(c, (int, str)):
+            neighbors.add(str(c))
+    for field in ("out", "in"):
+        for v in _values_seq(n.get(field)):
+            neighbors.add(str(v))
+    return neighbors
+
+
+def _normalize_switchable_options(raw_options: object) -> dict[str, dict[str, object]]:
+    if not isinstance(raw_options, dict):
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for key, option in raw_options.items():
+        if not isinstance(option, dict):
             continue
+        cleaned = {k: v for k, v in option.items() if k != "nodeOverlay"}
+        if "stats" in option and isinstance(option["stats"], list):
+            cleaned["stats"] = [_clean_stat(str(s)) for s in option["stats"]]
+        out[str(key)] = cleaned
+    return out
+
+
+def _list_or_empty(val: object) -> object:
+    return val if val else []
+
+
+def _normalize_single_node(
+    node_id: str,
+    n: Mapping[str, object],
+    xy: tuple[float | None, float | None],
+) -> dict[str, object]:
+    stats = [_clean_stat(str(s)) for s in _values_seq(n.get("stats")) if s]
+    asc_raw = n.get("ascendancyName")
+    entry: dict[str, object] = {
+        "id": node_id,
+        "name": str(n.get("name") or ""),
+        "stats": stats,
+        "x": xy[0],
+        "y": xy[1],
+        "isKeystone": bool(n.get("isKeystone")),
+        "isNotable": bool(n.get("isNotable")),
+        "isJewelSocket": bool(n.get("isJewelSocket")),
+        "isAscendancyStart": bool(n.get("isAscendancyStart")),
+        "ascendancyName": asc_raw if asc_raw else None,
+        "classStartIndex": n.get("classStartIndex"),
+        "classesStart": _list_or_empty(n.get("classesStart")),
+        "isOnlyImage": bool(n.get("isOnlyImage")),
+        "isMultipleChoice": bool(n.get("isMultipleChoice")),
+        "isMultipleChoiceOption": bool(n.get("isMultipleChoiceOption")),
+        "reminderText": _list_or_empty(n.get("reminderText")),
+    }
+    if n.get("isSwitchable"):
+        opts = _normalize_switchable_options(n.get("options"))
+        if opts:
+            entry["options"] = opts
+    if n.get("isQuestReward"):
+        entry["isQuestReward"] = True
+    return entry
+
+
+def _iter_raw_node_pairs(raw_nodes: object) -> list[tuple[str, dict[str, object]]]:
+    if isinstance(raw_nodes, dict):
+        return [(str(k), v) for k, v in raw_nodes.items() if isinstance(v, dict)]
+    return [(str(i), v) for i, v in enumerate(_values_seq(raw_nodes)) if isinstance(v, dict)]
+
+
+def _extract_orbit_tables(raw: Mapping[str, object]) -> tuple[object, object]:
+    constants = raw.get("constants")
+    const_dict = constants if isinstance(constants, dict) else {}
+    radii = const_dict.get("orbitRadii") or _DEFAULT_ORBIT_RADII
+    per_orbit = const_dict.get("skillsPerOrbit") or _DEFAULT_SKILLS_PER_ORBIT
+    return radii, per_orbit
+
+
+def normalize_tree(raw: Mapping[str, object], version: str) -> dict[str, object]:
+    classes = _normalize_classes(raw.get("classes", {}))
+    raw_groups = raw.get("groups") or {}
+    orbit_radii, skills_per_orbit = _extract_orbit_tables(raw)
+
+    nodes: dict[str, dict[str, object]] = {}
+    adjacency: dict[str, set[str]] = {}
+    for key, n in _iter_raw_node_pairs(raw.get("nodes", {})):
         node_id = str(n.get("skill", key))
-        name = n.get("name") or ""
-        stats = n.get("stats") or []
-        if isinstance(stats, dict):
-            stats = list(stats.values())
-        stats = [_clean_stat(str(s)) for s in stats if s]
-
-        # Extract outgoing/incoming connections (PoE 2 uses `connections` list of {id, orbit} or `out`/`in`)
-        neighbors: set[str] = set()
-        raw_conns = n.get("connections") or []
-        if isinstance(raw_conns, dict):
-            raw_conns = list(raw_conns.values())
-        for c in raw_conns:
-            if isinstance(c, dict) and "id" in c:
-                neighbors.add(str(c["id"]))
-            elif isinstance(c, (int, str)):
-                neighbors.add(str(c))
-
-        for field in ("out", "in"):
-            vals = n.get(field) or []
-            if isinstance(vals, dict):
-                vals = list(vals.values())
-            for v in vals:
-                neighbors.add(str(v))
-
+        neighbors = _extract_node_neighbors(n)
         adjacency.setdefault(node_id, set()).update(neighbors)
         for nb in neighbors:
             adjacency.setdefault(nb, set()).add(node_id)
+        xy = _compute_xy(n, raw_groups, orbit_radii, skills_per_orbit)
+        nodes[node_id] = _normalize_single_node(node_id, n, xy)
 
-        nx, ny = _compute_xy(n)
-        nodes[node_id] = {
-            "id": node_id,
-            "name": name,
-            "stats": stats,
-            "x": nx,
-            "y": ny,
-            "isKeystone": bool(n.get("isKeystone")),
-            "isNotable": bool(n.get("isNotable")),
-            "isJewelSocket": bool(n.get("isJewelSocket")),
-            "isAscendancyStart": bool(n.get("isAscendancyStart")),
-            "ascendancyName": n.get("ascendancyName") or None,
-            "classStartIndex": n.get("classStartIndex"),
-            "classesStart": n.get("classesStart") or [],
-            "isOnlyImage": bool(n.get("isOnlyImage")),
-            "isMultipleChoice": bool(n.get("isMultipleChoice")),
-            "isMultipleChoiceOption": bool(n.get("isMultipleChoiceOption")),
-            "reminderText": n.get("reminderText") or [],
-        }
-
-        if n.get("isSwitchable") and isinstance(n.get("options"), dict):
-            nodes[node_id]["options"] = {
-                key: {
-                    **{k: v for k, v in option.items() if k != "nodeOverlay"},
-                    **({"stats": [_clean_stat(str(s)) for s in option["stats"]]} if "stats" in option else {}),
-                }
-                for key, option in n["options"].items()
-            }
-        if n.get("isQuestReward"):
-            nodes[node_id]["isQuestReward"] = True
-
-    # Attach clean bidirectional neighbor IDs (only to existing nodes)
     for nid, node in nodes.items():
         node["neighbors"] = sorted(nb for nb in adjacency.get(nid, set()) if nb in nodes)
 
@@ -374,6 +434,26 @@ def normalize_tree(raw: dict[str, Any], version: str) -> dict[str, Any]:
         "classes": classes,
         "nodes": nodes,
     }
+
+
+def _count_truthy_field(items: list[dict[str, object]], field: str) -> int:
+    return sum(1 for item in items if item.get(field))
+
+
+def _print_tree_summary(normalized: Mapping[str, object]) -> None:
+    raw_nodes = normalized.get("nodes")
+    nodes = [v for v in _values_seq(raw_nodes) if isinstance(v, dict)]
+    keystones = _count_truthy_field(nodes, "isKeystone")
+    notables = _count_truthy_field(nodes, "isNotable")
+    asc_nodes = _count_truthy_field(nodes, "ascendancyName")
+    with_edges = _count_truthy_field(nodes, "neighbors")
+    print(
+        f"Saved {OUT_PATH} ({OUT_PATH.stat().st_size / 1024:.1f} KB): "
+        f"{len(nodes)} nodes ({keystones} Keystones, {notables} Notables, "
+        f"{asc_nodes} Ascendancy, {with_edges} with graph edges)."
+    )
+    cls_names = [c.get("name") for c in _values_seq(normalized.get("classes")) if isinstance(c, dict)]
+    print("Classes:", cls_names)
 
 
 def main() -> None:
@@ -385,26 +465,17 @@ def main() -> None:
     print(f"Downloaded {len(resp.text):,} bytes. Parsing Lua table...")
 
     raw = LuaTableParser(resp.text).parse()
+    if not isinstance(raw, dict):
+        raise ValueError("Top-level PoB2 tree Lua table must be a dict")
     normalized = normalize_tree(raw, version)
     if OUT_PATH.exists():
         previous = json.loads(OUT_PATH.read_text(encoding="utf-8"))
-        if previous.get("version") == version:
+        if isinstance(previous, dict) and previous.get("version") == version:
             normalized = merge_previous(normalized, previous)
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(normalized, ensure_ascii=False), encoding="utf-8")
-
-    nodes = normalized["nodes"]
-    keystones = sum(1 for n in nodes.values() if n["isKeystone"])
-    notables = sum(1 for n in nodes.values() if n["isNotable"])
-    asc_nodes = sum(1 for n in nodes.values() if n["ascendancyName"])
-    with_edges = sum(1 for n in nodes.values() if n["neighbors"])
-    print(
-        f"Saved {OUT_PATH} ({OUT_PATH.stat().st_size / 1024:.1f} KB): "
-        f"{len(nodes)} nodes ({keystones} Keystones, {notables} Notables, "
-        f"{asc_nodes} Ascendancy, {with_edges} with graph edges)."
-    )
-    print("Classes:", [c["name"] for c in normalized["classes"]])
+    _print_tree_summary(normalized)
 
 
 if __name__ == "__main__":
