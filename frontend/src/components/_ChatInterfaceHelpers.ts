@@ -36,7 +36,7 @@ export interface EnvGroup {
   sessions: SessionSummary[];
 }
 
-export interface RarityTheme {
+interface RarityTheme {
   border: string;
   bg: string;
   title: string;
@@ -55,10 +55,10 @@ export const EMPTY_MEMORY: CharacterMemory = {
 
 export const MIN_CHAT_WIDTH = 380;
 export const DEFAULT_CHAT_WIDTH = 430;
-export const ABSOLUTE_MAX_CHAT_WIDTH = 620;
-export const MIN_BUILD_STAGE_WIDTH = 560;
-export const SIDEBAR_WIDTH = 240;
-export const RESIZE_HANDLE_WIDTH = 6;
+const ABSOLUTE_MAX_CHAT_WIDTH = 620;
+const MIN_BUILD_STAGE_WIDTH = 560;
+const SIDEBAR_WIDTH = 240;
+const RESIZE_HANDLE_WIDTH = 6;
 
 // Rendering every message in a long session at once (hundreds of turns)
 // makes the whole app jank. Only render the most recent window, and grow
