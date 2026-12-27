@@ -1,8 +1,14 @@
 "use client";
 
-import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, ExternalLink, Loader2, MessageSquare, Minus, Sparkles, X } from "lucide-react";
-import { GuideSlot, ItemUpgrade, MobalyticsItem, findItemUpgrade, openTradeLink } from "@/lib/api";
+import {
+  type GuideSlot,
+  type ItemUpgrade,
+  type MobalyticsItem,
+  findItemUpgrade,
+  openTradeLink,
+} from "@/lib/api";
 import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
 import { type MessageKey, errorText } from "@/lib/translate";
 import { CARD_MARGIN, CARD_WIDTH, cardLeft } from "./ItemHoverCard";
@@ -33,53 +39,78 @@ const joinedLines = (locStat: (line: string) => string) => (text: string) =>
 function Card({ title, tone = "", children }: { title: ReactNode; tone?: string; children: ReactNode }) {
   return (
     <section className={`rounded-lg border bg-[#0f0b0a] px-4 py-3.5 ${tone || "border-[#33211b]"}`}>
-      <h3 className={`mb-2.5 text-[13px] font-semibold ${tone ? "text-[#86d996]" : "text-[#a5928c]"}`}>{title}</h3>
+      <h3 className={`mb-2.5 text-[13px] font-semibold ${tone ? "text-[#86d996]" : "text-[#a5928c]"}`}>
+        {title}
+      </h3>
       {children}
     </section>
   );
 }
 
-function ReplaceCard({ upgrade }: { upgrade: ItemUpgrade }) {
-  const { lang, t, ts } = useI18n();
-  // The advice can name a mod of a higher tier, which is not among the mods above
-  const adviceLines: string[] = [];
-  ts(upgrade.advice.text, (text) => {
-    adviceLines.push(...text.split(" / "));
-    return text;
-  });
-  const { locStat } = useLocalizedGameTexts([], [...upgrade.mods.flatMap((mod) => mod.lines), ...adviceLines]);
-  const adviceText = ts(upgrade.advice.text, joinedLines(locStat));
+function UpgradeCompareList({ rows }: { rows: ItemUpgrade["compare"] }) {
+  const { lang, ts } = useI18n();
   return (
-    <Card title={t("advice.replace")} tone="border-[#3f6b47]">
-      <div className="mb-0.5 text-[#a5928c]">
-        {t("advice.with_mods")}
-      </div>
-      {upgrade.mods.map((mod) => (
-        <div key={mod.lines.join()}>{mod.lines.map(locStat).join(" / ")}</div>
-      ))}
-      <div className="mt-2.5 space-y-0.5 border-t border-[#33211b] pt-2.5">
-        {upgrade.compare.map((row) => {
-          const percent = / res$| %$/.test(row.label) ? "%" : "";
-          return (
+    <div className="mt-2.5 space-y-0.5 border-t border-[#33211b] pt-2.5">
+      {rows.map((row) => {
+        const percent = / res$| %$/.test(row.label) ? "%" : "";
+        const tone = row.target > row.now ? "text-[#86d996]" : "text-[#ef8f72]";
+        return (
           <div key={row.label} className="flex justify-between gap-3">
             <span>{ts(row.label.replace(/ %$/, ""))}</span>
             <span className="tabular-nums">
               {row.now.toLocaleString(lang)}
               {percent} →{" "}
-              <span className={`font-semibold ${row.target > row.now ? "text-[#86d996]" : "text-[#ef8f72]"}`}>
+              <span className={`font-semibold ${tone}`}>
                 {row.target.toLocaleString(lang)}
                 {percent}
               </span>
             </span>
           </div>
-          );
-        })}
-      </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function WeightedTradeLink({ url }: { url: string }) {
+  const { t } = useI18n();
+  return (
+    <div className="mt-2.5 border-t border-[#33211b] pt-2 text-xs text-[#a5928c]">
+      <a
+        href={url}
+        onClick={(e) => void openTradeLink(e, url)}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="mb-0.5 inline-flex items-center gap-1 text-[#ecc987] underline-offset-2 hover:underline"
+      >
+        {t("advice.find_weighted")}
+        <ExternalLink className="h-3 w-3" />
+      </a>
+      <div>{t("trade.pob2_weighted")}</div>
+    </div>
+  );
+}
+
+function UpgradeTradeActions({
+  upgrade,
+  adviceText,
+}: {
+  upgrade: ItemUpgrade;
+  adviceText: string;
+}) {
+  const { t } = useI18n();
+  const isWait = upgrade.advice.action === "wait";
+  const actionLabel = isWait
+    ? t("advice.wait", { n: upgrade.advice.level ?? "" })
+    : t("advice.buy");
+  const tradeUrl = upgrade.trade_url;
+  return (
+    <>
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-        {upgrade.trade_url && (
+        {tradeUrl && (
           <a
-            href={upgrade.trade_url}
-            onClick={(e) => void openTradeLink(e, upgrade.trade_url ?? undefined)}
+            href={tradeUrl}
+            onClick={(e) => void openTradeLink(e, tradeUrl)}
             target="_blank"
             rel="noopener noreferrer"
             title={t("trade.by_mods")}
@@ -89,30 +120,37 @@ function ReplaceCard({ upgrade }: { upgrade: ItemUpgrade }) {
             <ExternalLink className="h-3.5 w-3.5" />
           </a>
         )}
-        <span
-          className={upgrade.advice.action === "wait" ? "text-[#f0a35c]" : "text-[#a5928c]"}
-          title={adviceText}
-        >
-          {upgrade.advice.action === "wait" ? t("advice.wait", { n: upgrade.advice.level ?? "" }) : t("advice.buy")}
+        <span className={isWait ? "text-[#f0a35c]" : "text-[#a5928c]"} title={adviceText}>
+          {actionLabel}
         </span>
       </div>
-      {upgrade.trade_url && <div className="mt-1.5 text-xs text-[#a5928c]">{t("trade.by_mods")}</div>}
-      {upgrade.weighted_trade_url && (
-        <div className="mt-2.5 border-t border-[#33211b] pt-2 text-xs text-[#a5928c]">
-          <a
-            href={upgrade.weighted_trade_url}
-            onClick={(e) => void openTradeLink(e, upgrade.weighted_trade_url ?? undefined)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mb-0.5 inline-flex items-center gap-1 text-[#ecc987] underline-offset-2 hover:underline"
-          >
-            {t("advice.find_weighted")}
-            <ExternalLink className="h-3 w-3" />
-          </a>
-          <div>{t("trade.pob2_weighted")}</div>
-        </div>
-      )}
-      {upgrade.advice.action === "wait" && <div className="mt-1.5 text-xs text-[#a5928c]">{adviceText}</div>}
+      {tradeUrl && <div className="mt-1.5 text-xs text-[#a5928c]">{t("trade.by_mods")}</div>}
+      {upgrade.weighted_trade_url && <WeightedTradeLink url={upgrade.weighted_trade_url} />}
+      {isWait && <div className="mt-1.5 text-xs text-[#a5928c]">{adviceText}</div>}
+    </>
+  );
+}
+
+function ReplaceCard({ upgrade }: { upgrade: ItemUpgrade }) {
+  const { t, ts } = useI18n();
+  const adviceLines: string[] = [];
+  ts(upgrade.advice.text, (text) => {
+    adviceLines.push(...text.split(" / "));
+    return text;
+  });
+  const { locStat } = useLocalizedGameTexts(
+    [],
+    [...upgrade.mods.flatMap((mod) => mod.lines), ...adviceLines]
+  );
+  const adviceText = ts(upgrade.advice.text, joinedLines(locStat));
+  return (
+    <Card title={t("advice.replace")} tone="border-[#3f6b47]">
+      <div className="mb-0.5 text-[#a5928c]">{t("advice.with_mods")}</div>
+      {upgrade.mods.map((mod) => (
+        <div key={mod.lines.join()}>{mod.lines.map(locStat).join(" / ")}</div>
+      ))}
+      <UpgradeCompareList rows={upgrade.compare} />
+      <UpgradeTradeActions upgrade={upgrade} adviceText={adviceText} />
     </Card>
   );
 }
@@ -132,7 +170,9 @@ function GuideCard({ guide, title }: { guide: GuideSlot; title: string }) {
   );
   return (
     <Card title={title}>
-      {guide.from_level !== null && <div className="mb-1 text-[#f0a35c]">{t("advice.from_level", { n: guide.from_level })}</div>}
+      {guide.from_level !== null && (
+        <div className="mb-1 text-[#f0a35c]">{t("advice.from_level", { n: guide.from_level })}</div>
+      )}
       {guide.unique && (
         <div className="font-medium text-[#f29f4b]">
           {locName(guide.unique)}
@@ -144,7 +184,10 @@ function GuideCard({ guide, title }: { guide: GuideSlot; title: string }) {
         <ul className="mt-1 space-y-0.5">
           {guide.wants.map((want, i) => (
             <li key={i} className="flex items-start gap-2" title={t(HAVE[want.have].label)}>
-              <span className="flex h-[21px] w-3.5 shrink-0 items-center justify-center" aria-label={t(HAVE[want.have].label)}>
+              <span
+                className="flex h-[21px] w-3.5 shrink-0 items-center justify-center"
+                aria-label={t(HAVE[want.have].label)}
+              >
                 {HAVE[want.have].icon}
               </span>
               {locStat(want.text)}
@@ -161,6 +204,67 @@ function GuideCard({ guide, title }: { guide: GuideSlot; title: string }) {
       )}
     </Card>
   );
+}
+
+function usePopoverPosition(box: DOMRect, ref: RefObject<HTMLDivElement | null>): number {
+  const [top, setTop] = useState(box.top);
+  useLayoutEffect(() => {
+    const fit = () => {
+      const height = ref.current?.offsetHeight ?? 0;
+      setTop(Math.max(CARD_MARGIN, Math.min(box.top, window.innerHeight - height - CARD_MARGIN)));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    if (ref.current) observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [box, ref]);
+  return top;
+}
+
+function usePopoverDismiss(ref: RefObject<HTMLDivElement | null>, onClose: () => void): void {
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Node && !ref.current?.contains(e.target)) onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [ref, onClose]);
+}
+
+function AdviceOutcome({
+  error,
+  calculated,
+  inactiveSet,
+  upgrade,
+}: {
+  error: string | null;
+  calculated: boolean;
+  inactiveSet?: boolean;
+  upgrade: ItemUpgrade | null | undefined;
+}) {
+  const { t } = useI18n();
+  if (error) return <p className="text-[#f0a35c]">{error}</p>;
+  if (!calculated) return <p className="text-[#a5928c]">{t("advice.flask")}</p>;
+  if (inactiveSet) {
+    return <p className="text-[#a5928c]">{t("advice.inactive_set", { sync: t("nav.sync_pob") })}</p>;
+  }
+  if (upgrade === undefined) {
+    return (
+      <p className="flex items-center gap-2 text-[#a5928c]">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" /> {t("advice.trying")}
+      </p>
+    );
+  }
+  return upgrade ? <ReplaceCard upgrade={upgrade} /> : <p className="text-[#a5928c]">{t("advice.none")}</p>;
 }
 
 interface ItemAdvicePopoverProps {
@@ -182,39 +286,13 @@ export default function ItemAdvicePopover(props: ItemAdvicePopoverProps) {
   const { t, ts } = useI18n();
   const { locName } = useLocalizedGameTexts([item.name], []);
   const ref = useRef<HTMLDivElement | null>(null);
-  const [top, setTop] = useState(box.top);
+  const top = usePopoverPosition(box, ref);
+  usePopoverDismiss(ref, onClose);
+
   const [asked, setAsked] = useState(false);
   const [upgrade, setUpgrade] = useState<ItemUpgrade | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const calculated = CALCULATED_SLOTS.has(item.slot);
-
-  useLayoutEffect(() => {
-    const fit = () => {
-      const height = ref.current?.offsetHeight ?? 0;
-      setTop(Math.max(CARD_MARGIN, Math.min(box.top, window.innerHeight - height - CARD_MARGIN)));
-    };
-    fit();
-    const observer = new ResizeObserver(fit);
-    if (ref.current) observer.observe(ref.current);
-    return () => observer.disconnect();
-  }, [box]);
-
-  useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onClose);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", onClose);
-    };
-  }, [onClose]);
 
   const suggest = async () => {
     setAsked(true);
@@ -233,14 +311,27 @@ export default function ItemAdvicePopover(props: ItemAdvicePopoverProps) {
       role="dialog"
       aria-label={t("advice.label", { name: locName(item.name) })}
       className="fixed z-[60] space-y-2.5 overflow-y-auto rounded-lg border border-[#3a2a1a] bg-[#0a0708] p-3.5 text-[13px] leading-[1.55] text-[#ddd2c6] shadow-[0_18px_48px_rgba(0,0,0,0.82)]"
-      style={{ left: cardLeft(box, board), top, width: CARD_WIDTH, maxWidth: `calc(100vw - ${2 * CARD_MARGIN}px)`, maxHeight: `calc(100vh - ${2 * CARD_MARGIN}px)` }}
+      style={{
+        left: cardLeft(box, board),
+        top,
+        width: CARD_WIDTH,
+        maxWidth: `calc(100vw - ${2 * CARD_MARGIN}px)`,
+        maxHeight: `calc(100vh - ${2 * CARD_MARGIN}px)`,
+      }}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className={`font-semibold ${item.is_unique ? "text-[#f29f4b]" : "text-[#f2de9b]"}`}>{locName(item.name)}</div>
+          <div className={`font-semibold ${item.is_unique ? "text-[#f29f4b]" : "text-[#f2de9b]"}`}>
+            {locName(item.name)}
+          </div>
           <div className="text-xs text-[#a5928c]">{ts(item.slot_label)}</div>
         </div>
-        <button type="button" onClick={onClose} aria-label={t("settings.close")} className="rounded p-0.5 text-[#a5928c] hover:text-white">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={t("settings.close")}
+          className="rounded p-0.5 text-[#a5928c] hover:text-white"
+        >
           <X className="h-4 w-4" />
         </button>
       </div>
@@ -266,23 +357,12 @@ export default function ItemAdvicePopover(props: ItemAdvicePopoverProps) {
 
       {asked && (
         <>
-          {error ? (
-            <p className="text-[#f0a35c]">{error}</p>
-          ) : !calculated ? (
-            <p className="text-[#a5928c]">{t("advice.flask")}</p>
-          ) : inactiveSet ? (
-            <p className="text-[#a5928c]">
-              {t("advice.inactive_set", { sync: t("nav.sync_pob") })}
-            </p>
-          ) : upgrade === undefined ? (
-            <p className="flex items-center gap-2 text-[#a5928c]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> {t("advice.trying")}
-            </p>
-          ) : upgrade ? (
-            <ReplaceCard upgrade={upgrade} />
-          ) : (
-            <p className="text-[#a5928c]">{t("advice.none")}</p>
-          )}
+          <AdviceOutcome
+            error={error}
+            calculated={calculated}
+            inactiveSet={inactiveSet}
+            upgrade={upgrade}
+          />
           {guide && <GuideCard guide={guide} title={t("advice.guide")} />}
           {swapGuide && <GuideCard guide={swapGuide} title={t("advice.guide_set2")} />}
         </>

@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -42,6 +43,10 @@ export const UI_LANGUAGES: LanguageOption[] = [
 
 const STORAGE_KEY = "poa_ui_language_v1";
 const VALID_LANGS = new Set<string>(UI_LANGUAGES.map((l) => l.id));
+
+export function isUiLanguage(raw: unknown): raw is UiLanguage {
+  return typeof raw === "string" && VALID_LANGS.has(raw);
+}
 
 const EN = {
   // Navigation & workspace tabs
@@ -1681,41 +1686,46 @@ function readStoredLanguage(): UiLanguage {
   if (typeof window === "undefined") return "en";
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw && VALID_LANGS.has(raw)) return raw as UiLanguage;
+    return isUiLanguage(raw) ? raw : "en";
   } catch {
-    // ignore storage errors
+    return "en";
   }
-  return "en";
 }
 
-export function I18nProvider({ children }: { children: ReactNode }) {
-  const [lang, setLangState] = useState<UiLanguage>("en");
+function writeStoredLanguage(next: UiLanguage): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, next);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
+async function fetchServerUiLanguage(): Promise<UiLanguage | null> {
+  try {
+    const settings = await getAppSettings();
+    return isUiLanguage(settings.ui_language) ? settings.ui_language : null;
+  } catch {
+    return null;
+  }
+}
+
+function useLanguageBootstrap(setLangState: (next: UiLanguage) => void): void {
   useEffect(() => {
     const stored = readStoredLanguage();
     if (stored !== "en") setLangState(stored);
 
     let cancelled = false;
-    getAppSettings()
-      .then((s) => {
-        if (cancelled) return;
-        const serverLang = s.ui_language;
-        if (serverLang && VALID_LANGS.has(serverLang)) {
-          setLangState(serverLang);
-          try {
-            window.localStorage.setItem(STORAGE_KEY, serverLang);
-          } catch {
-            // ignore
-          }
-        }
-      })
-      .catch(() => {
-        // Non-fatal: keep localStorage/default language
-      });
+    void fetchServerUiLanguage().then((serverLang) => {
+      if (cancelled || !serverLang) return;
+      setLangState(serverLang);
+      writeStoredLanguage(serverLang);
+    });
 
     const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY && e.newValue && VALID_LANGS.has(e.newValue)) {
-        setLangState(e.newValue as UiLanguage);
+      if (e.key === STORAGE_KEY && isUiLanguage(e.newValue)) {
+        setLangState(e.newValue);
       }
     };
     window.addEventListener("storage", onStorage);
@@ -1723,7 +1733,12 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       window.removeEventListener("storage", onStorage);
     };
-  }, []);
+  }, [setLangState]);
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [lang, setLangState] = useState<UiLanguage>("en");
+  useLanguageBootstrap(setLangState);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -1733,11 +1748,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const setLang = useCallback(async (next: UiLanguage) => {
     setLangState(next);
-    try {
-      window.localStorage.setItem(STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
+    writeStoredLanguage(next);
     await setUiLanguage(next);
   }, []);
 
@@ -1754,8 +1765,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   // A new `ts` per language makes memoised components render again
   const ts = useCallback(
-    (text: string, localize?: Localize) => serverText(text, localize),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    (text: string, localize?: Localize) => {
+      setTranslateLanguage(lang);
+      return serverText(text, localize);
+    },
     [lang]
   );
 
@@ -1780,6 +1793,41 @@ function getLangCache(store: Map<string, Map<string, string>>, lang: string): Ma
   return map;
 }
 
+function collectUncachedEntries(items: string[], cache: Map<string, string>): string[] {
+  return Array.from(new Set(items.filter((entry) => Boolean(entry) && !cache.has(entry))));
+}
+
+function storeLocalizedEntries(
+  keys: string[],
+  translated: Record<string, string>,
+  cache: Map<string, string>
+): void {
+  for (const key of keys) {
+    cache.set(key, translated[key] ?? key);
+  }
+}
+
+async function loadMissingGameTexts(
+  lang: string,
+  missingNames: string[],
+  missingStats: string[]
+): Promise<{ names: Record<string, string>; stats: Record<string, string> } | null> {
+  try {
+    return await localizeGameText(lang, missingNames, missingStats);
+  } catch {
+    return null;
+  }
+}
+
+function lookupCachedText(
+  store: Map<string, Map<string, string>>,
+  lang: UiLanguage,
+  text: string
+): string {
+  if (!text || lang === "en") return text;
+  return store.get(lang)?.get(text) ?? text;
+}
+
 /**
  * Localizes English PoE 2 item/skill names and stat lines using the official in-game
  * translation tables served by `/api/i18n/localize`, with in-memory caching per language.
@@ -1787,54 +1835,39 @@ function getLangCache(store: Map<string, Map<string, string>>, lang: string): Ma
 export function useLocalizedGameTexts(names: string[], stats: string[]) {
   const { lang } = useI18n();
   const [, setVersion] = useState(0);
+  const inputsRef = useRef({ names, stats });
+  inputsRef.current = { names, stats };
 
   const namesKey = names.join("\u0001");
   const statsKey = stats.join("\u0001");
 
   useEffect(() => {
-    if (lang === "en") return;
+    if (lang === "en" || (!namesKey && !statsKey)) return;
     const nameCache = getLangCache(nameCacheByLang, lang);
     const statCache = getLangCache(statCacheByLang, lang);
-
-    const missingNames = Array.from(new Set(names.filter((n) => n && !nameCache.has(n))));
-    const missingStats = Array.from(new Set(stats.filter((s) => s && !statCache.has(s))));
+    const missingNames = collectUncachedEntries(inputsRef.current.names, nameCache);
+    const missingStats = collectUncachedEntries(inputsRef.current.stats, statCache);
     if (missingNames.length === 0 && missingStats.length === 0) return;
 
     let cancelled = false;
-    localizeGameText(lang, missingNames, missingStats)
-      .then((res) => {
-        if (cancelled) return;
-        for (const n of missingNames) {
-          nameCache.set(n, res.names[n] ?? n);
-        }
-        for (const s of missingStats) {
-          statCache.set(s, res.stats[s] ?? s);
-        }
-        setVersion((v) => v + 1);
-      })
-      .catch(() => {
-        // Non-fatal: keep English fallback
-      });
+    void loadMissingGameTexts(lang, missingNames, missingStats).then((res) => {
+      if (cancelled || !res) return;
+      storeLocalizedEntries(missingNames, res.names, nameCache);
+      storeLocalizedEntries(missingStats, res.stats, statCache);
+      setVersion((v) => v + 1);
+    });
 
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang, namesKey, statsKey]);
 
   const locName = useCallback(
-    (name: string) => {
-      if (!name || lang === "en") return name;
-      return nameCacheByLang.get(lang)?.get(name) ?? name;
-    },
+    (name: string) => lookupCachedText(nameCacheByLang, lang, name),
     [lang]
   );
-
   const locStat = useCallback(
-    (stat: string) => {
-      if (!stat || lang === "en") return stat;
-      return statCacheByLang.get(lang)?.get(stat) ?? stat;
-    },
+    (stat: string) => lookupCachedText(statCacheByLang, lang, stat),
     [lang]
   );
 

@@ -1,17 +1,18 @@
 "use client";
 
-import { connectOverlayEvents } from "@/lib/sse";
-
 import { useEffect, useState } from "react";
+import { connectOverlayEvents } from "@/lib/sse";
 import {
-  OverlayComparisonResult,
-  OverlayLocalChangeResponse,
+  type OverlayComparisonResult,
+  type OverlayLocalChangeResponse,
+  type OverlayStateResponse,
   equipOverlayItem,
   getOverlayEventsUrl,
   getOverlayState,
 } from "@/lib/api";
 import { errorText } from "@/lib/translate";
 import ComparisonCard from "./ComparisonCard";
+import { isRecord, parseJsonRecord } from "./MobalyticsPanel";
 
 interface ItemEquipPanelProps {
   /** Exactly the text that was compared: it is what gets equipped. */
@@ -24,6 +25,66 @@ interface ItemEquipPanelProps {
   onEquipped: (result: OverlayLocalChangeResponse) => void;
   onAskAI: (comparison: OverlayComparisonResult) => void;
   askAIDisabled: boolean;
+}
+
+async function fetchOverlayStateOrNull(sessionId?: string | null): Promise<OverlayStateResponse | null> {
+  try {
+    return await getOverlayState(sessionId);
+  } catch {
+    return null;
+  }
+}
+
+function isFinishedComparison(
+  next: OverlayComparisonResult | null | undefined
+): next is OverlayComparisonResult {
+  return Boolean(next) && !next?.character_pending;
+}
+
+function isOverlayComparisonPayload(
+  payload: unknown
+): payload is { raw_text?: string; comparison?: OverlayComparisonResult | null } {
+  return isRecord(payload);
+}
+
+function usePendingComparisonSync(params: {
+  pending: boolean;
+  rawText: string;
+  sessionId?: string | null;
+  timeoutS: number;
+  onComparisonChange: (comparison: OverlayComparisonResult) => void;
+}): boolean {
+  const { pending, rawText, sessionId, timeoutS, onComparisonChange } = params;
+  const [timedOut, setTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (!pending) return;
+    setTimedOut(false);
+    const accept = (raw?: string, next?: OverlayComparisonResult | null) => {
+      if (!isFinishedComparison(next)) return;
+      if (raw === rawText && next.session_id === sessionId) {
+        onComparisonChange(next);
+      }
+    };
+    const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
+      const msg = parseJsonRecord(rawData);
+      if (!msg) return;
+      if (msg.type === "connected") {
+        void fetchOverlayStateOrNull(sessionId).then((s) => {
+          if (s) accept(s.latest_comparison_raw, s.latest_comparison);
+        });
+      } else if (msg.type === "item_compared" && isOverlayComparisonPayload(msg.payload)) {
+        accept(msg.payload.raw_text, msg.payload.comparison);
+      }
+    });
+    const giveUp = window.setTimeout(() => setTimedOut(true), (timeoutS + 10) * 1000);
+    return () => {
+      es.close();
+      window.clearTimeout(giveUp);
+    };
+  }, [pending, rawText, sessionId, timeoutS, onComparisonChange]);
+
+  return timedOut;
 }
 
 /** The overlay's comparison card for an item pasted in the main app. */
@@ -40,44 +101,18 @@ export default function ItemEquipPanel({
 }: ItemEquipPanelProps) {
   const [equipping, setEquipping] = useState(false);
   const [error, setError] = useState("");
-  const [timedOut, setTimedOut] = useState(false);
 
   const character = comparison.deltas.character;
   const pending = !character && Boolean(comparison.character_pending);
   const timeoutS = comparison.character_pending_timeout_s ?? 180;
   const sessionId = comparison.session_id;
-
-  // A non-English item can still be in translation: the server publishes the finished comparison
-  useEffect(() => {
-    if (!pending) return;
-    setTimedOut(false);
-    const accept = (raw?: string, next?: OverlayComparisonResult | null) => {
-      if (next && raw === rawText && next.session_id === sessionId && !next.character_pending) {
-        onComparisonChange(next);
-      }
-    };
-    const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
-      const ev = { data: rawData };
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "connected") {
-          // Catch a result that was published before this connection opened
-          getOverlayState(sessionId)
-            .then((s) => accept(s.latest_comparison_raw, s.latest_comparison))
-            .catch(() => {});
-        } else if (msg.type === "item_compared") {
-          accept(msg.payload?.raw_text, msg.payload?.comparison);
-        }
-      } catch {
-        // keep-alive comment
-      }
-    });
-    const giveUp = window.setTimeout(() => setTimedOut(true), (timeoutS + 10) * 1000);
-    return () => {
-      es.close();
-      window.clearTimeout(giveUp);
-    };
-  }, [pending, rawText, sessionId, timeoutS, onComparisonChange]);
+  const timedOut = usePendingComparisonSync({
+    pending,
+    rawText,
+    sessionId,
+    timeoutS,
+    onComparisonChange,
+  });
 
   const handleEquip = async () => {
     if (!sessionId || !comparison.matched_slot || equipping) return;
