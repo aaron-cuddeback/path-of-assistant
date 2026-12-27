@@ -66,11 +66,8 @@ def _read_rel_text(root: Path, p: Path) -> tuple[str, str]:
     return p.relative_to(root).as_posix(), p.read_text(encoding="utf-8", errors="ignore")
 
 
-def _has_py_escape_hint(text: str) -> bool:
-    for tok in ("noqa", "ignore", "Any", "cast"):
-        if tok in text:
-            return True
-    return False
+_TS_CAST_INLINE_RE = re.compile(r"\bas any\b|\bas unknown as\b")
+_TS_NN_INLINE_RE = re.compile(r"[A-Za-z0-9_\)\]][!][.\[]")
 
 
 def _py_any_hit_count(rel: str, text: str, tcb_py_set: frozenset[str]) -> int:
@@ -79,41 +76,51 @@ def _py_any_hit_count(rel: str, text: str, tcb_py_set: frozenset[str]) -> int:
 
 
 def _scan_python_text(rel: str, text: str, tcb_py_set: frozenset[str], counts: Counter[str]) -> None:
-    if not _has_py_escape_hint(text):
-        return
-    sup_hits = len(PY_SUP_RE.findall(text))
-    if sup_hits:
-        counts[f"escape|{rel}|py_suppression"] += sup_hits
-    any_hits = _py_any_hit_count(rel, text, tcb_py_set)
-    if any_hits:
-        counts[f"escape|{rel}|py_any_or_cast"] += any_hits
+    if "noqa" in text or "ignore" in text:
+        sup_hits = len(PY_SUP_RE.findall(text))
+        if sup_hits:
+            counts[f"escape|{rel}|py_suppression"] += sup_hits
+    if "Any" in text or "cast" in text:
+        any_hits = _py_any_hit_count(rel, text, tcb_py_set)
+        if any_hits:
+            counts[f"escape|{rel}|py_any_or_cast"] += any_hits
 
 
-def _record_ts_hits(key: str, rx: re.Pattern[str], text: str, counts: Counter[str]) -> None:
-    hits = len(rx.findall(text))
-    if hits:
-        counts[key] += hits
+def _count_ts_sup_lines(text: str) -> int:
+    if "@ts-" not in text and "eslint-disable" not in text:
+        return 0
+    return sum(
+        1 for ln in text.splitlines() if "@ts-ignore" in ln or "@ts-expect-error" in ln or "eslint-disable" in ln
+    )
 
 
-_TS_SCAN_RULES: tuple[tuple[str, re.Pattern[str], tuple[str, ...], bool], ...] = (
-    ("ts_suppression", TS_SUP_RE, ("@ts-", "eslint-disable"), False),
-    ("ts_unsafe_cast", TS_CAST_RE, (" as ",), False),
-    ("ts_non_null", TS_NN_RE, ("!.", "!["), True),
-)
+def _count_ts_cast_lines(text: str) -> int:
+    if " as " not in text:
+        return 0
+    return sum(1 for ln in text.splitlines() if " as " in ln and _TS_CAST_INLINE_RE.search(ln) is not None)
 
 
-def _has_any_token(text: str, tokens: tuple[str, ...]) -> bool:
-    return any(tok in text for tok in tokens)
+def _line_has_ts_nn(ln: str) -> bool:
+    if "!." not in ln and "![" not in ln:
+        return False
+    cln = ln.replace("!==", "").replace("!=", "")
+    return ("!." in cln or "![" in cln) and _TS_NN_INLINE_RE.search(cln) is not None
 
 
-def _ts_rule_text(text: str, *, strip_neq: bool) -> str:
-    return text.replace("!==", "").replace("!=", "") if strip_neq else text
+def _count_ts_nn_lines(text: str) -> int:
+    if "!." not in text and "![" not in text:
+        return 0
+    return sum(1 for ln in text.splitlines() if _line_has_ts_nn(ln))
 
 
 def _scan_ts_text(rel: str, text: str, counts: Counter[str]) -> None:
-    for kind, rx, tokens, strip_neq in _TS_SCAN_RULES:
-        if _has_any_token(text, tokens):
-            _record_ts_hits(f"escape|{rel}|{kind}", rx, _ts_rule_text(text, strip_neq=strip_neq), counts)
+    for kind, hits in (
+        ("ts_suppression", _count_ts_sup_lines(text)),
+        ("ts_unsafe_cast", _count_ts_cast_lines(text)),
+        ("ts_non_null", _count_ts_nn_lines(text)),
+    ):
+        if hits:
+            counts[f"escape|{rel}|{kind}"] += hits
 
 
 def _is_preloaded_py_target(rel: str, tcb_all_set: frozenset[str]) -> bool:

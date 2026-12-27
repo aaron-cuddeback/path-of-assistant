@@ -172,10 +172,14 @@ def _hold_backend_lock(
 
 
 def _prime_single_byte_lockfile(handle: BinaryIO) -> None:
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"\0")
-        handle.flush()
+    fd = handle.fileno()
+    if os.fstat(fd).st_size != 0:
+        return
+    try:
+        os.write(fd, b"\0")
+    except PermissionError as exc:
+        if exc.errno not in (None, errno.EACCES):
+            raise
 
 
 @contextmanager

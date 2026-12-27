@@ -375,13 +375,84 @@ class _ExecAliases:
         if self.os_mods and not _os_aliases_may_exec(self.os_mods, text):
             self.os_mods.clear()
 
+    def prune_unused_asyncio(self, text: str) -> None:
+        if self.asyncio_mods and not _asyncio_aliases_may_exec(self.asyncio_mods, text):
+            self.asyncio_mods.clear()
+
+
+_AST_LEAF_TYPES = (
+    ast.Constant,
+    ast.Name,
+    ast.Load,
+    ast.Store,
+    ast.Del,
+    ast.alias,
+    ast.arg,
+    ast.cmpop,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+)
+_NON_AST_LIST_FIELDS: dict[type[ast.AST], frozenset[str]] = {
+    ast.Global: frozenset({"names"}),
+    ast.Nonlocal: frozenset({"names"}),
+    ast.MatchClass: frozenset({"kwd_attrs"}),
+    ast.Module: frozenset({"type_ignores"}),
+}
+_CHILD_FIELDS_CACHE: dict[type[ast.AST], tuple[str, ...]] = {}
+
+
+def _node_child_fields(node_cls: type[ast.AST]) -> tuple[str, ...]:
+    cached = _CHILD_FIELDS_CACHE.get(node_cls)
+    if cached is None:
+        skip = _NON_AST_LIST_FIELDS.get(node_cls, frozenset())
+        cached = tuple(f for f in node_cls._fields if f != "ctx" and f not in skip)
+        _CHILD_FIELDS_CACHE[node_cls] = cached
+    return cached
+
+
+def _push_ast_list(stack: list[ast.AST], items: list[object]) -> None:
+    for item in items:
+        if isinstance(item, ast.AST):
+            stack.append(item)
+
+
+def _push_ast_children(stack: list[ast.AST], node: ast.AST) -> None:
+    if isinstance(node, _AST_LEAF_TYPES):
+        return
+    for field in _node_child_fields(type(node)):
+        val: object = getattr(node, field, None)
+        if isinstance(val, ast.AST):
+            stack.append(val)
+        elif val and _is_obj_list(val):
+            _push_ast_list(stack, val)
+
+
+def _walk_ast_fast(root: ast.AST) -> list[ast.AST]:
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [root]
+    while stack:
+        cur = stack.pop()
+        nodes.append(cur)
+        _push_ast_children(stack, cur)
+    return nodes
+
+
+def _asyncio_aliases_may_exec(asyncio_mods: set[str], text: str) -> bool:
+    mods = "|".join(re.escape(m) for m in sorted(asyncio_mods))
+    pat = (
+        rf"\b(?:{mods})\b\s*(?:\.\s*(?:create_subprocess_exec|create_subprocess_shell|subprocess|__getattribute__)\b"
+        rf"|[,\)\]\}}])|=\s*(?:{mods})\b(?!\s*\.)"
+    )
+    return re.search(pat, text) is not None
+
 
 _OS_EXEC_ALT = "|".join(sorted(OS_EXEC_FUNCS))
 
 
 def _os_aliases_may_exec(os_mods: set[str], text: str) -> bool:
     mods = "|".join(re.escape(m) for m in sorted(os_mods))
-    pat = rf"\b(?:{mods})\b\s*(?:\.\s*(?:__getattribute__|{_OS_EXEC_ALT})\b|[,\)\]\}}])|=\s*(?:{mods})\b"
+    pat = rf"\b(?:{mods})\b\s*(?:\.\s*(?:__getattribute__|{_OS_EXEC_ALT})\b|[,\)\]\}}])|=\s*(?:{mods})\b(?!\s*\.)"
     return re.search(pat, text) is not None
 
 
@@ -480,7 +551,7 @@ def _collect_ast_exec_inputs(tree: ast.Module) -> tuple[_ExecAliases, list[ast.C
     aliases = _ExecAliases()
     calls: list[ast.Call] = []
     value_roots: list[ast.expr] = []
-    for node in ast.walk(tree):
+    for node in _walk_ast_fast(tree):
         if isinstance(node, ast.Import):
             _record_exec_import(node, aliases)
             continue
@@ -693,7 +764,9 @@ def _gather_exec_hits(
     return sorted(hits)
 
 
-_NONTOP_IMPORT_RE = re.compile(r"(?m)(?:^[ \t]+|;[ \t]*)(?:import|from)\b")
+_NONTOP_IMPORT_RE = re.compile(
+    r"(?m)(?:^[ \t]+|;[ \t]*)(?:import\s+[^\n#]*\b(?:subprocess|os|asyncio|pty|importlib|builtins)\b|from\s+(?:subprocess|os|asyncio(?:\.subprocess)?|pty|importlib|builtins)\b)"
+)
 
 
 def _collect_top_aliases(tree: ast.Module) -> _ExecAliases:
@@ -711,6 +784,7 @@ def _top_imports_lack_exec(tree: ast.Module, text: str) -> bool:
         return False
     aliases = _collect_top_aliases(tree)
     aliases.prune_unused_os(text)
+    aliases.prune_unused_asyncio(text)
     return not (aliases.has_exec() or aliases.has_dyn_import(text))
 
 
@@ -722,6 +796,7 @@ def _count_exec_call_sites_text(filename: str, text: str) -> list[tuple[int, str
         return []
     aliases, calls, value_roots = _collect_ast_exec_inputs(tree)
     aliases.prune_unused_os(text)
+    aliases.prune_unused_asyncio(text)
     flags = (aliases.has_exec(), aliases.has_dyn_import(text))
     return _gather_exec_hits(calls, value_roots, aliases, flags) if any(flags) else []
 
@@ -2442,7 +2517,7 @@ def _scan_scope(
 ) -> None:
     mod, owner = scope
     roots, edges = graph
-    for cur in ast.walk(node):
+    for cur in _walk_ast_fast(node):
         if isinstance(cur, (ast.Name, ast.Attribute)) and isinstance(cur.ctx, ast.Load):
             _record_candidate_edge(_resolve_load_candidate(cur, mod, context), owner, roots, edges)
 
@@ -2506,13 +2581,17 @@ def _is_test_py_file(rel: str, p: Path) -> bool:
     return p.name.startswith("test_") and "/tests/" in f"/{rel}"
 
 
-def _build_f12_non_test_re(mods: set[str]) -> re.Pattern[bytes]:
+def _build_f12_non_test_re(mods: set[str]) -> tuple[re.Pattern[bytes], re.Pattern[bytes]]:
     parts = b"|".join(re.escape(m.encode("utf-8")) for m in sorted(mods))
-    return re.compile(
-        rb"(?m)^[ \t]*(?:from\s+\.+\s+import\s*\(|from\s+(?:\.+|(?:backend\.)?app)[\w.]*\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:"
+    wave_re = re.compile(
+        rb"(?m)^[ \t]*(?:from\s+\.+\s+import\s*\(|from\s+(?:\.+|(?:backend\.)?app(?:\.(?:"
+        + parts
+        + rb"))?)\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:"
         + parts
         + rb")\b)"
     )
+    token_re = re.compile(rb"\b(?:" + parts + rb")\b|import\s+\*")
+    return wave_re, token_re
 
 
 def _build_f12_test_hint_re(
@@ -2571,14 +2650,15 @@ def _select_f12_non_test_batch(
     non_test_files: list[tuple[str, Path, bytes]],
     parsed_rels: set[str],
     cand_mods: set[str],
-    wave_re: re.Pattern[bytes],
+    patterns: tuple[re.Pattern[bytes], re.Pattern[bytes]],
 ) -> list[tuple[str, Path, bytes]]:
+    wave_re, token_re = patterns
     batch: list[tuple[str, Path, bytes]] = []
     for item in non_test_files:
         rel, _, raw = item
         if rel in parsed_rels:
             continue
-        if _module_from_rel(rel) in cand_mods or wave_re.search(raw) is not None:
+        if _module_from_rel(rel) in cand_mods or (wave_re.search(raw) is not None and token_re.search(raw) is not None):
             batch.append(item)
     return batch
 
@@ -2730,6 +2810,7 @@ def main() -> int:
         failures = _run_all_rules(target)
     finally:
         _ACTIVE_SNAPSHOT.clear()
+        _AST_CACHE.clear()
     elapsed = time.monotonic() - t0
     if failures:
         print("\n".join(failures))

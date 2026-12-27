@@ -27,52 +27,7 @@ F13_ENFORCED_PREFIXES = (
     ".agents/",
     "tests/",
 )
-F13_LEGACY_SNAPSHOT: dict[str, tuple[str, int]] = {
-    "backend/app/agent.py": ("5c71c32945562127", 29),
-    "backend/app/ai/mcp_chat.py": ("4ae66ad5798475fd", 5),
-    "backend/app/app_settings.py": ("a7619067269304ca", 1),
-    "backend/app/build_guide.py": ("4877d4e4b9e6efb2", 7),
-    "backend/app/client_log.py": ("82f0b2724f9f01c5", 4),
-    "backend/app/item_compare.py": ("bd3eb4a2a70a9cda", 9),
-    "backend/app/item_parser.py": ("3fd50fff3fb2f7cf", 6),
-    "backend/app/item_ratings.py": ("27667e952a80d2ef", 2),
-    "backend/app/item_text_table.py": ("9d466c6a4f8d4e18", 14),
-    "backend/app/item_translate.py": ("1d5cdc4b44be16a1", 5),
-    "backend/app/item_upgrades.py": ("fab1748dab820f0f", 3),
-    "backend/app/item_value.py": ("461a2c63767378e5", 3),
-    "backend/app/main.py": ("5b5677dcadcd3445", 27),
-    "backend/app/mobalytics_parser.py": ("eb613e11c3c8ccbf", 10),
-    "backend/app/passive_respec.py": ("060e41bd23e7ec5b", 14),
-    "backend/app/passive_tree.py": ("7b67c29bb9634e67", 11),
-    "backend/app/pob_details.py": ("3bdabb5435b314ca", 8),
-    "backend/app/pob_engine/worker.py": ("526fe79bd82aa59e", 3),
-    "backend/app/pob_gems.py": ("2d4325688dc36949", 2),
-    "backend/app/pob_parser.py": ("4f84ddc30c12c919", 28),
-    "backend/app/rune_advice.py": ("f94ea73017dd5b4d", 5),
-    "backend/app/security/pob_sandbox.py": ("8b7b251554afbe37", 7),
-    "backend/app/sessions.py": ("b19845d00564fd19", 7),
-    "backend/app/squire.py": ("6e4eb2d5ec0f31fe", 13),
-    "backend/app/support_advice.py": ("4768933bb904f0e6", 3),
-    "backend/app/tools/equip_compared.py": ("2f31fa81eabe7cae", 1),
-    "backend/app/tools/trade.py": ("bf4097893068daa5", 17),
-    "backend/app/tools/trade_price.py": ("613472f08b741f70", 12),
-    "backend/app/tools/wiki.py": ("15619a612b9c479b", 5),
-    "backend/app/weapon_dps.py": ("a40b737231923cb0", 1),
-    "backend/app/weighted_trade.py": ("5dd1579cad25655f", 2),
-    "backend/evals/run_eval.py": ("854219d33b8f3a46", 6),
-    "backend/mcp_server.py": ("d6cd4dc58b7f29b2", 3),
-    "backend/overlay_app.py": ("b3519e405faf0577", 11),
-    "backend/scripts/poe2_tool.py": ("212a9d4d1b5b31ff", 3),
-    "backend/scripts/update_gem_passive_text.py": ("556d53edc83ceb4a", 2),
-    "backend/scripts/update_item_translations.py": ("5b0184318865fbe7", 3),
-    "backend/scripts/update_tree.py": ("36b4e89c618cfc23", 7),
-    "backend/scripts/update_weapon_bases.py": ("d6d2635f1e480a1c", 2),
-    "backend/tests/test_overlay_equip.py": ("c2d973271f69584c", 2),
-    "backend/tests/test_passive_respec.py": ("cca9c8fbf2af8d8b", 7),
-    "backend/tests/test_passive_tree.py": ("75f12f5423ddd3ca", 1),
-    "backend/tests/test_pob_engine.py": ("9807868683882ed3", 3),
-    "backend/tests/test_pob_sandbox.py": ("80f355618126b417", 2),
-}
+F13_LEGACY_SNAPSHOT: dict[str, tuple[str, int]] = {}
 
 _F13_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _F13_BRANCH_NODES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.match_case)
@@ -155,6 +110,9 @@ def _next_expr_depth(cur: ast.AST, depth: int) -> int:
     return depth + 1 if isinstance(cur, ast.IfExp) else depth
 
 
+_F13_LEAF_NODES = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.alias, ast.arg)
+
+
 def _expr_nesting_depth(root_expr: ast.AST, base_depth: int) -> int:
     best = base_depth
     stack: list[tuple[ast.AST, int]] = [(root_expr, base_depth)]
@@ -164,6 +122,8 @@ def _expr_nesting_depth(root_expr: ast.AST, base_depth: int) -> int:
             continue
         next_depth = _next_expr_depth(cur, depth)
         best = max(best, next_depth)
+        if isinstance(cur, _F13_LEAF_NODES):
+            continue
         stack.extend((child, next_depth) for child in ast.iter_child_nodes(cur))
     return best
 
@@ -332,9 +292,9 @@ def _check_fn_ccn_violation(rel: str, fn: _FuncNode, ccn: int) -> str | None:
 
 
 def _check_fn_nesting_violation(rel: str, fn: _FuncNode, fn_src: str) -> str | None:
-    if len(_F13_NEST_KW_RE.findall(fn_src)) <= F13_MAX_NESTING:
+    if not _chunk_may_exceed_nesting(fn_src):
         return None
-    nesting = _measure_fn_nesting(fn, has_ternary=" else " in fn_src)
+    nesting = _measure_fn_nesting(fn, has_ternary=(" else " in fn_src and " if " in fn_src))
     if nesting <= F13_MAX_NESTING:
         return None
     return (
@@ -366,13 +326,16 @@ def _fn_ccn_if_needed(fn: _FuncNode, fn_src: str, span: int) -> int:
 def _collect_fn_shape_violations(rel: str, fn: _FuncNode, lines: list[str]) -> list[str]:
     end_ln = min(len(lines), fn.end_lineno or fn.lineno)
     span = end_ln - fn.lineno + 1
+    sig_err = _check_fn_signature_ceiling(rel, fn)
     fn_src = "\n".join(lines[fn.lineno - 1 : end_ln])
+    if span <= 5 and len(fn_src) < 120 and ";" not in fn_src:
+        return [sig_err] if sig_err is not None else []
     ccn = _fn_ccn_if_needed(fn, fn_src, span)
     checks = (
         _check_fn_ccn_violation(rel, fn, ccn),
         _check_fn_nesting_violation(rel, fn, fn_src),
         _check_fn_nloc_violation(rel, fn, lines, (span, ccn)),
-        _check_fn_signature_ceiling(rel, fn),
+        sig_err,
     )
     return [err for err in checks if err is not None]
 
@@ -398,7 +361,7 @@ def _count_balanced_commas(tail: str) -> int:
     commas = 0
     for ch in tail:
         depth += _BRACKET_DELTA.get(ch, 0)
-        if depth == 0:
+        if depth == 0 or (depth == 1 and ch in "*="):
             return commas
         commas += int(ch == "," and depth == 1)
     return F13_MAX_POS_PARAMS
@@ -406,29 +369,36 @@ def _count_balanced_commas(tail: str) -> int:
 
 def _def_param_comma_bound(chunk: str) -> int:
     open_idx = chunk.find("(")
-    return F13_MAX_POS_PARAMS if open_idx < 0 else _count_balanced_commas(chunk[open_idx:])
+    if open_idx < 0:
+        return F13_MAX_POS_PARAMS
+    colon_nl = chunk.find(":\n", open_idx)
+    header = chunk[open_idx : colon_nl if colon_nl > open_idx else len(chunk)]
+    total_commas = header.count(",")
+    return total_commas if total_commas < F13_MAX_POS_PARAMS else _count_balanced_commas(header)
 
 
 def _blank_triple_quotes(match: re.Match[str]) -> str:
     return "\n" * match.group(0).count("\n")
 
 
-def _distinct_code_indents(stripped: str) -> int:
-    return len({len(ln) - len(ln.lstrip()) for ln in stripped.splitlines() if _is_counted_code_line(ln)})
+_F13_CTRL_LINE_RE = re.compile(r"^[ \t]*(?:(?:async[ \t]+)?(?:for|with)\b|if\b|while\b|try\b|match\b)")
+_F13_TERNARY_ELSE_RE = re.compile(r"\belse\b(?!\s*:)")
 
 
 def _chunk_may_exceed_nesting(stripped: str) -> bool:
-    if len(_F13_NEST_KW_RE.findall(stripped)) <= F13_MAX_NESTING:
-        return False
-    if " else " in stripped or _F13_INLINE_SUITE_RE.search(stripped) is not None:
+    if ":" in stripped and _F13_INLINE_SUITE_RE.search(stripped) is not None:
         return True
-    return _distinct_code_indents(stripped) > F13_MAX_NESTING + 1
+    ctrl_indents = {len(ln) - len(ln.lstrip()) for ln in stripped.splitlines() if _F13_CTRL_LINE_RE.match(ln)}
+    ternary_ub = len(_F13_TERNARY_ELSE_RE.findall(stripped)) if "else" in stripped else 0
+    return len(ctrl_indents) + ternary_ub > F13_MAX_NESTING
 
 
 def _body_chunk_exceeds_bounds(stripped: str) -> bool:
     if stripped.count("def ") > 1 or stripped.count("\n") > F13_MAX_NLOC:
         return True
-    return len(_F13_BRANCH_KW_RE.findall(stripped)) >= F13_MAX_CCN or _chunk_may_exceed_nesting(stripped)
+    if len(stripped) >= 40 and len(_F13_BRANCH_KW_RE.findall(stripped)) >= F13_MAX_CCN:
+        return True
+    return _chunk_may_exceed_nesting(stripped)
 
 
 def _def_chunk_needs_ast(stripped: str, *, check_sig: bool) -> bool:
@@ -468,17 +438,14 @@ def _scan_f13_candidate_spans(
     spans: list[tuple[int, int]],
     filename: str,
 ) -> list[str] | None:
-    violations: list[str] = []
+    sparse_lines = [""] * len(lines)
     for start_idx, end_idx in spans:
-        raw_chunk = "\n".join(lines[start_idx:end_idx])
-        try:
-            chunk_tree = ast.parse(raw_chunk, filename=filename)
-        except SyntaxError:
-            return None
-        if start_idx:
-            ast.increment_lineno(chunk_tree, start_idx)
-        violations.extend(_scan_f13_tree(rel, chunk_tree, lines))
-    return violations
+        sparse_lines[start_idx:end_idx] = lines[start_idx:end_idx]
+    try:
+        chunk_tree = ast.parse("\n".join(sparse_lines), filename=filename)
+    except SyntaxError:
+        return None
+    return _scan_f13_tree(rel, chunk_tree, lines)
 
 
 def _mask_triple_strings(src: str, lines: list[str]) -> list[str]:

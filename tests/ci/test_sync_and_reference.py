@@ -653,3 +653,29 @@ def test_gen_reference_walk_fallback_and_cli_branches(
     assert gr._json_record_count(42) == "int"
     assert gr._collect_data_tables(repo, ["backend/data/missing.json"]) == []
 
+
+def test_prime_single_byte_lockfile_handles_eacces_and_reraises_eperm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    import errno
+
+    sd = load_script("sync_game_data")
+    lock_path = tmp_path / "sync.lock"
+
+    def _raise_eacces(_fd: int, _data: bytes) -> int:
+        raise PermissionError(errno.EACCES, "locked by peer")
+
+    def _raise_eperm(_fd: int, _data: bytes) -> int:
+        raise PermissionError(errno.EPERM, "unexpected permission error")
+
+    with lock_path.open("a+b") as handle:
+        monkeypatch.setattr(sd.os, "write", _raise_eacces)
+        sd._prime_single_byte_lockfile(handle)
+
+    with lock_path.open("a+b") as handle:
+        monkeypatch.setattr(sd.os, "write", _raise_eperm)
+        with pytest.raises(PermissionError, match="unexpected permission error"):
+            sd._prime_single_byte_lockfile(handle)
+
