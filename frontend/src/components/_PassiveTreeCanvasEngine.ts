@@ -995,11 +995,12 @@ export function buildHighlightBadgeSpec(
   t: ReturnType<typeof useI18n>["t"]
 ): HighlightBadgeSpec | null {
   if (!highlightedNode) return null;
-  const theme = HIGHLIGHT_BADGE_THEMES[highlightedNode.action];
-  const isUnallocated = highlightedNode.action === "add" || highlightedNode.action === "neutral";
-  const label = isUnallocated
-    ? formatAddOrNeutralBadge(highlightedNode.action, previewPath, t)
-    : formatRemoveOrAllocatedBadge(highlightedNode, t);
+  const { action } = highlightedNode;
+  const theme = HIGHLIGHT_BADGE_THEMES[action];
+  const label =
+    action === "add" || action === "neutral"
+      ? formatAddOrNeutralBadge(action, previewPath, t)
+      : formatRemoveOrAllocatedBadge(highlightedNode, t);
   return { ...theme, label };
 }
 
