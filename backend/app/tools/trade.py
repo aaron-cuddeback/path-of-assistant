@@ -155,7 +155,7 @@ _SPACES_RE = re.compile(r"\s+")
 
 # Loose shorthand ('fire res 30', 'movement speed'). A stat is "close" to it when it holds every
 # word of the query and nothing else but these grammar words.
-# Words are compared folded (see _fold_word): 'adds' is 'add'.
+# Words are compared folded (see _trade_stats.fold_word): 'adds' is 'add'.
 _FILLER_WORDS = frozenset({"to", "of", "increased", "maximum", "total", "add", "all", "rating", "local"})
 # 'maximum' is grammar in '# to maximum Life' but the point of '#% to Maximum Fire Resistance'.
 _CAP_WORDS = frozenset({"resistance", "block"})

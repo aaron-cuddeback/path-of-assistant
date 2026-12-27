@@ -11,42 +11,13 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Required, TypedDict
 
 from app._pob_xml_types import as_dict, as_dict_list, as_str, as_str_list
 from app.pob_engine import find_pob2_install, pob_engine
 
 logger = logging.getLogger(__name__)
 
-
-class GemDict(TypedDict, total=False):
-    """Typed schema for a PoB2 gem entry returned by load_gems()."""
-
-    name: Required[str]
-    id: str
-    type: str
-    tags: str
-    description: str
-    family: str
-    weapon: str
-    tier: int | None
-    effects: list[str]
-    effects_max: list[str]
-    types: list[str]
-    exclude: list[str]
-    require: list[str]
-    minion_types: list[str]
-    support: bool
-    legacy: bool
-    hidden: bool
-    from_item: bool
-    from_tree: bool
-    lineage: bool
-    enabled: bool
-    unsupportable: bool
-    ignore_minion: bool
-
-
+GemDict = dict[str, object]
 GemList = list[GemDict]
 
 
@@ -85,30 +56,6 @@ def _stamp(install: Path) -> str:
     return f"{_FORMAT}|" + "|".join(parts)
 
 
-def _opt_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _to_gem_dict(raw: Mapping[str, object]) -> GemDict:
-    gem: GemDict = {"name": as_str(raw.get("name"))}
-    for key in ("id", "type", "tags", "description", "family", "weapon"):
-        if key in raw:
-            gem[key] = as_str(raw[key])
-    if "tier" in raw:
-        gem["tier"] = _opt_int(raw["tier"])
-    for key in ("effects", "effects_max", "types", "exclude", "require", "minion_types"):
-        if key in raw:
-            gem[key] = as_str_list(raw[key])
-    for key in ("support", "legacy", "hidden", "from_item", "from_tree", "lineage", "enabled", "unsupportable", "ignore_minion"):
-        if key in raw:
-            gem[key] = bool(raw[key])
-    return gem
-
-
-def _wrap_gem_list(gems: Sequence[Mapping[str, object]]) -> GemList:
-    return [_to_gem_dict(g) for g in gems]
-
-
 def _read_cached_gems(stamp: str) -> GemList | None:
     try:
         raw: object = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
@@ -118,7 +65,7 @@ def _read_cached_gems(stamp: str) -> GemList | None:
     if cached.get("stamp") != stamp:
         return None
     gems = as_dict_list(cached.get("gems"))
-    return _wrap_gem_list(gems) if gems else None
+    return gems if gems else None
 
 
 def _write_cached_gems(stamp: str, gems: Sequence[Mapping[str, object]]) -> None:
@@ -143,7 +90,7 @@ def load_gems() -> GemList | None:
     if not gems:
         return None
     _write_cached_gems(stamp, gems)
-    return _wrap_gem_list(gems)
+    return gems
 
 
 def _apply_stack_token(stack: list[bool], token: str, types: set[str]) -> None:
