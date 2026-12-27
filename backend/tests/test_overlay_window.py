@@ -351,11 +351,14 @@ def test_save_anchor_and_hotkey_handle_oserror(tmp_path: Path):
     blocker.write_text("x", encoding="utf-8")
     oa._save_anchor(blocker / "anchor.json", (1, 2, "left"))
     oa._save_hotkey(blocker / "hotkey.json", (0x75, 0, "F6"))
+    assert blocker.read_text(encoding="utf-8") == "x"
+    assert not (blocker / "anchor.json").exists()
+    assert not (blocker / "hotkey.json").exists()
 
 
 # --- Overlay helpers, token, HTTP, ports, backend lifecycle ---
 
-def test_overlay_helpers_unit():
+def test_overlay_coercion_and_hotkey_helpers():
     assert oh.as_int(True) == 1
     assert oh.as_int("42") == 42
     assert oh.as_int("bad", 7) == 7
@@ -363,6 +366,9 @@ def test_overlay_helpers_unit():
     assert oh.opt_float_pref({"opacity": True}, "opacity") is None
     assert oh.should_release_hotkey(None, (1, 0, "a"), want=True) is False
     assert oh.should_release_hotkey((1, 0, "a"), (1, 0, "a"), want=False) is True
+
+
+def test_overlay_transition_url_and_geometry_helpers():
     assert oh.auto_hide_transition(is_poe_or_self=True, hidden_by_focus=True) == "show"
     assert oh.auto_hide_transition(is_poe_or_self=False, hidden_by_focus=False) == "hide"
     assert oh.auto_hide_transition(is_poe_or_self=True, hidden_by_focus=False) is None
@@ -745,7 +751,7 @@ def test_overlay_bridge_forwarding(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert bridge.close_overlay()["ok"] is True
 
 
-def test_main_and_missing_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_main_starts_overlay_and_terminates_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(oa, "LOG_PATH", tmp_path / "overlay.log")
     monkeypatch.setattr(oa.sys, "argv", ["overlay_app.py", "--port", "9100", "--mode", "drawer"])
     win = _FakeWindow()
@@ -769,6 +775,11 @@ def test_main_and_missing_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     oa.main()
     assert terminated == [True]
 
+
+def test_main_exits_when_webview_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setattr(oa, "LOG_PATH", tmp_path / "overlay.log")
+    monkeypatch.setattr(oa.sys, "argv", ["overlay_app.py", "--port", "9100", "--mode", "drawer"])
+    monkeypatch.setattr(oa, "_configure_logging", lambda: None)
     monkeypatch.setattr(oa.importlib, "import_module", lambda name: (_ for _ in ()).throw(ImportError("no webview")))
     with pytest.raises(SystemExit):
         oa.main()

@@ -17,6 +17,7 @@ from app.tools._trade_types import (
     is_finite_number,
     is_obj_list,
     is_obj_tuple,
+    put_query_filter,
     to_dict_list,
     to_obj_list,
     to_range,
@@ -431,7 +432,7 @@ def _apply_category_filter(state: QueryState, translate_name: TranslateNameFn) -
         return
     cat = _resolve_category_with_translation(state, category, translate_name)
     if cat:
-        state.put("type_filters", "category", {"option": cat})
+        put_query_filter(state.filters, "type_filters", "category", {"option": cat})
     else:
         state.warnings.append(f"Unknown item category '{category}'; ignored.")
         state.unresolved.append(f"category: {category}")
@@ -442,13 +443,13 @@ def _apply_rarity_and_ilvl(state: QueryState) -> None:
     if raw_rarity:
         rarity = str(raw_rarity).lower()
         if rarity in _VALID_RARITIES:
-            state.put("type_filters", "rarity", {"option": rarity})
+            put_query_filter(state.filters, "type_filters", "rarity", {"option": rarity})
         else:
             state.warnings.append(f"Unknown rarity '{raw_rarity}'; ignored.")
             state.unresolved.append(f"rarity: {raw_rarity}")
     min_ilvl = state.amount("min_item_level")
     if min_ilvl is not None:
-        state.put("type_filters", "ilvl", {"min": min_ilvl})
+        put_query_filter(state.filters, "type_filters", "ilvl", {"min": min_ilvl})
 
 
 def _apply_corrupted_filter(state: QueryState) -> None:
@@ -456,7 +457,7 @@ def _apply_corrupted_filter(state: QueryState) -> None:
     if corrupted is None:
         return
     flag = corrupted.strip().lower() not in _FALSE_STRINGS if isinstance(corrupted, str) else bool(corrupted)
-    state.put("misc_filters", "corrupted", {"option": "true" if flag else "false"})
+    put_query_filter(state.filters, "misc_filters", "corrupted", {"option": "true" if flag else "false"})
 
 
 def _normalize_price_currency(state: QueryState) -> str:
@@ -474,7 +475,7 @@ def _apply_corrupted_and_price(state: QueryState) -> None:
     max_price = state.amount("max_price", "a price cannot be negative")
     if max_price is None:
         return
-    state.put("trade_filters", "price", {"max": max_price, "option": _normalize_price_currency(state)})
+    put_query_filter(state.filters, "trade_filters", "price", {"max": max_price, "option": _normalize_price_currency(state)})
 
 
 def apply_type_and_misc_filters(state: QueryState, translate_name: TranslateNameFn) -> None:
@@ -483,10 +484,10 @@ def apply_type_and_misc_filters(state: QueryState, translate_name: TranslateName
     for key, trade_key in EQUIPMENT_FILTERS.items():
         rng = to_range(state.amount(f"min_{key}"), state.amount(f"max_{key}"))
         if rng:
-            state.put("equipment_filters", trade_key, rng)
+            put_query_filter(state.filters, "equipment_filters", trade_key, rng)
     max_level = state.amount("max_level")
     if max_level is not None:
-        state.put("req_filters", "lvl", {"max": max_level})
+        put_query_filter(state.filters, "req_filters", "lvl", {"max": max_level})
     _apply_corrupted_and_price(state)
 
 
@@ -888,7 +889,7 @@ def apply_weighted_sum(state: QueryState) -> list[dict[str, object]]:
     weight_filters = [_weight_filter(w) for w in weights]
     stat_groups.insert(0, {"type": "weight", "value": {"min": _weight_min_value(weighted_sum)}, "filters": weight_filters})
     state.query["stats"] = stat_groups
-    state.put("misc_filters", "mirrored", {"option": "false"})
+    put_query_filter(state.filters, "misc_filters", "mirrored", {"option": "false"})
     return weights
 
 

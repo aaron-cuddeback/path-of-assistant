@@ -363,6 +363,68 @@ def poe2_tree_path(
     return {"error": "Give `allocated` (the character's allocated node ids) or `start` (a class or node name)."}
 
 
+_TreeAnchorParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Anchor on the main tree: class name (e.g. 'Monk'), ascendancy name (e.g. 'Invoker'), "
+            "or exact passive node name (e.g. 'Chaos Inoculation'). Ignored when `allocated` is given."
+        ),
+    ),
+]
+_TreeMaxDistParam = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=20,
+        description="Maximum BFS hop radius in passive points from `anchor` or `allocated` (1-20, default 8).",
+    ),
+]
+_TreeStatFilterParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional case-insensitive keywords required in node name or stats (e.g. 'crit', 'evasion', "
+            "'lightning penetration'). Omit to list all nearby Keystones and Notables."
+        )
+    ),
+]
+_TreeLimitParam = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=25,
+        description="Maximum number of nearby nodes to return (1-25, default 12).",
+    ),
+]
+_TreeAllocatedParam = Annotated[
+    list[str] | None,
+    Field(
+        description=(
+            "The character's allocated passive node ids. When given, lists unallocated Keystones and Notables "
+            "nearest to the allocated tree instead of `anchor`."
+        ),
+    ),
+]
+_TreeClassParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants "
+            "when searching from `allocated` or a node `anchor`."
+        ),
+    ),
+]
+_TreeAscendancyParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants."
+        ),
+    ),
+]
+
+
 @mcp.tool(
     title="Find Nearby PoE 2 Passive Notables",
     description=(
@@ -376,66 +438,13 @@ def poe2_tree_path(
 )
 @_reports_errors
 def poe2_tree_nearby(
-    anchor: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Anchor on the main tree: class name (e.g. 'Monk'), ascendancy name (e.g. 'Invoker'), "
-                "or exact passive node name (e.g. 'Chaos Inoculation'). Ignored when `allocated` is given."
-            ),
-        ),
-    ] = None,
-    max_distance: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=20,
-            description="Maximum BFS hop radius in passive points from `anchor` or `allocated` (1-20, default 8).",
-        ),
-    ] = 8,
-    stat_filter: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional case-insensitive keywords required in node name or stats (e.g. 'crit', 'evasion', "
-                "'lightning penetration'). Omit to list all nearby Keystones and Notables."
-            )
-        ),
-    ] = None,
-    limit: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=25,
-            description="Maximum number of nearby nodes to return (1-25, default 12).",
-        ),
-    ] = 12,
-    allocated: Annotated[
-        list[str] | None,
-        Field(
-            description=(
-                "The character's allocated passive node ids. When given, lists unallocated Keystones and Notables "
-                "nearest to the allocated tree instead of `anchor`."
-            ),
-        ),
-    ] = None,
-    class_name: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants "
-                "when searching from `allocated` or a node `anchor`."
-            ),
-        ),
-    ] = None,
-    ascendancy: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants."
-            ),
-        ),
-    ] = None,
+    anchor: _TreeAnchorParam = None,
+    max_distance: _TreeMaxDistParam = 8,
+    stat_filter: _TreeStatFilterParam = None,
+    limit: _TreeLimitParam = 12,
+    allocated: _TreeAllocatedParam = None,
+    class_name: _TreeClassParam = None,
+    ascendancy: _TreeAscendancyParam = None,
 ) -> dict[str, object]:
     ids = [str(nid).strip() for nid in (allocated or []) if str(nid).strip()]
     if ids:

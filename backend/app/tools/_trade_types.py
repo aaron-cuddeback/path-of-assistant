@@ -34,13 +34,6 @@ class StatFilter(TypedDict, total=False):
     value: dict[str, Number]
 
 
-class StatGroup(TypedDict, total=False):
-    type: str
-    disabled: bool
-    value: dict[str, Number]
-    filters: list[StatFilter]
-
-
 @dataclass(frozen=True)
 class StatSearchCtx:
     query: str
@@ -60,6 +53,15 @@ def _new_str_dict_list() -> list[dict[str, str]]:
 
 def _new_obj_dict_list() -> list[dict[str, object]]:
     return []
+
+
+def put_query_filter(filters: dict[str, dict[str, object]], group: str, key: str, value: object) -> None:
+    entry = filters.setdefault(group, {"filters": {}, "disabled": False})
+    existing = entry.get("filters")
+    if is_obj_dict(existing):
+        existing[key] = value
+    else:
+        entry["filters"] = {key: value}
 
 
 @dataclass
@@ -106,14 +108,6 @@ class QueryState:
             self.reject(key, raw, why)
             return None
         return parsed
-
-    def put(self, group: str, key: str, value: object) -> None:
-        entry = self.filters.setdefault(group, {"filters": {}, "disabled": False})
-        existing = entry.get("filters")
-        if is_obj_dict(existing):
-            existing[key] = value
-        else:
-            entry["filters"] = {key: value}
 
 
 def is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:

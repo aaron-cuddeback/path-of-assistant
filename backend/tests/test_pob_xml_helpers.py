@@ -126,7 +126,7 @@ def test_active_child_set_no_deprecation_warning() -> None:
     assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
 
 
-def test_xml_types_numeric_and_container_helpers() -> None:
+def test_xml_types_numeric_helpers() -> None:
     assert xml_types.csv_digit_ids("1, abc, 42 ,") == ["1", "42"]
     assert xml_types.csv_digit_ids(None) == []
     assert xml_types.to_number("10.0") == 10
@@ -139,6 +139,9 @@ def test_xml_types_numeric_and_container_helpers() -> None:
     assert xml_types.as_opt_number("3.5") == 3.5
     assert xml_types.as_float("4") == 4.0
     assert xml_types.as_float(None) is None
+
+
+def test_xml_types_dict_and_list_helpers() -> None:
     assert xml_types.is_obj_dict({"a": 1})
     assert xml_types.is_obj_tuple((1, 2))
     assert xml_types.as_dict({1: "x", "a": 2}) == {"a": 2}
@@ -148,6 +151,9 @@ def test_xml_types_numeric_and_container_helpers() -> None:
     assert xml_types.as_list("str") == []
     assert xml_types.as_list((1, 2)) == [1, 2]
     assert xml_types.as_dict_list([{"a": 1}, "bad"]) == [{"a": 1}]
+
+
+def test_xml_types_string_and_mutable_helpers() -> None:
     assert xml_types.as_str(None, "d") == "d"
     assert xml_types.as_str(5) == "5"
     assert xml_types.as_str_list([1, "two"]) == ["1", "two"]

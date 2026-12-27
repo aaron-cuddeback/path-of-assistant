@@ -574,7 +574,7 @@ async def _run_ai_turn(
     timeout_seconds: int,
     image_paths: list[str] | None = None,
     system_instruction: str | None = None,
-) -> AsyncGenerator[dict[str, Any], None]:
+) -> AsyncGenerator[dict[str, object], None]:
     """Delegate one chat turn to the shell-free Gemini + MCP stdio backend."""
     async for ev in stream_gemini_mcp_turn(
         model=model,
@@ -591,15 +591,8 @@ async def run_cli_oneshot(prompt: str, timeout_seconds: int = 90) -> str | None:
     return await oneshot_gemini_text(prompt, timeout_seconds=timeout_seconds)
 
 
-def _save_attached_images(
-    images: list[str],
-    base_dir: Path | None = None,
-) -> tuple[Path | None, list[str]]:
-    """Decode base64 data:image/ URLs into a workspace-local temp dir so all CLI providers can read them."""
-    saved: list[str] = []
-    upload_dir: Path | None = None
-    root_dir = base_dir or TMP_UPLOADS_DIR
-
+def _decode_attached_images(images: list[str]) -> list[tuple[int, str, bytes]]:
+    decoded: list[tuple[int, str, bytes]] = []
     for idx, data_url in enumerate(images, start=1):
         try:
             header, b64_data = data_url.split(",", 1)
@@ -608,25 +601,37 @@ def _save_attached_images(
             raw = base64.b64decode(b64_data, validate=False)
         except (ValueError, IndexError):
             continue
-        if not raw:
-            continue
-        if upload_dir is None:
-            upload_dir = root_dir / uuid.uuid4().hex
-            upload_dir.mkdir(parents=True, exist_ok=True)
-        path = upload_dir / f"screenshot_{idx}{ext}"
-        path.write_bytes(raw)
-        saved.append(str(path))
+        if raw:
+            decoded.append((idx, ext, raw))
+    return decoded
 
+
+def _write_image_file(upload_dir: Path, entry: tuple[int, str, bytes]) -> str:
+    idx, ext, raw = entry
+    path = upload_dir / f"screenshot_{idx}{ext}"
+    path.write_bytes(raw)
+    return str(path)
+
+
+def _save_attached_images(
+    images: list[str],
+    base_dir: Path | None = None,
+) -> tuple[Path | None, list[str]]:
+    """Decode base64 data:image/ URLs into a workspace-local temp dir so all CLI providers can read them."""
+    decoded = _decode_attached_images(images)
+    if not decoded:
+        return None, []
+    root_dir = base_dir or TMP_UPLOADS_DIR
+    upload_dir = root_dir / uuid.uuid4().hex
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    saved = [_write_image_file(upload_dir, entry) for entry in decoded]
     return upload_dir, saved
 
 
 def _cleanup_temp_images(upload_dir: Path | None) -> None:
     if upload_dir is None:
         return
-    try:
-        shutil.rmtree(upload_dir, ignore_errors=True)
-    except OSError:
-        pass
+    shutil.rmtree(upload_dir, ignore_errors=True)
 
 
 _parse_items_for_chat = parse_items_for_chat

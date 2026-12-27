@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -47,6 +48,7 @@ from app.tools._trade_types import CacheMap, Number
 if TYPE_CHECKING:
     from app.item_text_table import ItemTextTable
 
+logger = logging.getLogger(__name__)
 TRADE_SITE = "https://www.pathofexile.com"
 TRADE_DATA_URL = TRADE_SITE + "/api/trade2/data/{kind}"
 TRADE_SEARCH_URL = TRADE_SITE + "/trade2/search/poe2/{league}"
@@ -205,9 +207,9 @@ def _write_disk_cache(path: Path, entries: CacheMap, failed_at: float) -> None:
         os.replace(tmp, path)
     except OSError:
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Failed to remove temporary trade cache %s: %s", tmp, exc)
 
 
 async def _fetch_one_kind(client: httpx.AsyncClient, kind: str) -> list[object]:
@@ -281,12 +283,7 @@ def _game_tables() -> list[ItemTextTable]:
     """Every client-language game text table, so a Spanish or Turkish query both translate."""
     from app.item_text_table import available_languages, load_table
 
-    tables: list[ItemTextTable] = []
-    for lang in available_languages():
-        table = load_table(lang)
-        if table is not None:
-            tables.append(table)
-    return tables
+    return [table for table in map(load_table, available_languages()) if table is not None]
 
 
 def _tr_key(text: str) -> str:
