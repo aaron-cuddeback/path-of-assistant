@@ -1103,7 +1103,7 @@ async def _judge_items_for_chat(item_texts: list[str]) -> list[dict]:
     for text, translated in itertools.zip_longest(texts, translations):
         try:
             request = OverlayCompareRequest(raw_text=text, without_build=True)
-            comparison = (await _compare_item(request, publish=False, translated=translated))["comparison"]
+            comparison = as_dict((await _compare_item(request, publish=False, translated=translated))["comparison"])
         except (HTTPException, ValidationError) as exc:
             logger.info("Pasted item was not judged: %s", exc)
             continue
@@ -1135,18 +1135,18 @@ async def _compare_items_for_chat(session_id: str, item_texts: list[str]) -> lis
                 publish=len(item_texts) == 1,
                 translated=translated,
             )
-            comparison = first["comparison"]
+            comparison = as_dict(first["comparison"])
             if not comparison.get("matched_slot"):
                 continue  # a gem, currency...: nothing to swap
             others = [
                 (
                     await _compare_item(
-                        OverlayCompareRequest(raw_text=text, session_id=session_id, slot_override=s["slot"]),
+                        OverlayCompareRequest(raw_text=text, session_id=session_id, slot_override=str(s["slot"])),
                         publish=False,
                         translated=translated,
                     )
                 )["comparison"]
-                for s in comparison.get("available_slots") or []
+                for s in as_dict_list(comparison.get("available_slots"))
                 if s["slot"] != comparison["matched_slot"]
             ]
         except (HTTPException, ValidationError) as exc:

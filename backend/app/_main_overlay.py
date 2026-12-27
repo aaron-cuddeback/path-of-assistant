@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Sequence, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -605,8 +605,10 @@ class TranslatedCompareOutcome:
 
 
 def chat_api_base_url(server: object) -> str | None:
-    if isinstance(server, (tuple, list)) and len(server) >= 2 and server[1]:
-        return f"http://127.0.0.1:{server[1]}"
+    if isinstance(server, (tuple, list)):
+        seq: Sequence[object] = server
+        if len(seq) >= 2 and seq[1]:
+            return f"http://127.0.0.1:{seq[1]}"
     return None
 
 
@@ -980,7 +982,10 @@ def _require_chat_session(session_id: str | None, store: _StorePort) -> JsonDict
 
 def _chat_compare_cb(session_id: str | None, session: JsonDict | None, compare_fn: Callable[..., object], judge_fn: Callable[..., object]) -> Callable[..., object]:
     if session_id and session and session.get("loaded_build"):
-        return lambda texts: compare_fn(session_id, texts)
+        def _compare_cb(texts: list[str]) -> object:
+            return compare_fn(session_id, texts)
+
+        return _compare_cb
     return judge_fn
 
 
@@ -1033,6 +1038,7 @@ async def run_translate_item_shared(raw_text: str, ctx: OverlayCtx) -> JsonDict:
         return {"ok": False, "error": failed}
     key = ctx.key_fn(raw_text)
     task = _start_or_reuse_translation(ctx, key, raw_text)
+    result: JsonDict
     try:
         result = as_dict(await asyncio.wait_for(asyncio.shield(task), timeout=ctx.timeout_s))
     except TimeoutError:
