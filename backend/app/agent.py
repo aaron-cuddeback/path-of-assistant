@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import collections
 import contextlib
 import functools
 import hashlib
@@ -16,22 +15,44 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from app._agent_build_format import (
+    fill_from_snapshot,
+    flatten_loaded_build,
+    format_character_memory,
+    format_compact_build,
+    format_passive_tree,
+    format_pob_calculated_stats,
+    main_skill_note,
+    main_tree_node_ids,
+)
+from app._agent_text import (
+    ENGLISH_ITEM_TEXT_NOTE as _ENGLISH_ITEM_TEXT_NOTE,
+)
+from app._agent_text import (
+    extract_attached_pasted_items,
+    format_item_value_block,
+    format_not_calculated_block,
+    format_overlay_compare_block,
+    format_recent_history,
+    format_swap_block,
+    parse_items_for_chat,
+    pasted_item_texts,
+    swap_for_prompt,
+)
 from app.ai.mcp_chat import oneshot_gemini_text, resolve_gemini_api_key, stream_gemini_mcp_turn
 from app.app_settings import ui_language
 from app.config import get_settings
-from app.item_compare import apply_english_metrics, character_unavailable, infer_candidate_slots
+from app.item_compare import character_unavailable
 from app.item_parser import (
     ITEM_CLASS_PREFIXES,
     RARITY_PREFIXES,
     is_poe_item_text,
     parse_poe2_items,
-    parse_poe2_items_with_text,
     split_typed_text,
 )
-from app.item_translate import english_text_for_metrics, translate_item_offline
+from app.item_translate import translate_item_offline as translate_item_offline
 from app.passive_respec import MAX_POINTS, take_chat_result
 from app.passive_tree import get_passive_tree
-from app.pob_parser import passives_in_use, weapon_set_node_ids
 from app.sessions import session_store
 from app.squire import format_squire_context
 from app.tools.trade import cached_league
@@ -301,292 +322,28 @@ def _dedupe_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
     return out
 
 
-# The Build Memory window stops typing at the same length (NOTES_MAX in BuildMemoryModal.tsx)
-MEMORY_NOTES_MAX_CHARS = 2000
-
-
 def _format_character_memory(mem: dict[str, Any] | None, max_chars: int = 5200) -> str:
-    if not mem:
-        return ""
-    has_any = any(
-        [
-            mem.get("class_name"),
-            mem.get("ascendancy"),
-            mem.get("level_or_stage"),
-            mem.get("main_skills"),
-            mem.get("equipped_items"),
-            mem.get("passive_nodes"),
-            mem.get("notes"),
-        ]
-    )
-    if not has_any:
-        return ""
-
-    lines: list[str] = ["## PINNED CHARACTER & BUILD MEMORY (ALWAYS REMEMBER THIS CHARACTER)"]
-    identity_parts = [
-        p
-        for p in [
-            mem.get("class_name"),
-            mem.get("ascendancy"),
-            mem.get("level_or_stage"),
-        ]
-        if p
-    ]
-    if identity_parts:
-        lines.append("- **Character:** " + " / ".join(str(p) for p in identity_parts))
-
-    # Before the long lists: the player wrote these, and the end of the block is what gets trimmed
-    notes = str(mem.get("notes") or "").strip()
-    if notes:
-        cut = " ... [notes trimmed]" if len(notes) > MEMORY_NOTES_MAX_CHARS else ""
-        lines.append(f"- **Notes:** {notes[:MEMORY_NOTES_MAX_CHARS]}{cut}")
-
-    skills = mem.get("main_skills") or []
-    if skills:
-        lines.append("- **Main Skills:** " + ", ".join(str(s) for s in skills[:12]))
-
-    passives = mem.get("passive_nodes") or []
-    if passives:
-        lines.append("- **Notable/Keystone Passives:** " + ", ".join(str(n) for n in passives[:25]))
-
-    items = mem.get("equipped_items") or []
-    if items:
-        lines.append("- **Equipped Items:**")
-        for it in items[:15]:
-            if isinstance(it, dict):
-                name = it.get("name") or it.get("base_type") or "Item"
-                rarity = it.get("rarity") or ""
-                dps = it.get("dps")
-                dps_str = (
-                    f" [DPS: {dps.get('total_dps')}]"
-                    if isinstance(dps, dict) and dps.get("total_dps")
-                    else ""
-                )
-                mods = [str(m) for m in (it.get("mods") or [])[:5]]
-                mods_str = (" — " + "; ".join(mods)) if mods else ""
-                lines.append(f"  - {name} ({rarity}){dps_str}{mods_str}")
-            else:
-                lines.append(f"  - {it}")
-
-    block = "\n".join(lines)
-    if len(block) > max_chars:
-        block = block[: max_chars - 20].rstrip() + "\n... [memory trimmed]"
-    return block
+    return format_character_memory(mem, max_chars=max_chars)
 
 
-def _main_skill_note(loaded_build: dict[str, Any]) -> list[str]:
-    """Which skill every DPS number of this build is about, and that the app chose it when it did."""
-    auto = loaded_build.get("auto_main_skill") or {}
-    if auto.get("skill"):
-        return [
-            f"- **DPS is for:** {auto['skill']}. In PoB2 the main skill is {auto.get('selected') or 'another one'}, which deals "
-            f"no damage, so the app calculates every DPS number with {auto['skill']}. Work with these numbers; say once, in "
-            "one short sentence, which skill they are for, and that selecting another damage skill in PoB2 and syncing changes it."
-        ]
-    return [f"- **DPS is for:** {loaded_build['main_skill']}"] if loaded_build.get("main_skill") else []
+_main_skill_note = main_skill_note
 
 
 def _format_pob_calculated_stats(
     pob_stats: dict[str, Any] | None,
     pob_config: dict[str, Any] | None,
 ) -> list[str]:
-    if not pob_stats and not pob_config:
-        return []
-
-    lines: list[str] = [
-        "\n### PoB2 Calculated Stats (Authoritative — datamined & computed by Path of Building 2; use these directly instead of manually summing resistances/DPS)"
-    ]
-
-    if pob_stats:
-        off = pob_stats.get("offence") or {}
-        defn = pob_stats.get("defence") or {}
-        res = pob_stats.get("resistances") or {}
-        attrs = pob_stats.get("attributes") or {}
-
-        off_parts: list[str] = []
-        if off.get("dps") is not None:
-            src = f" ({off['dps_source']})" if off.get("dps_source") else ""
-            off_parts.append(f"DPS: {off['dps']:,.1f}{src}" if isinstance(off["dps"], float) else f"DPS: {off['dps']:,}{src}")
-        if off.get("dps_without_barrage"):
-            off_parts.append(
-                f"DPS without Barrage: {off['dps_without_barrage']:,.1f} (PoB2 counts Barrage's repeats on every shot and "
-                "ignores its cooldown, so the DPS above is an upper bound; sustained DPS lies between the two)"
-            )
-        if off.get("speed") is not None:
-            off_parts.append(f"Rate: {off['speed']}/s")
-        if off.get("crit_chance") is not None:
-            off_parts.append(f"Crit: {off['crit_chance']}%")
-        crit_multi = off.get("crit_multiplier")
-        if isinstance(crit_multi, (int, float)) and not isinstance(crit_multi, bool):
-            # PoB2 stores the multiplier itself: 2 means a critical hit deals 200% (+100% Critical Damage Bonus)
-            percent = crit_multi * 100 if crit_multi < 20 else crit_multi
-            off_parts.append(f"Crit Damage: {percent:g}% of a hit (+{percent - 100:g}% Critical Damage Bonus)")
-        if off.get("hit_chance") is not None:
-            off_parts.append(f"Hit: {off['hit_chance']}%")
-        if off_parts:
-            lines.append("- **Offence:** " + " | ".join(off_parts))
-
-        def_parts: list[str] = []
-        for label, key in (
-            ("Life", "life"),
-            ("ES", "energy_shield"),
-            ("Mana", "mana"),
-            ("Spirit", "spirit"),
-            ("Armour", "armour"),
-            ("Evasion", "evasion"),
-            ("Block", "block_chance"),
-            ("EHP", "ehp"),
-        ):
-            val = defn.get(key)
-            if val is not None and val != 0:
-                suffix = "%" if key == "block_chance" else ""
-                fmt = f"{val:,.0f}" if isinstance(val, (int, float)) and val >= 1000 else f"{val}"
-                def_parts.append(f"{label}: {fmt}{suffix}")
-        if def_parts:
-            lines.append("- **Defence & Pools:** " + " | ".join(def_parts))
-
-        res_parts: list[str] = []
-        for label, key, oc_key in (
-            ("Fire", "fire", "fire_overcap"),
-            ("Cold", "cold", "cold_overcap"),
-            ("Lightning", "lightning", "lightning_overcap"),
-            ("Chaos", "chaos", "chaos_overcap"),
-        ):
-            val = res.get(key)
-            if val is not None:
-                oc = res.get(oc_key)
-                if oc is not None and oc > 0:
-                    res_parts.append(f"{label}: {val}% (+{oc}% overcap)")
-                else:
-                    res_parts.append(f"{label}: {val}%")
-        if res_parts:
-            lines.append("- **Resistances (incl. PoB2 Act penalty):** " + " | ".join(res_parts))
-
-        attr_parts = [
-            f"{label}: {attrs[key]}"
-            for label, key in (("Str", "str"), ("Dex", "dex"), ("Int", "int"))
-            if attrs.get(key) is not None
-        ]
-        if attr_parts:
-            lines.append("- **Attributes:** " + " | ".join(attr_parts))
-
-    if pob_config:
-        cfg_parts: list[str] = []
-        if pob_config.get("resistance_penalty") is not None:
-            cfg_parts.append(f"Res Penalty: {pob_config['resistance_penalty']}%")
-        if pob_config.get("enemy_level") is not None:
-            cfg_parts.append(f"Enemy Lv: {pob_config['enemy_level']}")
-        if pob_config.get("enemy_is_boss"):
-            cfg_parts.append(f"Boss: {pob_config['enemy_is_boss']}")
-        extra_flags = [
-            k
-            for k, v in (pob_config.get("inputs") or {}).items()
-            if v is True and k not in {"resistancePenalty", "enemyLevel", "enemyIsBoss"}
-        ][:8]
-        if extra_flags:
-            cfg_parts.append("Flags: " + ", ".join(extra_flags))
-        if cfg_parts:
-            lines.append("- **PoB2 Config:** " + " | ".join(cfg_parts))
-
-    return lines
+    return format_pob_calculated_stats(pob_stats, pob_config)
 
 
 def _flatten_loaded_build(loaded_build: dict[str, Any]) -> dict[str, Any]:
-    """Accept both build shapes a client can send.
-
-    The web UI sends the active variant flattened (top-level ``items`` / ``skills`` / ``passives``);
-    the build stored on a session keeps them under ``variants[n]``. Without this a client that
-    sends the stored build would silently lose its gear and skills.
-    """
-    if any(loaded_build.get(key) for key in ("items", "skills", "passives")):
-        return loaded_build
-    variants = [v for v in (loaded_build.get("variants") or []) if isinstance(v, dict)]
-    if not variants:
-        return loaded_build
-
-    active = None
-    for key in ("active_variant_idx", "active_variant_index", "activeVariantIdx"):
-        idx = loaded_build.get(key)
-        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(variants):
-            active = variants[idx]
-            break
-    if active is None:
-        wanted_id = loaded_build.get("active_variant_id")
-        wanted_title = loaded_build.get("active_variant_title")
-        active = next((v for v in variants if wanted_id and v.get("id") == wanted_id), None) or next(
-            (v for v in variants if wanted_title and v.get("title") == wanted_title), None
-        )
-    if active is None:
-        active = variants[0]
-
-    return {
-        **loaded_build,
-        "active_variant_title": loaded_build.get("active_variant_title") or active.get("title") or "",
-        "items": active.get("items") or [],
-        "skills": active.get("skills") or [],
-        "passives": active.get("passives") or {},
-        "swap_items": active.get("swap_items") or [],
-    }
-
-
-def _gem_label(gem: dict[str, Any], fallback: str) -> str:
-    """'Lightning Arrow (Lv 7, 12% quality)'. Level 1 with no quality adds nothing, so it is left out."""
-    name = _skill_name(gem.get("name")) or fallback
-    bits: list[str] = []
-    level = gem.get("level")
-    if isinstance(level, (int, float)) and not isinstance(level, bool) and level > 1:
-        bits.append(f"Lv {int(level)}")
-    quality = gem.get("quality")
-    if isinstance(quality, (int, float)) and not isinstance(quality, bool) and quality > 0:
-        bits.append(f"{int(quality)}% quality")
-    return f"{name} ({', '.join(bits)})" if bits else name
-
-
-# PoB2's own pseudo-skills (how it calculates Thorns damage), not skills the character has
-_INTERNAL_SKILL_IDS = {"ThornsPlayer"}
-_INTERNAL_SKILL_ID_RE = re.compile(r"^[A-Z][A-Za-z0-9]*Player$")
-
-
-def _skill_name(raw: Any) -> str:
-    """A skill's display name; builds stored before the import named granted skills hold ids like 'ManaDrainPlayer'."""
-    name = str(raw or "").strip()[:80]
-    if _INTERNAL_SKILL_ID_RE.match(name):
-        name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name[: -len("Player")]).strip() or name
-    return name
-
-
-def _format_skills(skills: list[dict[str, Any]]) -> list[str]:
-    out: list[str] = []
-    for sk in skills:
-        if not isinstance(sk, dict) or str(sk.get("name") or "") in _INTERNAL_SKILL_IDS:
-            continue
-        if len(out) >= 14:
-            break
-        label = _gem_label(sk, "Skill")
-        source = str(sk.get("source") or "")
-        if source.startswith("Item:"):
-            label += f" (granted by {source.rsplit(':', 1)[-1][:60]})"
-        supports = [
-            _gem_label(sub, "") for sub in (sk.get("supports") or [])[:8] if isinstance(sub, dict) and sub.get("name")
-        ]
-        out.append(f"- **{label}**: {', '.join(supports)}" if supports else f"- **{label}**")
-    return ["\n### Skills & Supports (gem level shown when above 1)", *out] if out else []
+    """Accept both build shapes a client can send (flattened or variants[n])."""
+    return flatten_loaded_build(loaded_build)
 
 
 def _main_tree_node_ids(selected_ids: list[Any] | None) -> list[str]:
     """The allocated ids a passive route can start from (main tree, known to the local tree data)."""
-    ids = [str(n) for n in (selected_ids or [])]
-    if not ids:
-        return []
-    try:
-        from app.passive_tree import get_passive_tree
-
-        tree = get_passive_tree()
-    except Exception as exc:  # tree data missing or unreadable
-        logger.warning("Passive tree unavailable: %s", exc)
-        return []
-    canonical_ids = [tree.canonical_id(nid) for nid in ids]
-    return [nid for nid in dict.fromkeys(canonical_ids) if tree._is_traversable_main(nid)]
+    return main_tree_node_ids(selected_ids)
 
 
 def _allocated_node_ids(loaded_build: dict[str, Any] | None) -> list[str]:
@@ -654,168 +411,7 @@ def _passive_plan_block(
     )
 
 
-def _format_passive_tree(
-    passives: dict[str, Any],
-    class_name: str | None = None,
-    ascendancy: str | None = None,
-) -> list[str]:
-    """Every allocated passive: named nodes with their stats, small nodes counted and summed.
-
-    Worked out from the stored node ids at prompt time, so sessions imported before this existed
-    get the full tree too. Without ids the local tree knows (a build can lack them) only the stored
-    keystone / notable names are listed and the model is told the list is partial.
-    """
-    selected_ids = [str(n) for n in (passives.get("selected_ids") or [])]
-    # PoB2 lists every weapon set's passives among the allocated nodes, but only one set applies at a
-    # time: count the shared nodes plus the set PoB2 calculates with, and list the others apart.
-    ws_ids, active_set = weapon_set_node_ids(passives)
-    inactive_ids = {nid for key, ids in ws_ids.items() if key != active_set for nid in ids}
-    counted_ids = [nid for nid in selected_ids if nid not in inactive_ids]
-    summary: dict[str, Any] | None = None
-    inactive_summaries: dict[str, dict[str, Any]] = {}
-    if selected_ids:
-        try:
-            from app.passive_tree import get_passive_tree
-
-            tree = get_passive_tree().for_character(class_name or "", ascendancy or "")
-            summary = tree.summarize_allocated(counted_ids, passives.get("attribute_overrides") or {})
-            for key, ids in sorted(ws_ids.items()):
-                if key != active_set:
-                    inactive_summaries[key] = tree.summarize_allocated(ids, passives.get("attribute_overrides") or {})
-        except Exception as exc:  # tree data missing or unreadable: fall back to the stored names
-            logger.warning("Passive tree summary failed: %s", exc)
-        if summary is not None and summary["unknown"] >= summary["total"]:
-            summary = None  # ids from another tree version: nothing to say about them
-
-    def named(nodes: list[dict[str, Any]], limit: int) -> str:
-        parts: list[str] = []
-        for node in nodes[:limit]:
-            name = str(node.get("name") or "")[:80]
-            stats = "; ".join(str(st)[:160] for st in (node.get("stats") or [])[:5])
-            parts.append(f"{name} [{stats}]" if stats else name)
-        if len(nodes) > limit:
-            parts.append(f"(+{len(nodes) - limit} more)")
-        return " | ".join(parts)
-
-    out: list[str] = []
-    if summary is None:
-        keystones = [k for k in passives_in_use(passives, "keystones") if k.get("name")]
-        notables = [n for n in passives_in_use(passives, "notables") if n.get("name")]
-        if not keystones and not notables:
-            return out
-        out.append("\n### Passive Tree (partial: only keystones and notables are known for this build)")
-        if keystones:
-            out.append("- **Keystones:** " + named(keystones, 12))
-        if notables:
-            out.append("- **Notables:** " + named(notables, 40))
-        return out
-
-    points = int(summary.get("passive_points") or 0)
-    if inactive_summaries:
-        # Like PoB2: the sets are paid for side by side, so the larger one decides the points spent
-        active_points = tree.summarize_allocated(ws_ids.get(active_set) or [])["passive_points"]
-        points += max(0, max(s["passive_points"] for s in inactive_summaries.values()) - active_points)
-    asc_points = int(summary.get("ascendancy_points") or 0)
-    spent = f"{points} passive point{'' if points == 1 else 's'}"
-    if asc_points:
-        spent += f" + {asc_points} ascendancy point{'' if asc_points == 1 else 's'}"
-    out.append(
-        f"\n### Passive Tree ({spent} spent; the free class and ascendancy start nodes are not counted. "
-        "This is the complete list, anything not listed here is NOT allocated)"
-    )
-    if summary["ascendancy"]:
-        asc_name = next((n.get("ascendancy") for n in summary["ascendancy"] if n.get("ascendancy")), "")
-        out.append(f"- **Ascendancy{' (' + asc_name + ')' if asc_name else ''}:** " + named(summary["ascendancy"], 16))
-    if summary["keystones"]:
-        out.append("- **Keystones:** " + named(summary["keystones"], 12))
-    if summary["notables"]:
-        out.append("- **Notables:** " + named(summary["notables"], 60))
-    if summary["small"]:
-        small = ", ".join(
-            f"{e['name']} x{e['count']}" if e["count"] > 1 else str(e["name"]) for e in summary["small"][:40]
-        )
-        out.append("- **Small passives:** " + small)
-    if summary["small_totals"]:
-        out.append("- **Small passives add up to:** " + "; ".join(summary["small_totals"][:40]))
-    if ws_ids:
-        parts = []
-        for key in sorted(ws_ids):
-            count = len(ws_ids[key])
-            if key == active_set:
-                parts.append(f"Set {key}: {count} nodes (active, included above)")
-            else:
-                parts.append(f"Set {key}: {count} nodes (NOT included above; they apply after a weapon swap)")
-        out.append("- **Weapon set passives:** " + " | ".join(parts))
-        for key, ws_summary in inactive_summaries.items():
-            named_nodes = ws_summary["keystones"] + ws_summary["notables"]
-            details = []
-            if named_nodes:
-                details.append(named(named_nodes, 20))
-            if ws_summary["small_totals"]:
-                details.append("small passives add up to: " + "; ".join(ws_summary["small_totals"][:20]))
-            if details:
-                out.append(f"- **Weapon Set {key} only:** " + " — ".join(details))
-    if summary["jewel_sockets"]:
-        socketed = len([j for j in (passives.get("jewels") or []) if isinstance(j, dict)])
-        filled = f" ({socketed} with a jewel, listed under Gear)" if socketed else ""
-        out.append(f"- **Jewel sockets allocated:** {summary['jewel_sockets']}{filled}")
-    main_ids = _main_tree_node_ids(selected_ids)
-    if main_ids:
-        out.append(
-            "- **Allocated node ids** (main tree; pass as they are to `tree-path --allocated` / "
-            "`tree-nearby --allocated`"
-            + ("; includes the nodes of every weapon set" if inactive_summaries else "")
-            + "): " + ",".join(main_ids)
-        )
-    if summary["unknown"]:
-        out.append(f"- ({summary['unknown']} allocated node ids are not in the local tree data; update the tree data to see them)")
-    return out
-
-
-def _split_item_mods(item: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
-    """An item's own mods, the names of its runes and what the runes grant.
-
-    Rune mods are also among ``modifiers`` (the DPS maths needs them there); builds stored before
-    runes were read keep a ``Rune: <name>`` line per rune among the mods instead.
-    """
-    mods = [str(m) for m in (item.get("modifiers") or [])]
-    legacy_runes = [m.split(":", 1)[1].strip() for m in mods if m.startswith("Rune:")]
-    runes = [str(r) for r in (item.get("runes") or []) if r] or [
-        r for r in legacy_runes if r and r.lower() != "none"
-    ]
-    rune_mods = [str(m) for m in (item.get("rune_mods") or [])]
-    left = collections.Counter(rune_mods)
-    own: list[str] = []
-    for mod in mods:
-        if mod.startswith("Rune:"):
-            continue
-        if left[mod] > 0:
-            left[mod] -= 1  # the same text can also be one of the item's own mods: drop one per rune mod
-        else:
-            own.append(mod)
-    return own, runes, rune_mods
-
-
-def _format_gear_line(item: dict[str, Any], mod_limit: int, rune_mod_limit: int) -> str:
-    slot = item.get("slot_label") or item.get("slot") or "Slot"
-    if item.get("node_id"):
-        slot = f"{slot} (tree socket {item['node_id']})"
-    name = str(item.get("name") or "Unknown")[:80]
-    rarity = item.get("rarity") or ""
-    own, runes, rune_mods = _split_item_mods(item)
-    details = [str(st)[:120] for st in (item.get("stats") or [])[:3]]
-    details.extend(m[:200] for m in own[:mod_limit])
-    if len(own) > mod_limit:
-        details.append(f"(+{len(own) - mod_limit} more mods)")
-    if runes or rune_mods:
-        rune_text = ", ".join(r[:60] for r in runes[:6]) if runes else "socketed"
-        if rune_mods and rune_mod_limit:
-            rune_text += " -> " + "; ".join(m[:200] for m in rune_mods[:rune_mod_limit])
-        details.append(f"Runes: {rune_text}")
-    elif item.get("sockets"):
-        details.append(f"Rune sockets: {item.get('sockets')} (empty)")
-    detail_str = (" | " + "; ".join(details)) if details else ""
-    return f"- **{slot}**: {name}" + (f" ({rarity})" if rarity else "") + detail_str
+_format_passive_tree = format_passive_tree
 
 
 @functools.lru_cache(maxsize=8)
@@ -833,7 +429,7 @@ def _parse_snapshot(path: str, mtime_ns: int, size: int) -> dict[str, Any] | Non
         return None
 
 
-def _snapshot_path(path_value: Any) -> Path | None:
+def _snapshot_path(path_value: object) -> Path | None:
     """The build's XML snapshot; only a file inside the app's snapshot folder counts."""
     if not path_value:
         return None
@@ -848,7 +444,7 @@ def _snapshot_path(path_value: Any) -> Path | None:
         return None
 
 
-def _snapshot_variant(path_value: Any) -> dict[str, Any] | None:
+def _snapshot_variant(path_value: object) -> dict[str, Any] | None:
     """Parse the build's own XML snapshot."""
     path = _snapshot_path(path_value)
     if path is None:
@@ -861,163 +457,18 @@ def _snapshot_variant(path_value: Any) -> dict[str, Any] | None:
 
 
 def _fill_from_snapshot(build: dict[str, Any]) -> dict[str, Any]:
-    """Runes, gem levels, attribute choices, jewels and minion DPS for a build stored before the import read them.
-
-    Read from the build's PoB2 XML snapshot for the prompt only; the stored build is not changed.
-    A build imported since carries all of it and is returned as it is.
-    """
-    items = [it for it in (build.get("items") or []) if isinstance(it, dict)]
-    skills = [sk for sk in (build.get("skills") or []) if isinstance(sk, dict)]
-    passives = build.get("passives") if isinstance(build.get("passives"), dict) else {}
-    old_passives = bool(passives.get("selected_ids")) and "weapon_set_nodes" not in passives
-    old_gear = any("rune_mods" not in it for it in items) or any("level" not in sk for sk in skills)
-    offence = (build.get("pob_stats") or {}).get("offence") or {}
-    no_dps = bool(offence) and not offence.get("dps")
-    if not build.get("pob_xml_path") or not (old_gear or old_passives or no_dps):
-        return build
-    snap = _snapshot_variant(build.get("pob_xml_path"))
-    if not snap:
-        return build
-
-    # The player's own spelling of an item name replaces PoB2's after an equip from the overlay
-    local_names = build.get("local_item_names") if isinstance(build.get("local_item_names"), dict) else {}
-    snap_items = {str(it.get("slot")): it for it in snap.get("items") or []}
-    new_items: list[Any] = []
-    for it in build.get("items") or []:
-        fresh = snap_items.get(str(it.get("slot"))) if isinstance(it, dict) and "rune_mods" not in it else None
-        if fresh:
-            pob_name = (local_names.get(str(it.get("slot"))) or {}).get("pob_name")
-            same = fresh.get("name") in (it.get("name"), pob_name) or (
-                fresh.get("base_type") and fresh.get("base_type") == (it.get("base_type") or it.get("item_class"))
-            )
-            if same:
-                it = {**it, **{k: fresh.get(k) for k in ("modifiers", "runes", "rune_mods", "sockets")}}
-        new_items.append(it)
-
-    snap_skills: dict[str, list[dict[str, Any]]] = {}
-    for sk in snap.get("skills") or []:
-        snap_skills.setdefault(str(sk.get("name")), []).append(sk)
-    new_skills: list[Any] = []
-    for sk in build.get("skills") or []:
-        queue = snap_skills.get(str(sk.get("name"))) if isinstance(sk, dict) and "level" not in sk else None
-        if queue:
-            fresh = queue.pop(0)
-            fresh_supports = {str(sub.get("name")): sub for sub in fresh.get("supports") or []}
-            supports = [
-                {**sub, **{k: fresh_supports[str(sub.get("name"))].get(k) for k in ("level", "quality")}}
-                if isinstance(sub, dict) and str(sub.get("name")) in fresh_supports
-                else sub
-                for sub in sk.get("supports") or []
-            ]
-            sk = {**sk, "level": fresh.get("level"), "quality": fresh.get("quality"), "supports": supports}
-        new_skills.append(sk)
-
-    snap_passives = snap.get("passives") or {}
-    if list(passives.get("selected_ids") or []) == list(snap_passives.get("selected_ids") or []):
-        passives = {
-            **passives,
-            **{
-                k: snap_passives.get(k)
-                for k in ("attribute_overrides", "jewels", "weapon_set_nodes", "active_weapon_set")
-                if k not in passives
-            },
-        }
-    out = {**build, "items": new_items, "skills": new_skills, "passives": passives}
-    if old_gear and not build.get("swap_items"):
-        out["swap_items"] = snap.get("swap_items") or []
-    fresh = (snap.get("pob_stats") or {}).get("offence") or {}
-    if no_dps and fresh.get("dps"):
-        out["pob_stats"] = {**build["pob_stats"], "offence": {**offence, "dps": fresh["dps"], "dps_source": fresh["dps_source"]}}
-    return out
-
-
-# How much of the gear and the guide notes is written, from everything down to item names only:
-# (own mods per item, rune mods per item, guide note characters). The first step that fits is used.
-_BUILD_DETAIL_STEPS: tuple[tuple[int, int, int], ...] = (
-    (10, 6, 1200),
-    (10, 6, 400),
-    (8, 6, 400),
-    (6, 4, 0),
-    (4, 3, 0),
-    (2, 2, 0),
-    (0, 0, 0),
-)
-
-
-def _format_pob_details(loaded_build: dict[str, Any]) -> str:
-    """All further PoB2 data of a build that has its XML snapshot (see ``app.pob_details``)."""
-    from app.pob_details import build_details
-
-    path = _snapshot_path(loaded_build.get("pob_xml_path"))
-    if path is None:
-        return ""
-    try:
-        xml_text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return build_details(xml_text, loaded_build.get("pob_skill_details"), path.stem)
+    """Runes, gem levels, attribute choices, jewels and minion DPS for older stored builds."""
+    return fill_from_snapshot(build, snapshot_loader=_snapshot_variant)
 
 
 def _format_compact_build(loaded_build: dict[str, Any] | None, max_chars: int = 30000) -> str:
-    """The loaded build as the chat model reads it.
-
-    Over ``max_chars`` the guide notes and then the gear mod lists are shortened (each item says how
-    many mods were left out). Skills and the passive tree are never cut: a model that sees half a
-    tree answers as if the rest were not allocated. The rest of the PoB2 data follows on top of that.
-    """
-    if not loaded_build:
-        return ""
-    loaded_build = _fill_from_snapshot(_flatten_loaded_build(loaded_build))
-
-    head: list[str] = ["## LOADED BUILD CONTEXT"]
-    title = loaded_build.get("title") or "Loaded Build"
-    variant = loaded_build.get("active_variant_title") or ""
-    url = loaded_build.get("url") or ""
-    tags = loaded_build.get("tags") or []
-
-    header = f"**{title}**" + (f" ({variant})" if variant else "")
-    head.append(header)
-    if url:
-        head.append(f"- **Source:** {url}")
-    if tags:
-        head.append("- **Tags:** " + ", ".join(str(t) for t in tags[:10]))
-
-    head.extend(
-        _format_pob_calculated_stats(
-            loaded_build.get("pob_stats"),
-            loaded_build.get("pob_config"),
-        )
+    """The loaded build as the chat model reads it, keeping skills and passive tree intact."""
+    return format_compact_build(
+        loaded_build,
+        max_chars=max_chars,
+        snapshot_loader=_snapshot_variant,
+        snapshot_path_fn=_snapshot_path,
     )
-    head.extend(_main_skill_note(loaded_build))
-
-    passives = loaded_build.get("passives") if isinstance(loaded_build.get("passives"), dict) else {}
-    gear = [it for it in (loaded_build.get("items") or []) if isinstance(it, dict)][:18]
-    gear += [it for it in (loaded_build.get("swap_items") or []) if isinstance(it, dict)][:4]
-    gear += [it for it in (passives.get("jewels") or []) if isinstance(it, dict)][:12]
-    protected = _format_skills(loaded_build.get("skills") or []) + _format_passive_tree(
-        passives,
-        class_name=loaded_build.get("class_name") or "",
-        ascendancy=loaded_build.get("ascendancy") or "",
-    )
-    guide_notes = str(loaded_build.get("guide_notes") or "").strip()
-    details = _format_pob_details(loaded_build)
-    if "### Notes written in PoB2" in details:
-        guide_notes = ""  # the same notes, there in full
-
-    block = ""
-    for mod_limit, rune_mod_limit, notes_limit in _BUILD_DETAIL_STEPS:
-        lines = list(head)
-        if gear:
-            lines.append("\n### Gear")
-            lines.extend(_format_gear_line(item, mod_limit, rune_mod_limit) for item in gear)
-        lines.extend(protected)
-        if guide_notes and notes_limit:
-            cut = " ... [notes trimmed]" if len(guide_notes) > notes_limit else ""
-            lines.append(f"\n### Guide Notes\n{guide_notes[:notes_limit]}{cut}")
-        block = "\n".join(lines)
-        if len(block) <= max_chars:
-            break
-    return f"{block}\n\n{details}" if details else block
 
 
 def _instructions_hash() -> str:
@@ -1054,25 +505,12 @@ def _format_recent_history(
     max_total_chars: int = 6000,
 ) -> str:
     """Format prior conversation turns (excluding the latest user message) within a strict budget."""
-    prior = history[:-1]
-    if not prior:
-        return ""
-
-    selected: list[str] = []
-    used_chars = 0
-    for msg in reversed(prior[-max_prior_turns:]):
-        role = "USER" if msg.get("role") == "user" else "ASSISTANT"
-        content = str(msg.get("content") or "").strip()
-        if len(content) > max_turn_chars:
-            content = content[: max_turn_chars - 16].rstrip() + " ... [trimmed]"
-        entry = f"[{role}]\n{content}"
-        if used_chars + len(entry) > max_total_chars and selected:
-            break
-        selected.append(entry)
-        used_chars += len(entry)
-
-    selected.reverse()
-    return "\n\n".join(selected)
+    return format_recent_history(
+        history,
+        max_prior_turns=max_prior_turns,
+        max_turn_chars=max_turn_chars,
+        max_total_chars=max_total_chars,
+    )
 
 
 
@@ -1388,103 +826,25 @@ def _cleanup_temp_images(upload_dir: Path | None) -> None:
 
 
 def _parse_items_for_chat(raw_text: str) -> list[dict[str, Any]]:
-    """Parse pasted items; a non-English one also gets its English text, so the model need not guess it.
-
-    ``english_text`` comes from the game's own text table (or an AI translation the overlay already
-    cached). Lines neither knows stay as copied and are listed in ``untranslated_lines``.
-    """
-    items: list[dict[str, Any]] = []
-    for text, item in parse_poe2_items_with_text(raw_text):
-        items.append(item)
-        offline = translate_item_offline(text)
-        if offline.get("source") == "english":
-            continue
-        english = offline["text"] if offline.get("ok") else english_text_for_metrics(text)
-        if not english:
-            continue
-        apply_english_metrics(item, english)
-        item["english_text"] = english
-        if offline.get("note"):
-            item["translation_note"] = offline["note"]
-        missing = [line for line in offline.get("unknown") or [] if line in english]
-        if missing:
-            item["untranslated_lines"] = missing
-    return items
-
-
-_ENGLISH_ITEM_TEXT_NOTE = (
-    "`english_text` is the same item in English, as the game words it. Take the base type and "
-    "mods from it and treat them as confirmed: do not say the base could not be read from the user's "
-    "client language. A rare item's random name can stay in that language; use it as is. "
-    "Only `untranslated_lines` (if present) are not covered by it.\n"
-)
+    """Parse pasted items and attach English game text for non-English copies."""
+    return parse_items_for_chat(raw_text)
 
 
 def _extract_attached_pasted_items(
     attached_elements: list[dict[str, Any]] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Separate Ctrl+C pasted item cards from dragged build elements and parse them deterministically."""
-    pasted_parsed: list[dict[str, Any]] = []
-    remaining: list[dict[str, Any]] = []
-    for el in attached_elements or []:
-        data = el.get("data") if isinstance(el, dict) else None
-        if isinstance(data, dict) and data.get("source") == "pasted_item":
-            raw_text = str(data.get("raw_text") or "").strip()
-            if raw_text and is_poe_item_text(raw_text):
-                pasted_parsed.extend(_parse_items_for_chat(raw_text))
-            elif isinstance(data.get("parsed"), dict):
-                pasted_parsed.append(data["parsed"])
-        else:
-            remaining.append(el)
-    return pasted_parsed, remaining
+    return extract_attached_pasted_items(attached_elements)
 
 
 def _pasted_item_texts(user_text: str, attached_elements: list[dict[str, Any]] | None) -> list[str]:
     """Raw text of every item pasted into the message or attached from the paste card."""
-    raw_texts = [user_text] if is_poe_item_text(user_text) else []
-    for el in attached_elements or []:
-        data = el.get("data") if isinstance(el, dict) else None
-        if isinstance(data, dict) and data.get("source") == "pasted_item":
-            raw = str(data.get("raw_text") or "").strip()
-            if raw and is_poe_item_text(raw):
-                raw_texts.append(raw)
-    return [text for raw in raw_texts for text, _ in parse_poe2_items_with_text(raw)]
-
-
-def _item_rune_summary(item: dict[str, Any]) -> dict[str, Any] | None:
-    runes = [str(r) for r in (item.get("runes") or []) if r]
-    rune_mods = [str(m) for m in (item.get("rune_mods") or []) if m]
-    sockets = int(item.get("sockets") or 0)
-    filled = len(runes) if runes else len(rune_mods)
-    total = max(sockets, filled)
-    if total <= 0:
-        return None
-    out: dict[str, Any] = {"sockets": total, "empty_sockets": max(0, total - filled)}
-    if runes:
-        out["runes"] = runes
-    if rune_mods:
-        out["rune_mods"] = rune_mods
-    return out
+    return pasted_item_texts(user_text, attached_elements)
 
 
 def _swap_for_prompt(comparison: dict[str, Any]) -> dict[str, Any]:
     """What the model needs of a comparison: the pasted item itself is already in the parser block."""
-    candidate = comparison.get("candidate") or {}
-    equipped = comparison.get("equipped") or {}
-    keep = ("verdict", "summary", "deltas", "resistance_impact", "warnings", "character_unavailable", "character_pending", "item_value")
-    out: dict[str, Any] = {
-        "item": candidate.get("name") or candidate.get("base_type"),
-        "slot": comparison.get("matched_slot_label"),
-        "replaces": equipped.get("name") or equipped.get("base_type"),
-        **{k: comparison[k] for k in keep if comparison.get(k)},
-    }
-    cand_runes = _item_rune_summary(candidate)
-    if cand_runes:
-        out["candidate_runes"] = cand_runes
-    eq_runes = _item_rune_summary(equipped)
-    if eq_runes:
-        out["equipped_runes"] = eq_runes
-    return out
+    return swap_for_prompt(comparison)
 
 
 def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1507,104 +867,23 @@ def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return stored
 
 
-_CHARACTER_RESULT_NOTE = (
-    "`deltas.character` is the final result: the user's own PoB2 equipped the item and recalculated the "
-    "whole character (skills, supports, passives, global mods). Quote its before/after numbers as the "
-    "answer. Never say a PoB2 result is missing or still has to be confirmed when it is present. "
-    "Mods in its `unsupported` list are not in those numbers. With `dps_after_without_barrage` present, PoB2 counted "
-    "Barrage on every shot and ignored its cooldown: sustained DPS lies between the two, so give both numbers.\n"
-)
-
-
 def _format_not_calculated_block(item_texts: list[str]) -> str:
-    """Names pasted gear without a comparison, so the model does not judge it by its mod lines ("" for gems etc.)."""
-    names = [
-        str(item.get("name") or item.get("base_type") or "unknown item")
-        for text in item_texts
-        for item in parse_poe2_items(text)[:1]
-        if infer_candidate_slots(item)
-    ]
-    if not names:
-        return ""
-    return (
-        "### PASTED BUT NOT CALCULATED IN PoB2\n"
-        f"PoB2 has no result for: {', '.join(names)}. Give no verdict on these from their mods. Say in one sentence that "
-        "they were not calculated and that the user can paste them again on their own."
-    )
-
-
-_ITEM_VALUE_NOTE = (
-    "`item_value` is about OTHER builds: `tier` comes from PoB2's mod data (1 is best), while `verdict` and `fits` "
-    "are a rule of thumb, not a price. Use it when the user asks whether to keep or sell the item. "
-)
+    """Names pasted gear without a comparison, so the model does not judge it by its mod lines."""
+    return format_not_calculated_block(item_texts)
 
 
 def _format_item_value_block(comparisons: list[dict[str, Any]]) -> str:
     """Pasted items in a chat without a build: nothing to swap, only their worth to other builds."""
-    items = [
-        {
-            "item": (c.get("candidate") or {}).get("name") or (c.get("candidate") or {}).get("base_type"),
-            "item_value": c["item_value"],
-        }
-        for c in comparisons
-    ]
-    return (
-        "### PASTED ITEM FOR OTHER BUILDS (tiers read from PoB2 just now)\n"
-        "No build is loaded, so nothing was compared with a character. " + _ITEM_VALUE_NOTE
-        + "The user sees this on a card above your answer.\n```json\n"
-        + json.dumps(items, indent=2, ensure_ascii=False)
-        + "\n```"
-    )
+    return format_item_value_block(comparisons)
 
 
 def _format_swap_block(results: list[dict[str, Any]]) -> str:
-    return (
-        "### PASTED ITEM SWAPPED INTO THE BUILD (deterministic, calculated just now)\n"
-        "Each entry puts the pasted item in `slot` in place of `replaces`. "
-        + _CHARACTER_RESULT_NOTE
-        + "`deltas.dps` is only the two weapons' tooltip DPS. Where `character_unavailable` is present, "
-        "PoB2's result is missing for the reason it gives: say that reason in one sentence. With "
-        "`character_pending` the item is still being translated: say the card updates itself when PoB2 is done. "
-        + _ITEM_VALUE_NOTE
-        + "The user sees these numbers on a card above your answer, with an Equipped button, so give the verdict "
-        "and the reasons instead of repeating every number.\n"
-        "```json\n"
-        + json.dumps(results, indent=2, ensure_ascii=False)
-        + "\n```"
-    )
+    return format_swap_block(results)
 
 
 def _format_overlay_compare_block(compares: list[dict[str, Any]]) -> str:
     """Prompt block for items the user Ctrl+C'd in game and compared against their equipped gear."""
-    payload = []
-    for el in compares:
-        data = dict(el.get("data") or {})
-        data.pop("source", None)
-        payload.append(data)
-    if all((data.get("deltas") or {}).get("character") for data in payload):
-        return (
-            "### IN-GAME ITEM SWAP COMPARISON (deterministic)\n"
-            "The user copied `candidate` in game and wants to know whether to swap it in for `equipped`. "
-            + _CHARACTER_RESULT_NOTE
-            + "`deltas.dps` (if present) is only the two weapons' tooltip DPS.\n"
-            "```json\n"
-            + json.dumps(payload, indent=2, ensure_ascii=False)
-            + "\n```"
-        )
-    return (
-        "### IN-GAME ITEM SWAP COMPARISON (deterministic, from the Item Parser)\n"
-        "The user copied `candidate` in game and wants to know whether to swap it in for `equipped`. "
-        "`deltas.dps` compares the two items' weapon DPS (the tooltip DPS: base damage, local mods, "
-        "quality and attack speed), and `equipped.metrics.dps` is the equipped weapon's DPS. "
-        "Trust these numbers and quote them. They do not include the character's skills, supports, "
-        "passives or global mods (e.g. `increased Elemental Damage with Attacks`, `+1 to Level of all "
-        "Projectile Skills`), so weigh those in your own reasoning against the loaded build and say "
-        "the final character DPS needs PoB2 to confirm. Never claim a DPS value is missing when "
-        "`deltas.dps` or `equipped.metrics.dps` is present.\n"
-        "```json\n"
-        + json.dumps(payload, indent=2, ensure_ascii=False)
-        + "\n```"
-    )
+    return format_overlay_compare_block(compares)
 
 
 # "I equipped it" as a statement. A bare mention of the word is not enough: "what do I have
