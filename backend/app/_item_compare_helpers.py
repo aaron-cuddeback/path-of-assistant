@@ -3,17 +3,10 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import NotRequired, Required, TypedDict, TypeGuard
+from typing import Required, TypedDict, TypeGuard
 
 from app.item_parser import HIGHLIGHT_PATTERNS, UNCOUNTED_MOD_PREFIXES, ParsedItem, add_mod_resistances
 from app.weapon_dps import weapon_dps_from_base
-
-
-class CharacterUnavailable(TypedDict):
-    code: str
-    message: str
-    detail: NotRequired[str]
-    retry_in_s: NotRequired[int]
 
 
 class EquippedItemEntry(TypedDict, total=False):
@@ -34,16 +27,6 @@ class EquippedItemEntry(TypedDict, total=False):
     rune_mods: list[str]
     parsed_full: ParsedItem | dict[str, object]
 
-
-def is_str_obj_dict(val: object) -> TypeGuard[dict[str, object]]:
-    return is_obj_dict(val) and all(isinstance(k, str) for k in val)
-
-
-def is_equipped_entry(val: object) -> TypeGuard[EquippedItemEntry]:
-    if not is_obj_dict(val):
-        return False
-    mods = val.get("modifiers")
-    return mods is None or is_obj_list(mods)
 
 POB_STAT_DPS_RE = re.compile(
     r"Total DPS:\s*([\d.]+)\s*\(pDPS\s*([\d.]+)\s*/\s*eDPS\s*([\d.]+)\)",

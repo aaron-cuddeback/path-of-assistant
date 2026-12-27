@@ -11,7 +11,7 @@ from app import _passive_respec_ops as respec_ops
 from app import _passive_tree_ops as tree_ops
 
 
-def test_respec_scalar_and_collection_coercions() -> None:
+def test_respec_scalar_coercions() -> None:
     assert respec_ops.as_int(True) == 1
     assert respec_ops.as_int(False) == 0
     assert respec_ops.as_int(7) == 7
@@ -23,6 +23,9 @@ def test_respec_scalar_and_collection_coercions() -> None:
     assert respec_ops.as_float(None) == 0.0
     assert respec_ops.as_str("ok") == "ok"
     assert respec_ops.as_str(123, "fallback") == "fallback"
+
+
+def test_respec_collection_coercions() -> None:
     assert respec_ops.as_str_dict({1: "a"}) == {"1": "a"}
     assert respec_ops.as_str_dict(["not-a-dict"]) == {}
     assert respec_ops.as_dict_list([{"a": 1}, "skip"]) == [{"a": 1}]

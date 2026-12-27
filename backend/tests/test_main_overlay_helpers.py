@@ -382,16 +382,14 @@ def test_windows_settings_and_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert not ov.is_safe_trade_url("https://evil.example/trade2/search")
 
 
-def test_pure_compare_and_overlay_state_helpers(tmp_path: Path) -> None:
+def test_compare_context_and_text_state_helpers() -> None:
     assert ov.prepare_comparison_context(None, engine=_FakeEngine(), available=True)[1]["code"] == "no_build"
     assert ov.prepare_comparison_context({"url": "x"}, engine=_FakeEngine(), available=False)[1] is not None
     assert ov.prepare_comparison_context({"url": "pob2-local://x"}, engine=_FakeEngine(), available=True, read_xml=lambda _b: None)[1] is not None
     assert ov.prepare_comparison_context({"url": "pob2-local://x"}, engine=_FakeEngine(), available=True, read_xml=lambda _b: "<x/>") == ("<x/>", None)
-
     assert ov.chat_api_base_url(("127.0.0.1", 8000)) == "http://127.0.0.1:8000"
     assert ov.chat_api_base_url(None) is None
     assert ov.chat_guide_build({"level": 50}, {"name": "Arc"}) == {"level": 50, "name": "Arc"}
-
     st_en = ov.resolve_compare_text(ENGLISH_RING, None, is_english=True, offline={}, recent_failure=None)
     assert st_en.pob_text == ENGLISH_RING and not st_en.pending
     st_tr = ov.resolve_compare_text(NON_ENGLISH_RING, {"ok": True, "text": ENGLISH_RING, "source": "game data"}, is_english=False, offline={}, recent_failure=None)
@@ -400,6 +398,8 @@ def test_pure_compare_and_overlay_state_helpers(tmp_path: Path) -> None:
     assert not ov.resolve_compare_text(NON_ENGLISH_RING, None, is_english=False, offline={"ok": False}, recent_failure="recent").pending
     assert ov.resolve_compare_text(NON_ENGLISH_RING, None, is_english=False, offline={"ok": False}, recent_failure=None).pending
 
+
+def test_compare_meta_and_local_change_guards() -> None:
     comp: JsonDict = {"matched_slot": "leftRing"}
     assert not ov.mark_pending_state(comp, pending=True, publish=False, timeout_s=30)
     assert comp["character_unavailable"]["code"] == "translation_failed"
@@ -411,7 +411,6 @@ def test_pure_compare_and_overlay_state_helpers(tmp_path: Path) -> None:
     assert ov.comparison_is_stale("a", 2.0, "a", 2.0) is False
     assert ov.cached_pob_text_for_equip({"pob_text": "eng"}, "raw", "raw") == "eng"
     assert ov.cached_pob_text_for_equip({"pob_text": "eng"}, "other", "raw") is None
-
     with pytest.raises(LocalChangeRefused):
         ov.check_equip_session(None, {}, "", ov.make_equip_target("s1", ENGLISH_RING, "leftRing"))
     with pytest.raises(LocalChangeRefused):
@@ -427,6 +426,8 @@ def test_pure_compare_and_overlay_state_helpers(tmp_path: Path) -> None:
     with pytest.raises(LocalChangeRefused):
         ov.check_undo_session({"loaded_build": {"local_changes": [{"slot": "leftRing"}]}})
 
+
+def test_overlay_response_card_and_translation_helpers() -> None:
     assert ov.existing_overlay_response(0, SimpleNamespace(poll=lambda: None), "F6")["already_running"] is True
     assert ov.existing_overlay_response(0, SimpleNamespace(poll=lambda: 0), "F6") is None
     assert ov.existing_overlay_response(10, None, "F6")["already_running"] is True
@@ -463,9 +464,13 @@ def test_pure_compare_and_overlay_state_helpers(tmp_path: Path) -> None:
     assert ov.compare_item_or_raise(lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad")), "x", loaded_build=None, slot_override=None, pob_calc=None) is None
 
 
-def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _default_store() -> _FakeStore:
+    return _FakeStore({"s1": {"id": "s1", "loaded_build": {"url": "pob2-local://x", "variants": [{"items": [], "swap_items": []}]}}})
+
+
+def test_async_prepare_chat_turn_and_shared_translate() -> None:
     async def _run() -> None:
-        store = _FakeStore({"s1": {"id": "s1", "loaded_build": {"url": "pob2-local://x", "variants": [{"items": [], "swap_items": []}]}}})
+        store = _default_store()
         async def _enrich(b: JsonDict | None) -> JsonDict | None:
             return b
         with pytest.raises(HTTPException):
@@ -474,21 +479,23 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert res_turn[1] == "http://127.0.0.1:8080" and res_turn[2]([]) == "cmp"
         res_none = await ov.prepare_chat_turn(None, None, None, store=store, enrich_fn=_enrich, chat_build_fn=lambda a, b: None, compare_fn=lambda *a: "cmp", judge_fn=lambda *a: "jdg")
         assert res_none[2]([]) == "jdg"
-
         ctx = _make_ctx(store=store)
-        ok_tr = await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx)
-        assert ok_tr["ok"] is True
+        assert (await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx))["ok"] is True
         ctx_fail = _make_ctx(store=store, translate_res={"ok": False, "error": "nope"})
         assert (await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_fail))["ok"] is False
         assert (await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_fail))["error"] == "nope"
-
         async def _slow(_raw: str) -> JsonDict:
             await asyncio.sleep(0.2)
             return {"ok": True}
-
         ctx_to = ov.OverlayCtx(**{**ctx.__dict__, "translate_fn": _slow, "timeout_s": 0.01, "in_flight": {}, "failures": {}})
         assert "did not finish" in (await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_to))["error"]
 
+    asyncio.run(_run())
+
+
+def test_async_compare_refresh_and_equip_undo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _run() -> None:
+        store = _default_store()
         hub = _FakeHub()
         hub.latest_comparison_raw = NON_ENGLISH_RING
         hub.latest_comparison_at = 5.0
@@ -501,37 +508,30 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert len(hub.recorded) == 1
         await ov.run_translated_dps(_FakeReq(NON_ENGLISH_RING), {}, "<x/>", NON_ENGLISH_RING, stamp=1.0, ctx=ctx_dps)
         assert len(hub.recorded) == 1
-
         monkeypatch.setattr(ov, "looks_like_item_copy", lambda s: "Item" in s or "Eşya" in s)
         with pytest.raises(HTTPException):
             await ov.run_compare_item(_FakeReq("not an item"), publish=True, translated=None, ctx=ctx_dps)
         with pytest.raises(HTTPException):
             await ov.run_compare_item(_FakeReq(ENGLISH_RING, session_id="bad"), publish=True, translated=None, ctx=ctx_dps)
-        cmp_res = await ov.run_compare_item(_FakeReq(ENGLISH_RING), publish=True, translated=None, ctx=ctx_dps)
-        assert cmp_res["session_id"] == "s1"
-
+        assert (await ov.run_compare_item(_FakeReq(ENGLISH_RING), publish=True, translated=None, ctx=ctx_dps))["session_id"] == "s1"
         hub.latest_comparison_raw = ENGLISH_RING
         hub.latest_comparison = {"matched_slot": "leftRing"}
         hub.latest_comparison_meta = {"session_id": "s1", "pob_text": ENGLISH_RING}
         assert await ov.run_refresh_card("s1", {}, "<x/>", {"slot": "leftRing"}, ctx=ctx_dps) is not None
         assert await ov.run_refresh_card("other", {}, "<x/>", None, ctx=ctx_dps) is None
-
         monkeypatch.setattr(ov, "is_english_item", lambda s: "Item Class" in s)
         ctx_miss = ov.OverlayCtx(**{**ctx_dps.__dict__, "offline_fn": lambda _s: {"ok": False, "error": "miss"}})
         assert await ov._pob_text_for_equip_ctx(ENGLISH_RING, ctx_miss) == ENGLISH_RING
         assert await ov._pob_text_for_equip_ctx(NON_ENGLISH_RING, ctx_miss) == ENGLISH_RING
-
         eng.equip_result = {"xml": "<new/>", "item": "Doom Band"}
         hub.latest_comparison_meta.pop("applied", None)
         eq_res = await ov.run_equip_item("s1", ENGLISH_RING, "leftRing", ctx=ctx_dps)
         assert eq_res["ok"] is True and hub.published[-1][0] == "build_updated"
-
         with pytest.raises(LocalChangeRefused):
             await ov.run_equip_item("s1", "bad", "leftRing", ctx=ctx_dps)
         eng.equip_result = None
         with pytest.raises(LocalChangeRefused):
             await ov.run_equip_item("s1", ENGLISH_RING, "leftRing", ctx=ctx_dps)
-
         base = tmp_path / "undo.xml"
         base.write_text("<base/>", encoding="utf-8")
         store.sessions["s1"]["loaded_build"]["local_changes"] = [{"slot": "leftRing"}]
@@ -539,52 +539,50 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         undo_res = await ov.run_undo_changes("s1", ctx=ctx_dps)
         assert undo_res["ok"] is True and undo_res["undone"] == 1
 
-        # Extra branch coverage: in-flight reuse, translation crash, compare errors, missing XML
+    asyncio.run(_run())
+
+
+def test_async_orchestrator_error_and_coalescing_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _run() -> None:
+        store = _default_store()
+        hub = _FakeHub()
+        eng = _FakeEngine()
+        ctx = _make_ctx(store=store)
+        ctx_dps = _make_ctx(hub=hub, engine=eng, store=store)
         with pytest.raises(LocalChangeRefused):
             ov.require_engine_build_xml({"url": "pob2-local://x"}, eng, False, lambda _b: "<x/>")
         with pytest.raises(LocalChangeRefused):
             ov.require_engine_build_xml({"url": "pob2-local://x"}, eng, True, lambda _b: None)
-
         async def _boom(_raw: str) -> JsonDict:
             raise RuntimeError("crash")
-
         ctx_boom = ov.OverlayCtx(**{**ctx.__dict__, "translate_fn": _boom, "in_flight": {}, "failures": {}})
         assert "crashed" in (await ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_boom))["error"]
-
         async def _slow_ok(_raw: str) -> JsonDict:
             await asyncio.sleep(0.01)
             return {"ok": True, "text": ENGLISH_RING}
-
         ctx_reuse = ov.OverlayCtx(**{**ctx.__dict__, "translate_fn": _slow_ok, "in_flight": {}, "failures": {}})
         r1, r2 = await asyncio.gather(
             ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_reuse),
             ov.run_translate_item_shared(NON_ENGLISH_RING, ctx_reuse),
         )
         assert r1["ok"] is True and r2["ok"] is True
-
         async def _tr_bad(_raw: str) -> JsonDict:
             return {"ok": False, "error": "bad"}
-
         ctx_trbad = ov.OverlayCtx(**{**ctx_dps.__dict__, "translate_shared_fn": _tr_bad})
         assert (await ov._run_translated_compare(ctx_trbad, "<x/>", NON_ENGLISH_RING)).pob_calc is None
-
         async def _tr_raise(_raw: str) -> JsonDict:
             raise RuntimeError("boom")
-
         ctx_trerr = ov.OverlayCtx(**{**ctx_dps.__dict__, "translate_shared_fn": _tr_raise})
         assert (await ov._run_translated_compare(ctx_trerr, "<x/>", NON_ENGLISH_RING)).pob_calc is None
-
         monkeypatch.setattr(ov, "compare_item_against_build", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")))
         await ov.run_translated_dps(_FakeReq(NON_ENGLISH_RING), {}, "<x/>", NON_ENGLISH_RING, stamp=5.0, ctx=ctx_dps)
         with pytest.raises(HTTPException):
             await ov.run_compare_item(_FakeReq(ENGLISH_RING), publish=True, translated=None, ctx=ctx_dps)
         assert await ov.run_refresh_card("s1", {}, "<x/>", None, ctx=ctx_dps) is None
         assert (await ov._card_pob_calc(ctx_dps, {"character_unavailable": {"code": "no_build"}}, None, ""))[1] == {"code": "no_build"}
-
         monkeypatch.setattr(ov, "compare_item_against_build", lambda *a, **k: {"matched_slot": "leftRing", "deltas": {}})
         hub.latest_comparison_raw = "other"
         ov._record_translated_comparison(ctx_dps, _FakeReq(NON_ENGLISH_RING), NON_ENGLISH_RING, comparison={}, outcome=ov.translated_error_outcome())
-
         ctx_nobuild = _make_ctx(hub=hub, engine=eng, store=store, build_xml="<x/>")
         monkeypatch.setattr(ov, "is_english_item", lambda s: False)
         ctx_sched = ov.OverlayCtx(**{**ctx_nobuild.__dict__, "recent_failure_fn": lambda _s: None})
@@ -592,3 +590,4 @@ def test_async_orchestrators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         await asyncio.sleep(0)
 
     asyncio.run(_run())
+

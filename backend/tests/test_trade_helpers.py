@@ -181,10 +181,10 @@ def test_query_state_helpers() -> None:
     assert state.number("abc", "x") is None
     assert state.number("4.0", "num") == 4
     assert state.amount("neg") is None
-    state.put("type_filters", "rarity", {"option": "rare"})
+    tt.put_query_filter(state.filters, "type_filters", "rarity", {"option": "rare"})
     assert state.filters["type_filters"]["filters"] == {"rarity": {"option": "rare"}}
     state.filters["weird"] = {"filters": "broken"}
-    state.put("weird", "k", {"option": "v"})
+    tt.put_query_filter(state.filters, "weird", "k", {"option": "v"})
     assert state.filters["weird"]["filters"] == {"k": {"option": "v"}}
 
     bad_state = tt.build_initial_state({"status": "bogus"}, {}, frozenset({"available"}))
