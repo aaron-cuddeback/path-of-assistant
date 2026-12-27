@@ -42,7 +42,8 @@ const NUMBER_VARS = new Set(["n", "max", "tier", "best", "pct"]);
 /** Placeholders that hold a server text of their own. */
 const NESTED_VARS = new Set(["slot", "element"]);
 
-for (const row of Object.values(SERVER_MESSAGES) as (readonly string[])[]) {
+const serverRows: readonly (readonly string[])[] = Object.values(SERVER_MESSAGES);
+for (const row of serverRows) {
   const english = row[0];
   if (!english.includes("{")) {
     exactRows.set(english, row);
@@ -64,6 +65,13 @@ for (const row of Object.values(SERVER_MESSAGES) as (readonly string[])[]) {
 // the shorter "... can be worn from then on."
 patterns.sort((a, b) => b.row[0].length - a.row[0].length);
 
+function resolvePatternVar(name: string, value: string, localize?: Localize): string {
+  if (NESTED_VARS.has(name)) return serverText(value);
+  if (name === "slots") return value.split(", ").map((s) => serverText(s)).join(", ");
+  if (name === "line" && localize) return localize(value);
+  return value;
+}
+
 function matchServerText(text: string, localize?: Localize): string | null {
   const exact = exactRows.get(text);
   if (exact) return exact[column];
@@ -72,11 +80,7 @@ function matchServerText(text: string, localize?: Localize): string | null {
     if (!match) continue;
     const vars: Vars = {};
     names.forEach((name, i) => {
-      const value = match[i + 1];
-      if (NESTED_VARS.has(name)) vars[name] = serverText(value);
-      else if (name === "slots") vars[name] = value.split(", ").map((s) => serverText(s)).join(", ");
-      else if (name === "line") vars[name] = localize ? localize(value) : value;
-      else vars[name] = value;
+      vars[name] = resolvePatternVar(name, match[i + 1], localize);
     });
     return fill(row[column], vars);
   }
@@ -107,29 +111,42 @@ export function statLabel(key: string): string {
   return serverText(STAT_LABELS[key] ?? key.replace(/_/g, " "));
 }
 
+function extractErrorDetail(error: unknown): string {
+  if (error instanceof Error) return error.message.trim();
+  return typeof error === "string" ? error.trim() : "";
+}
+
+function isAlreadyLocalizedDetail(detail: string): boolean {
+  return !/^[\x00-\x7F]*$/.test(detail) || translatedMessages().has(detail);
+}
+
+function localizeErrorDetail(general: string, detail: string): string {
+  if (column === 0) return detail;
+  const known = matchServerText(detail);
+  if (known) return known;
+  // Already translated further down, by lib code that used translate() itself
+  return isAlreadyLocalizedDetail(detail) ? detail : `${general} (${detail})`;
+}
+
 /**
  * What to show for a failed call: the server's own message when there is one, translated, or
  * the general text with the untranslated detail after it.
  */
 export function errorText(key: MessageKey, error?: unknown): string {
-  const detail = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim();
+  const detail = extractErrorDetail(error);
   const general = translate(key);
   if (!detail || detail === general) return general;
   if (/^(failed to fetch|load failed|networkerror)/i.test(detail)) return translate("err.server");
-  if (column === 0) return detail;
-  const known = matchServerText(detail);
-  if (known) return known;
-  // Already translated further down, by lib code that used translate() itself
-  if (!/^[\x00-\x7F]*$/.test(detail) || translatedMessages().has(detail)) return detail;
-  return `${general} (${detail})`;
+  return localizeErrorDetail(general, detail);
 }
 
 let translatedCache: { column: number; texts: Set<string> } | null = null;
 function translatedMessages(): Set<string> {
   if (!translatedCache || translatedCache.column !== column) {
+    const messageRows: readonly (readonly string[])[] = Object.values(MESSAGES);
     translatedCache = {
       column,
-      texts: new Set((Object.values(MESSAGES) as (readonly string[])[]).map((row) => row[column])),
+      texts: new Set(messageRows.map((row) => row[column])),
     };
   }
   return translatedCache.texts;

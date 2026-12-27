@@ -68,53 +68,82 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function isLinkablePassiveNode(node: TreeLayoutNode): boolean {
+  return node.t === "keystone" || node.t === "notable";
+}
+
+function indexLinkableNode(
+  node: TreeLayoutNode,
+  byLowerName: Map<string, TreeLayoutNode[]>,
+  uniqueNames: Set<string>
+): void {
+  if (!isLinkablePassiveNode(node)) return;
+  const name = (node.n || "").trim();
+  if (name.length < 3) return;
+  const lower = name.toLowerCase();
+  const list = byLowerName.get(lower);
+  if (list) list.push(node);
+  else byLowerName.set(lower, [node]);
+  uniqueNames.add(name);
+}
+
+function appendNeighbor(adj: Map<string, string[]>, from: string, to: string): void {
+  const list = adj.get(from);
+  if (list) list.push(to);
+  else adj.set(from, [to]);
+}
+
+function buildAdjacencyMap(edges: [string, string][]): Map<string, string[]> {
+  const adj = new Map<string, string[]>();
+  for (const [a, b] of edges) {
+    appendNeighbor(adj, a, b);
+    appendNeighbor(adj, b, a);
+  }
+  return adj;
+}
+
+function compilePassiveNameRegex(uniqueNames: Set<string>): RegExp | null {
+  if (uniqueNames.size === 0) return null;
+  const sorted = Array.from(uniqueNames).sort((a, b) => b.length - a.length);
+  const pattern = sorted.map(escapeRegExp).join("|");
+  // Only Latin / Cyrillic letters continue a word here: Chinese and Japanese text has no spaces
+  // around the name, and Turkish adds its endings after an apostrophe ("Honed Instincts'ten").
+  const letter = "[\\p{Script=Latin}\\p{Script=Cyrillic}\\p{N}]";
+  return new RegExp(`(?<!${letter})(${pattern})(?!${letter})`, "giu");
+}
+
 export function buildPassiveNodeLookup(layout: TreeLayoutData): PassiveNodeLookup {
   const nodeMap = new Map<string, TreeLayoutNode>();
-  const adj = new Map<string, string[]>();
   const byLowerName = new Map<string, TreeLayoutNode[]>();
   const uniqueNames = new Set<string>();
 
   for (const node of layout.nodes) {
     nodeMap.set(node.id, node);
-    if (node.t === "keystone" || node.t === "notable") {
-      const name = (node.n || "").trim();
-      if (name.length >= 3) {
-        const lower = name.toLowerCase();
-        const list = byLowerName.get(lower);
-        if (list) list.push(node);
-        else byLowerName.set(lower, [node]);
-        uniqueNames.add(name);
-      }
-    }
+    indexLinkableNode(node, byLowerName, uniqueNames);
   }
 
-  for (const [a, b] of layout.edges) {
-    let listA = adj.get(a);
-    if (!listA) {
-      listA = [];
-      adj.set(a, listA);
+  return {
+    layout,
+    nodeMap,
+    adj: buildAdjacencyMap(layout.edges),
+    byLowerName,
+    regex: compilePassiveNameRegex(uniqueNames),
+  };
+}
+
+function enqueueDistanceNeighbors(
+  neighbors: string[] | undefined,
+  nextDist: number,
+  dist: Map<string, number>,
+  queue: string[]
+): void {
+  if (!neighbors) return;
+  for (const next of neighbors) {
+    if (!dist.has(next)) {
+      dist.set(next, nextDist);
+      queue.push(next);
     }
-    listA.push(b);
-
-    let listB = adj.get(b);
-    if (!listB) {
-      listB = [];
-      adj.set(b, listB);
-    }
-    listB.push(a);
   }
-
-  let regex: RegExp | null = null;
-  if (uniqueNames.size > 0) {
-    const sorted = Array.from(uniqueNames).sort((a, b) => b.length - a.length);
-    const pattern = sorted.map(escapeRegExp).join("|");
-    // Only Latin / Cyrillic letters continue a word here: Chinese and Japanese text has no spaces
-    // around the name, and Turkish adds its endings after an apostrophe ("Honed Instincts'ten").
-    const letter = "[\\p{Script=Latin}\\p{Script=Cyrillic}\\p{N}]";
-    regex = new RegExp(`(?<!${letter})(${pattern})(?!${letter})`, "giu");
-  }
-
-  return { layout, nodeMap, adj, byLowerName, regex };
 }
 
 /**
@@ -126,8 +155,6 @@ export function computeDistancesFromAllocated(
   allocatedIds: ReadonlySet<string>
 ): Map<string, number> {
   const dist = new Map<string, number>();
-  if (allocatedIds.size === 0) return dist;
-
   const queue: string[] = [];
   for (const id of allocatedIds) {
     if (adj.has(id)) {
@@ -136,18 +163,10 @@ export function computeDistancesFromAllocated(
     }
   }
 
-  let head = 0;
-  while (head < queue.length) {
-    const curr = queue[head++];
-    const d = dist.get(curr)!;
-    const neighbors = adj.get(curr);
-    if (!neighbors) continue;
-    for (const next of neighbors) {
-      if (!dist.has(next)) {
-        dist.set(next, d + 1);
-        queue.push(next);
-      }
-    }
+  for (let head = 0; head < queue.length; head++) {
+    const curr = queue[head];
+    const d = dist.get(curr) ?? 0;
+    enqueueDistanceNeighbors(adj.get(curr), d + 1, dist, queue);
   }
 
   return dist;
@@ -227,8 +246,22 @@ const TR_CUES = {
 };
 
 /** Intent of a heading or of a line that introduces a list. */
-export function classifyIntentText(text: string): SectionIntent {
+function classifyIntentText(text: string): SectionIntent {
   return strongestIntent(text, EN_CUES) ?? strongestIntent(text, TR_CUES) ?? "neutral";
+}
+
+function firstCueRank(text: string, re: RegExp): number {
+  const at = text.search(re);
+  return at < 0 ? -1 : text.length - at;
+}
+
+function turkishLocalIntent(beforeClause: string, afterText: string): SectionIntent | null {
+  const end = afterText.search(/[,.!?;:\n]/);
+  const clause = end < 0 ? afterText : afterText.slice(0, end);
+  const afterIntent = strongestIntent(clause, TR_CUES, firstCueRank);
+  if (afterIntent) return afterIntent;
+  const colon = beforeClause.lastIndexOf(":");
+  return colon >= 0 ? strongestIntent(beforeClause.slice(0, colon), TR_CUES) : null;
 }
 
 /**
@@ -239,25 +272,37 @@ function localIntent(beforeText: string, afterText: string): SectionIntent | nul
   let start = 0;
   for (const m of beforeText.matchAll(SENTENCE_END_RE)) start = m.index + 1;
   const before = beforeText.slice(start);
-  const english = strongestIntent(before, EN_CUES);
-  if (english) return english;
-
-  const end = afterText.search(/[,.!?;:\n]/);
-  const clause = end < 0 ? afterText : afterText.slice(0, end);
-  const firstCue = (text: string, re: RegExp) => {
-    const at = text.search(re);
-    return at < 0 ? -1 : text.length - at;
-  };
-  const colon = before.lastIndexOf(":");
-  return (
-    strongestIntent(clause, TR_CUES, firstCue) ??
-    (colon >= 0 ? strongestIntent(before.slice(0, colon), TR_CUES) : null)
-  );
+  return strongestIntent(before, EN_CUES) ?? turkishLocalIntent(before, afterText);
 }
 
 export interface HeadingSection {
   offset: number;
   intent: SectionIntent;
+}
+
+interface SectionParseState {
+  heading: SectionIntent;
+  intro: SectionIntent | null;
+}
+
+function resolveParagraphIntent(line: string, state: SectionParseState): SectionIntent {
+  const introIntent = /:[*_\s]*$/.test(line) ? classifyIntentText(line) : "neutral";
+  state.intro = introIntent === "neutral" ? null : introIntent;
+  if (state.intro) return state.intro;
+  return /^(?:\*\*|__)/.test(line) ? state.heading : "neutral";
+}
+
+function advanceSectionLine(line: string, state: SectionParseState): SectionIntent {
+  const title = /^#{1,6}\s+(.+)$/.exec(line);
+  if (title) {
+    state.heading = classifyIntentText(title[1]);
+    state.intro = null;
+    return state.heading;
+  }
+  if (/^(?:\s|[-*+]\s|\d+[.)]\s|\|)/.test(line)) {
+    return state.intro ?? state.heading;
+  }
+  return resolveParagraphIntent(line, state);
 }
 
 /**
@@ -266,29 +311,16 @@ export interface HeadingSection {
  */
 export function parseHeadingSections(markdown: string): HeadingSection[] {
   const sections: HeadingSection[] = [];
-  let heading: SectionIntent = "neutral";
-  let intro: SectionIntent | null = null;
+  const state: SectionParseState = { heading: "neutral", intro: null };
   let inFence = false;
   let offset = 0;
   for (const line of markdown.split("\n")) {
     const start = offset;
     offset += line.length + 1;
     if (/^\s*(?:```|~~~)/.test(line)) inFence = !inFence;
-    if (inFence || !line.trim()) continue;
-    const title = /^#{1,6}\s+(.+)$/.exec(line);
-    const isListEntry = /^(?:\s|[-*+]\s|\d+[.)]\s|\|)/.test(line);
-    let intent: SectionIntent;
-    if (title) {
-      intent = heading = classifyIntentText(title[1]);
-      intro = null;
-    } else if (isListEntry) {
-      intent = intro ?? heading;
-    } else {
-      const introIntent = /:[*_\s]*$/.test(line) ? classifyIntentText(line) : "neutral";
-      intro = introIntent === "neutral" ? null : introIntent;
-      intent = intro ?? (/^(?:\*\*|__)/.test(line) ? heading : "neutral");
+    if (!inFence && line.trim()) {
+      sections.push({ offset: start, intent: advanceSectionLine(line, state) });
     }
-    sections.push({ offset: start, intent });
   }
   return sections;
 }
@@ -306,14 +338,111 @@ export function getSectionIntentAtOffset(
   return intent;
 }
 
+function isTitleCasedPhrase(text: string): boolean {
+  return text.split(" ").every((word) => word.length < 4 || word[0] !== word[0].toLowerCase());
+}
+
 /** Many names are ordinary words ("Hunter", "Rapier", "open mind"), so prose needs a clear sign. */
 function looksLikeName(matched: string, canonical: string, inEmphasis: boolean): boolean {
   if (!canonical.includes(" ")) return inEmphasis && matched === canonical;
-  return (
-    inEmphasis ||
-    matched === canonical ||
-    matched.split(" ").every((word) => word.length < 4 || word[0] !== word[0].toLowerCase())
-  );
+  return inEmphasis || matched === canonical || isTitleCasedPhrase(matched);
+}
+
+interface ResolveMatchedNodeOptions {
+  lookup: PassiveNodeLookup;
+  matchedText: string;
+  beforeText: string;
+  afterText: string;
+  sectionIntent: SectionIntent;
+  allocatedIds?: ReadonlySet<string>;
+  allocatedDistances?: ReadonlyMap<string, number>;
+  inEmphasis: boolean;
+  plan?: PassivePlan | null;
+}
+
+interface ResolvedPassiveMatch {
+  node: TreeLayoutNode;
+  nodes: TreeLayoutNode[];
+  action: PassiveNodeAction;
+}
+
+function filterPlanMatches(
+  candidates: TreeLayoutNode[],
+  planNodes: { id: string }[],
+  allocatedIds: ReadonlySet<string> | undefined,
+  wantAllocated: boolean
+): TreeLayoutNode[] {
+  const planIds = new Set(planNodes.map((n) => n.id));
+  return candidates.filter((c) => Boolean(allocatedIds?.has(c.id)) === wantAllocated && planIds.has(c.id));
+}
+
+function resolveFromPassivePlan(
+  candidates: TreeLayoutNode[],
+  plan: PassivePlan | null | undefined,
+  allocatedIds?: ReadonlySet<string>
+): ResolvedPassiveMatch | null {
+  if (!plan) return null;
+  const take = filterPlanMatches(candidates, plan.add, allocatedIds, false);
+  const refund = filterPlanMatches(candidates, plan.remove, allocatedIds, true);
+  if (take.length > 0 && refund.length === 0) return { node: take[0], nodes: take, action: "add" };
+  if (refund.length > 0 && take.length === 0) return { node: refund[0], nodes: refund, action: "remove" };
+  return null;
+}
+
+function resolveEffectiveIntent(opts: ResolveMatchedNodeOptions): SectionIntent {
+  if (LANDMARK_AFTER_RE.test(opts.afterText) || LANDMARK_BEFORE_RE.test(opts.beforeText)) {
+    return "neutral";
+  }
+  return localIntent(opts.beforeText, opts.afterText) ?? opts.sectionIntent;
+}
+
+function pickNearest(
+  nodes: TreeLayoutNode[],
+  distances?: ReadonlyMap<string, number>
+): TreeLayoutNode {
+  let best = nodes[0];
+  let bestDist = distances?.get(best.id) ?? Infinity;
+  for (let i = 1; i < nodes.length; i++) {
+    const d = distances?.get(nodes[i].id) ?? Infinity;
+    if (d < bestDist) {
+      bestDist = d;
+      best = nodes[i];
+    }
+  }
+  return best;
+}
+
+function selectCandidateByIntent(
+  candidates: TreeLayoutNode[],
+  intent: SectionIntent,
+  allocatedIds?: ReadonlySet<string>,
+  allocatedDistances?: ReadonlyMap<string, number>
+): ResolvedPassiveMatch {
+  const allocated = candidates.filter((c) => allocatedIds?.has(c.id));
+  const others = candidates.filter((c) => !allocatedIds?.has(c.id));
+  const preferUnallocated = intent === "add" || allocated.length === 0;
+  if (others.length > 0 && preferUnallocated) {
+    const nearest = pickNearest(others, allocatedDistances);
+    return { node: nearest, nodes: [nearest], action: intent === "add" ? "add" : "neutral" };
+  }
+  return {
+    node: allocated[0],
+    nodes: allocated,
+    action: intent === "remove" ? "remove" : "allocated",
+  };
+}
+
+function resolveMatchedNode(opts: ResolveMatchedNodeOptions): ResolvedPassiveMatch | null {
+  const candidates = opts.lookup.byLowerName.get(opts.matchedText.toLowerCase());
+  if (!candidates || candidates.length === 0) return null;
+  if (!looksLikeName(opts.matchedText, candidates[0].n.trim(), opts.inEmphasis)) return null;
+
+  // The answer came with PoB2's plan: that says what to take and refund, whatever the reply's language
+  const planned = resolveFromPassivePlan(candidates, opts.plan, opts.allocatedIds);
+  if (planned) return planned;
+
+  const intent = resolveEffectiveIntent(opts);
+  return selectCandidateByIntent(candidates, intent, opts.allocatedIds, opts.allocatedDistances);
 }
 
 /**
@@ -332,47 +461,59 @@ export function resolveMatchedNodeWithAction(
   inEmphasis = false,
   plan?: PassivePlan | null
 ): { node: TreeLayoutNode; nodes: TreeLayoutNode[]; action: PassiveNodeAction } | null {
-  const candidates = lookup.byLowerName.get(matchedText.toLowerCase());
-  if (!candidates || candidates.length === 0) return null;
-  if (!looksLikeName(matchedText, candidates[0].n.trim(), inEmphasis)) return null;
-
-  // The answer came with PoB2's plan: that says what to take and refund, whatever the reply's language
-  if (plan) {
-    const inPlan = (list: { id: string }[], allocated: boolean) =>
-      candidates.filter((c) => Boolean(allocatedIds?.has(c.id)) === allocated && list.some((n) => n.id === c.id));
-    const take = inPlan(plan.add, false);
-    const refund = inPlan(plan.remove, true);
-    if (take.length > 0 && refund.length === 0) return { node: take[0], nodes: take, action: "add" };
-    if (refund.length > 0 && take.length === 0) return { node: refund[0], nodes: refund, action: "remove" };
-  }
-
-  const isLandmark = LANDMARK_AFTER_RE.test(afterText) || LANDMARK_BEFORE_RE.test(beforeText);
-  const intent = isLandmark ? "neutral" : localIntent(beforeText, afterText) ?? sectionIntent;
-
-  const allocated = candidates.filter((c) => allocatedIds?.has(c.id));
-  const others = candidates.filter((c) => !allocatedIds?.has(c.id));
-  if (others.length > 0 && (intent === "add" || allocated.length === 0)) {
-    const nearest = pickNearest(others, allocatedDistances);
-    return { node: nearest, nodes: [nearest], action: intent === "add" ? "add" : "neutral" };
-  }
-  return { node: allocated[0], nodes: allocated, action: intent === "remove" ? "remove" : "allocated" };
+  return resolveMatchedNode({
+    lookup,
+    matchedText,
+    beforeText,
+    afterText,
+    sectionIntent,
+    allocatedIds,
+    allocatedDistances,
+    inEmphasis,
+    plan,
+  });
 }
 
-function pickNearest(
-  nodes: TreeLayoutNode[],
-  distances?: ReadonlyMap<string, number>
-): TreeLayoutNode {
-  if (!distances || distances.size === 0 || nodes.length <= 1) return nodes[0];
-  let best = nodes[0];
-  let bestDist = distances.get(best.id) ?? Infinity;
-  for (let i = 1; i < nodes.length; i++) {
-    const d = distances.get(nodes[i].id) ?? Infinity;
-    if (d < bestDist) {
-      bestDist = d;
-      best = nodes[i];
+function seedPathRoots(
+  adj: Map<string, string[]>,
+  allocatedIds: ReadonlySet<string>
+): { parent: Map<string, string | null>; queue: string[] } {
+  const parent = new Map<string, string | null>();
+  const queue: string[] = [];
+  for (const id of allocatedIds) {
+    if (adj.has(id)) {
+      parent.set(id, null);
+      queue.push(id);
     }
   }
-  return best;
+  return { parent, queue };
+}
+
+function expandPathNeighbors(
+  curr: string,
+  neighbors: string[] | undefined,
+  targetId: string,
+  state: { parent: Map<string, string | null>; queue: string[] }
+): boolean {
+  if (!neighbors) return false;
+  for (const next of neighbors) {
+    if (state.parent.has(next)) continue;
+    state.parent.set(next, curr);
+    if (next === targetId) return true;
+    state.queue.push(next);
+  }
+  return false;
+}
+
+function reconstructPath(parent: Map<string, string | null>, targetId: string): string[] {
+  const path: string[] = [];
+  let cur: string | null | undefined = targetId;
+  while (cur != null) {
+    path.push(cur);
+    cur = parent.get(cur);
+  }
+  path.reverse();
+  return path;
 }
 
 /**
@@ -388,53 +529,13 @@ export function findShortestPathToNode(
   if (allocatedIds.size === 0 || allocatedIds.has(targetId)) return null;
   if (!adj.has(targetId)) return null;
 
-  const parent = new Map<string, string | null>();
-  const queue: string[] = [];
-
-  for (const id of allocatedIds) {
-    if (adj.has(id)) {
-      parent.set(id, null);
-      queue.push(id);
+  const state = seedPathRoots(adj, allocatedIds);
+  for (let head = 0; head < state.queue.length; head++) {
+    const curr = state.queue[head];
+    if (expandPathNeighbors(curr, adj.get(curr), targetId, state)) {
+      const path = reconstructPath(state.parent, targetId);
+      return { path, points: Math.max(0, path.length - 1) };
     }
   }
-
-  if (queue.length === 0) return null;
-
-  let head = 0;
-  let found = false;
-  while (head < queue.length) {
-    const curr = queue[head++];
-    if (curr === targetId) {
-      found = true;
-      break;
-    }
-    const neighbors = adj.get(curr);
-    if (!neighbors) continue;
-    for (const next of neighbors) {
-      if (!parent.has(next)) {
-        parent.set(next, curr);
-        if (next === targetId) {
-          found = true;
-          break;
-        }
-        queue.push(next);
-      }
-    }
-    if (found) break;
-  }
-
-  if (!found) return null;
-
-  const path: string[] = [];
-  let cur: string | null | undefined = targetId;
-  while (cur != null) {
-    path.push(cur);
-    cur = parent.get(cur);
-  }
-  path.reverse();
-
-  return {
-    path,
-    points: Math.max(0, path.length - 1),
-  };
+  return null;
 }

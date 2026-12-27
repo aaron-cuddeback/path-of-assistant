@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   LIB_FILES,
   SUPPORT_LIB_FILES,
+  buildNodePathEnv,
   discoverTestSources,
   transpileTs,
   ts,
@@ -15,15 +16,31 @@ import {
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(scriptDir, "..");
+const testRunnerEnv = buildNodePathEnv(frontendDir);
 
 const TEST_TARGETS = {
   "src/lib/auth.ts": ["tests/auth.test.js", "tests/sse.test.js", "tests/api.test.js"],
   "src/lib/sse.ts": ["tests/sse.test.js"],
   "src/lib/api.ts": ["tests/api.test.js"],
+  "src/lib/settings.ts": ["tests/settings.test.js"],
+  "src/lib/passiveTreeLookup.ts": ["tests/passiveTreeLookup.test.js"],
+  "src/lib/hotkey.ts": ["tests/hotkey.test.js"],
+  "src/lib/translate.ts": ["tests/translate.test.js", "tests/api.test.js", "tests/settings.test.js"],
+  "src/lib/useKeptScroll.ts": ["tests/useKeptScroll.test.js"],
 };
+
+const CORE_FILES = ["src/lib/auth.ts", "src/lib/sse.ts"];
+const EXTENDED_LIB_FILES = [
+  "src/lib/settings.ts",
+  "src/lib/passiveTreeLookup.ts",
+  "src/lib/hotkey.ts",
+  "src/lib/translate.ts",
+  "src/lib/useKeptScroll.ts",
+];
 
 const CORE_THRESHOLD_PCT = 85;
 const API_THRESHOLD_PCT = 80;
+const EXTENDED_THRESHOLD_PCT = 80;
 const MUTANT_TIMEOUT_MS = 5000;
 
 const BIN_SWAPS = {
@@ -290,6 +307,7 @@ function runNodeTest(cwd, testFiles, captureOutput = false) {
       cwd,
       detached: process.platform !== "win32",
       stdio,
+      env: testRunnerEnv,
     });
     activeChildren.add(child);
     const out = { stdout: "", stderr: "" };
@@ -425,12 +443,11 @@ async function evaluateSingleMutant(ctx, workerDir, idx) {
 }
 
 async function worker(ctx, workerDir) {
-  while (!aborting) {
-    const idx = ctx.nextIdx;
-    ctx.nextIdx += 1;
-    if (idx >= ctx.allMutants.length) return;
-    await evaluateSingleMutant(ctx, workerDir, idx);
-  }
+  if (aborting || ctx.nextIdx >= ctx.allMutants.length) return;
+  const idx = ctx.nextIdx;
+  ctx.nextIdx += 1;
+  await evaluateSingleMutant(ctx, workerDir, idx);
+  await worker(ctx, workerDir);
 }
 
 function getWorkerCount() {
@@ -477,6 +494,16 @@ function summarizeFileResults(rel, results) {
   return [rel, { killed, syntax_kills: syntaxKills, timeout_kills: timeoutKills, total, pct, survivors }];
 }
 
+function summarizeGroup(perFile, files, label, thresholdPct) {
+  const killed = files.reduce((sum, f) => sum + perFile[f].killed, 0);
+  const total = files.reduce((sum, f) => sum + perFile[f].total, 0);
+  if (total === 0) throw new Error(`Zero mutants collected for ${label}`);
+  const pct = Number(((killed / total) * 100).toFixed(1));
+  const passed = killed * 100 >= total * thresholdPct;
+  console.log(`${label}: ${killed}/${total} killed (${pct}%, threshold >= ${thresholdPct}%)`);
+  return { killed, total, pct, passed };
+}
+
 function writeJsonReport(jsonOut, report) {
   if (!jsonOut) return;
   fs.mkdirSync(path.dirname(jsonOut), { recursive: true });
@@ -485,31 +512,30 @@ function writeJsonReport(jsonOut, report) {
 
 function summarizeAndEnforceThresholds(results, startedAt, jsonOut) {
   const perFile = Object.fromEntries(LIB_FILES.map((rel) => summarizeFileResults(rel, results)));
-  const coreKilled = perFile["src/lib/auth.ts"].killed + perFile["src/lib/sse.ts"].killed;
-  const coreTotal = perFile["src/lib/auth.ts"].total + perFile["src/lib/sse.ts"].total;
-  if (coreTotal === 0) throw new Error("Zero mutants collected for core (auth+sse)");
-  const corePct = Number(((coreKilled / coreTotal) * 100).toFixed(1));
-  const apiFile = perFile["src/lib/api.ts"];
-  const corePassed = coreKilled * 100 >= coreTotal * CORE_THRESHOLD_PCT;
-  const apiPassed = apiFile.killed * 100 >= apiFile.total * API_THRESHOLD_PCT;
+  const core = summarizeGroup(perFile, CORE_FILES, "core (auth+sse)", CORE_THRESHOLD_PCT);
+  const api = summarizeGroup(perFile, ["src/lib/api.ts"], "api", API_THRESHOLD_PCT);
+  const extended = summarizeGroup(perFile, EXTENDED_LIB_FILES, "extended-lib", EXTENDED_THRESHOLD_PCT);
   const elapsedS = Number(((Date.now() - startedAt) / 1000).toFixed(2));
-
-  console.log(`core (auth+sse): ${coreKilled}/${coreTotal} killed (${corePct}%, threshold >= ${CORE_THRESHOLD_PCT}%)`);
-  console.log(`api: ${apiFile.killed}/${apiFile.total} killed (${apiFile.pct}%, threshold >= ${API_THRESHOLD_PCT}%)`);
   console.log(`elapsed: ${elapsedS}s`);
 
   writeJsonReport(jsonOut, {
     typescript_version: ts.version,
     node_version: process.version,
     elapsed_s: elapsedS,
-    thresholds: { core_pct: CORE_THRESHOLD_PCT, api_pct: API_THRESHOLD_PCT },
-    core: { killed: coreKilled, total: coreTotal, pct: corePct, passed: corePassed },
-    api_passed: apiPassed,
+    thresholds: {
+      core_pct: CORE_THRESHOLD_PCT,
+      api_pct: API_THRESHOLD_PCT,
+      extended_pct: EXTENDED_THRESHOLD_PCT,
+    },
+    core,
+    api_passed: api.passed,
+    extended_lib: extended,
     per_file: perFile,
     results,
   });
 
-  if (!corePassed || !apiPassed) {
+  const allPassed = core.passed && api.passed && extended.passed;
+  if (!allPassed) {
     console.error("MUTATION_GATE_FAILED");
     process.exit(1);
   }

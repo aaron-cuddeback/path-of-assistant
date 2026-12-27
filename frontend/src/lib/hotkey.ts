@@ -5,23 +5,49 @@ export interface DrawerHotkey {
   label: string;
 }
 
+export type KeyEventInput = Pick<
+  KeyboardEvent,
+  "key" | "code" | "keyCode" | "ctrlKey" | "altKey" | "shiftKey"
+>;
+
 // Win32 RegisterHotKey modifier flags
 const MOD_ALT = 0x1;
 const MOD_CONTROL = 0x2;
 const MOD_SHIFT = 0x4;
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "AltGraph", "CapsLock"]);
 
-// Turn a keydown into a Win32 hotkey. In WebView2 on Windows, keyCode is the Windows virtual-key code.
-export function hotkeyFromEvent(e: KeyboardEvent): DrawerHotkey | null {
-  if (MODIFIER_KEYS.has(e.key)) return null;
-  const vk = e.keyCode;
-  if (!vk) return null;
-  const mods = (e.ctrlKey ? MOD_CONTROL : 0) | (e.altKey ? MOD_ALT : 0) | (e.shiftKey ? MOD_SHIFT : 0);
-  let name = e.key;
-  if (name === " ") name = "Space";
-  else if (name.length === 1) name = name.toUpperCase();
+const MODIFIER_SPECS = [
+  { isActive: (e: KeyEventInput) => e.ctrlKey, flag: MOD_CONTROL, label: "Ctrl" },
+  { isActive: (e: KeyEventInput) => e.altKey, flag: MOD_ALT, label: "Alt" },
+  { isActive: (e: KeyEventInput) => e.shiftKey, flag: MOD_SHIFT, label: "Shift" },
+] as const;
+
+function collectModifiers(e: KeyEventInput): { mods: number; prefixes: string[] } {
+  let mods = 0;
+  const prefixes: string[] = [];
+  for (const spec of MODIFIER_SPECS) {
+    if (spec.isActive(e)) {
+      mods |= spec.flag;
+      prefixes.push(spec.label);
+    }
+  }
+  return { mods, prefixes };
+}
+
+function formatKeyName(e: KeyEventInput): string {
   // Shift changes the printed character (Shift+1 = "!"); show the unshifted key instead.
-  if (e.shiftKey && /^Digit\d$/.test(e.code)) name = e.code.slice(5);
-  const parts = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", name].filter(Boolean);
-  return { vk, mods, label: parts.join("+") };
+  if (e.shiftKey && /^Digit\d$/.test(e.code)) return e.code.slice(5);
+  if (e.key === " ") return "Space";
+  return e.key.length === 1 ? e.key.toUpperCase() : e.key;
+}
+
+// Turn a keydown into a Win32 hotkey. In WebView2 on Windows, keyCode is the Windows virtual-key code.
+export function hotkeyFromEvent(e: KeyEventInput): DrawerHotkey | null {
+  if (MODIFIER_KEYS.has(e.key) || !e.keyCode) return null;
+  const { mods, prefixes } = collectModifiers(e);
+  return {
+    vk: e.keyCode,
+    mods,
+    label: [...prefixes, formatKeyName(e)].join("+"),
+  };
 }

@@ -9,11 +9,15 @@ export const LIB_FILES = [
   "src/lib/auth.ts",
   "src/lib/sse.ts",
   "src/lib/api.ts",
+  "src/lib/settings.ts",
+  "src/lib/passiveTreeLookup.ts",
+  "src/lib/hotkey.ts",
+  "src/lib/translate.ts",
+  "src/lib/useKeptScroll.ts",
 ];
 
 export const SUPPORT_LIB_FILES = [
   "src/lib/messages.ts",
-  "src/lib/translate.ts",
 ];
 
 export const COMPILER_OPTIONS = {
@@ -23,6 +27,15 @@ export const COMPILER_OPTIONS = {
   esModuleInterop: true,
   strict: true,
 };
+
+export function buildNodePathEnv(frontendDir) {
+  const nodeModules = path.join(frontendDir, "node_modules");
+  const current = process.env.NODE_PATH;
+  return {
+    ...process.env,
+    NODE_PATH: current ? `${nodeModules}${path.delimiter}${current}` : nodeModules,
+  };
+}
 
 export function failOnDiagnostics(rootDir, filePath, diagnostics) {
   if (!diagnostics || diagnostics.length === 0) return;

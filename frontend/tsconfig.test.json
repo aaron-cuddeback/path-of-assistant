@@ -17,6 +17,10 @@
     "src/lib/api.ts",
     "src/lib/messages.ts",
     "src/lib/translate.ts",
+    "src/lib/settings.ts",
+    "src/lib/passiveTreeLookup.ts",
+    "src/lib/hotkey.ts",
+    "src/lib/useKeptScroll.ts",
     "tests/**/*.ts"
   ]
 }

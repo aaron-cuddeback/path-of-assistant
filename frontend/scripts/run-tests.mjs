@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   LIB_FILES,
   SUPPORT_LIB_FILES,
+  buildNodePathEnv,
   compileEntryToDir,
   discoverTestSources,
   writeCommonJsManifest,
@@ -46,6 +47,7 @@ function main() {
     const run = spawnSync(process.execPath, ["--test", ...testBins], {
       cwd: tmpDir,
       stdio: "inherit",
+      env: buildNodePathEnv(frontendDir),
     });
     process.exitCode = run.status ?? 1;
   } finally {
