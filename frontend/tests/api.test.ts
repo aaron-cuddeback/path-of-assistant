@@ -220,7 +220,7 @@ test("stopChatTurn encodes turn id and swallows network failures", async (t) => 
   assert.strictEqual(calls.length, 2);
 });
 
-test("streamChat reports HTTP errors, missing response bodies, and supports options-object calls", async (t) => {
+test("streamChat reports HTTP errors and missing response bodies", async (t) => {
   const { calls } = mockFetch(t, (_c, i) =>
     i === 0 ? new Response("bad req", { status: 400 }) : new Response(null, { status: 200 })
   );
@@ -231,12 +231,7 @@ test("streamChat reports HTTP errors, missing response bodies, and supports opti
   assert.strictEqual(parseJsonBody(calls[0]).attached_elements, null);
 
   const events2: StreamEvent[] = [];
-  await streamChat({
-    messages: [{ role: "user", content: "hi" }],
-    mode: "fast",
-    sourcesMode: "wiki_only",
-    onEvent: (e) => events2.push(e),
-  });
+  await streamChat([{ role: "user", content: "hi" }], "fast", "wiki_only", (e) => events2.push(e));
   assert.deepStrictEqual(events2, [{ type: "error", message: "API error (200): " }]);
 });
 

@@ -107,46 +107,33 @@ test("checkForUpdates, runAppUpdate, and restartApp handle force query and struc
   await assert.rejects(() => restartApp(), /Could not restart/);
 });
 
-function installNavigatorAndCrypto(
-  t: test.TestContext,
-  opts: { beaconResult?: boolean | "none"; withoutCrypto?: boolean },
-  beacons: string[]
-): void {
-  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  const prevCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto");
-  if (opts.beaconResult === "none") {
-    Reflect.deleteProperty(globalThis, "navigator");
-  } else if (opts.beaconResult !== undefined) {
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        sendBeacon(url: string) {
-          beacons.push(url);
-          return opts.beaconResult;
-        },
-      },
-      configurable: true,
-      writable: true,
-    });
-  }
-  if (opts.withoutCrypto) {
-    Reflect.deleteProperty(globalThis, "crypto");
-  }
-  t.after(() => {
-    if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
-    else Reflect.deleteProperty(globalThis, "navigator");
-    if (prevCrypto) Object.defineProperty(globalThis, "crypto", prevCrypto);
-    else Reflect.deleteProperty(globalThis, "crypto");
-  });
+function restoreGlobal(key: "navigator" | "crypto", prev: PropertyDescriptor | undefined): void {
+  if (prev) Object.defineProperty(globalThis, key, prev);
+  else Reflect.deleteProperty(globalThis, key);
 }
 
-function installTabLifecycleDom(
-  t: test.TestContext,
-  opts: { beaconResult?: boolean | "none"; withoutCrypto?: boolean } = {}
-) {
+function stubGlobal(t: test.TestContext, key: "navigator" | "crypto", value: unknown): void {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  t.after(() => restoreGlobal(key, prev));
+}
+
+function createTabEvents() {
+  const handlers: Record<string, Set<() => void>> = {
+    pagehide: new Set(),
+    beforeunload: new Set(),
+  };
+  return {
+    add: (type: string, cb: () => void) => { handlers[type].add(cb); },
+    remove: (type: string, cb: () => void) => { handlers[type].delete(cb); },
+    emit: (type: string) => { handlers[type].forEach((cb) => cb()); },
+  };
+}
+
+function installTabLifecycleDom(t: test.TestContext) {
   const { calls } = mockFetch(t, () => new Response(null, { status: 204 }));
   const local = new Map<string, string>();
-  const handlers = new Map<string, Set<() => void>>();
-  const beacons: string[] = [];
+  const events = createTabEvents();
   const intervals: number[] = [];
   let clearedIntervals = 0;
 
@@ -159,29 +146,19 @@ function installTabLifecycleDom(
       intervals.push(ms);
       return 77;
     },
-    clearInterval: (id: number) => {
-      if (id === 77) clearedIntervals += 1;
+    clearInterval: () => {
+      clearedIntervals += 1;
     },
-    addEventListener: (type: string, cb: () => void) => {
-      const set = handlers.get(type) ?? new Set<() => void>();
-      set.add(cb);
-      handlers.set(type, set);
-    },
-    removeEventListener: (type: string, cb: () => void) => {
-      handlers.get(type)?.delete(cb);
-    },
+    addEventListener: events.add,
+    removeEventListener: events.remove,
   });
-  installNavigatorAndCrypto(t, opts, beacons);
 
   return {
     calls,
     local,
-    beacons,
     intervals,
     clearedCount: () => clearedIntervals,
-    emit(type: string) {
-      for (const cb of Array.from(handlers.get(type) ?? [])) cb();
-    },
+    emit: events.emit,
   };
 }
 
@@ -191,7 +168,14 @@ test("registerAutoUpdateOnClose prunes 60s stale tabs, uses 20s heartbeat, and n
   registerAutoUpdateOnClose()();
   restoreNoWin();
 
-  const env = installTabLifecycleDom(t, { beaconResult: true });
+  const beacons: string[] = [];
+  const env = installTabLifecycleDom(t);
+  stubGlobal(t, "navigator", {
+    sendBeacon(url: string) {
+      beacons.push(url);
+      return true;
+    },
+  });
   env.local.set("poa_open_tabs_v1", JSON.stringify({ staleExact: 40_000, freshEdge: 40_001, bad: "x" }));
 
   const stop1 = registerAutoUpdateOnClose();
@@ -204,14 +188,16 @@ test("registerAutoUpdateOnClose prunes 60s stale tabs, uses 20s heartbeat, and n
   t.mock.timers.tick(60_000);
   env.emit("pagehide");
   env.emit("beforeunload");
-  assert.deepStrictEqual(env.beacons, ["/api/update/on-close"]);
+  assert.deepStrictEqual(beacons, ["/api/update/on-close"]);
   assert.strictEqual(env.calls.length, 0);
   stop1();
   assert.strictEqual(env.clearedCount(), 1);
 });
 
 test("registerAutoUpdateOnClose falls back without crypto/navigator and handles null JSON storage", (t) => {
-  const env = installTabLifecycleDom(t, { beaconResult: "none", withoutCrypto: true });
+  const env = installTabLifecycleDom(t);
+  stubGlobal(t, "navigator", undefined);
+  stubGlobal(t, "crypto", undefined);
   env.local.set("poa_open_tabs_v1", "null");
   const stop = registerAutoUpdateOnClose();
 

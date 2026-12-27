@@ -175,15 +175,17 @@ test("resolveMatchedNodeWithAction validates single-word emphasis, multi-word ca
   );
   assert.strictEqual(resolveMatchedNodeWithAction(lookup, "Path OF THE Savant", "take ", "", "neutral")?.action, "add");
 
-  const forcedRefund = resolveMatchedNodeWithAction({
+  const forcedRefund = resolveMatchedNodeWithAction(
     lookup,
-    matchedText: "Chaos Inoculation",
-    beforeText: "keep ",
-    afterText: "",
-    sectionIntent: "keep",
-    allocatedIds: new Set(["k1"]),
-    plan: samplePlan([], ["k1"]),
-  });
+    "Chaos Inoculation",
+    "keep ",
+    "",
+    "keep",
+    new Set(["k1"]),
+    undefined,
+    false,
+    samplePlan([], ["k1"])
+  );
   assert.strictEqual(forcedRefund?.action, "remove");
 
   const conflictingPlan = resolveMatchedNodeWithAction(

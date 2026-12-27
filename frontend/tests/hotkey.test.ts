@@ -13,12 +13,12 @@ interface KeySpec {
 
 function makeKeyEvent(spec: KeySpec): KeyEventInput {
   return {
-    key: spec.key,
-    code: spec.code ?? "",
-    keyCode: spec.keyCode ?? 65,
-    ctrlKey: spec.ctrlKey ?? false,
-    altKey: spec.altKey ?? false,
-    shiftKey: spec.shiftKey ?? false,
+    code: "",
+    keyCode: 65,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...spec,
   };
 }
 

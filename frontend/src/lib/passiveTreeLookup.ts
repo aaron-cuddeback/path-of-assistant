@@ -348,7 +348,7 @@ function looksLikeName(matched: string, canonical: string, inEmphasis: boolean):
   return inEmphasis || matched === canonical || isTitleCasedPhrase(matched);
 }
 
-export interface ResolveMatchedNodeOptions {
+interface ResolveMatchedNodeOptions {
   lookup: PassiveNodeLookup;
   matchedText: string;
   beforeText: string;
@@ -356,43 +356,14 @@ export interface ResolveMatchedNodeOptions {
   sectionIntent: SectionIntent;
   allocatedIds?: ReadonlySet<string>;
   allocatedDistances?: ReadonlyMap<string, number>;
-  inEmphasis?: boolean;
+  inEmphasis: boolean;
   plan?: PassivePlan | null;
 }
 
-type LegacyResolveMatchedNodeArgs = [
-  lookup: PassiveNodeLookup,
-  matchedText: string,
-  beforeText: string,
-  afterText: string,
-  sectionIntent: SectionIntent,
-  allocatedIds?: ReadonlySet<string>,
-  allocatedDistances?: ReadonlyMap<string, number>,
-  inEmphasis?: boolean,
-  plan?: PassivePlan | null,
-];
-
-export interface ResolvedPassiveMatch {
+interface ResolvedPassiveMatch {
   node: TreeLayoutNode;
   nodes: TreeLayoutNode[];
   action: PassiveNodeAction;
-}
-
-function normalizeResolveOptions(
-  args: [options: ResolveMatchedNodeOptions] | LegacyResolveMatchedNodeArgs
-): ResolveMatchedNodeOptions {
-  if (args.length === 1) return args[0];
-  return {
-    lookup: args[0],
-    matchedText: args[1],
-    beforeText: args[2],
-    afterText: args[3],
-    sectionIntent: args[4],
-    allocatedIds: args[5],
-    allocatedDistances: args[6],
-    inEmphasis: args[7],
-    plan: args[8],
-  };
 }
 
 function filterPlanMatches(
@@ -461,18 +432,10 @@ function selectCandidateByIntent(
   };
 }
 
-/**
- * The node(s) and the action for a passive name in a reply. The sentence decides before the section.
- * Red and green need a clear cue that also fits the build: only allocated passives can be removed and
- * only others added. Without one, allocated passives are gold and the rest neutral.
- */
-export function resolveMatchedNodeWithAction(
-  ...args: [options: ResolveMatchedNodeOptions] | LegacyResolveMatchedNodeArgs
-): ResolvedPassiveMatch | null {
-  const opts = normalizeResolveOptions(args);
+function resolveMatchedNode(opts: ResolveMatchedNodeOptions): ResolvedPassiveMatch | null {
   const candidates = opts.lookup.byLowerName.get(opts.matchedText.toLowerCase());
   if (!candidates || candidates.length === 0) return null;
-  if (!looksLikeName(opts.matchedText, candidates[0].n.trim(), Boolean(opts.inEmphasis))) return null;
+  if (!looksLikeName(opts.matchedText, candidates[0].n.trim(), opts.inEmphasis)) return null;
 
   // The answer came with PoB2's plan: that says what to take and refund, whatever the reply's language
   const planned = resolveFromPassivePlan(candidates, opts.plan, opts.allocatedIds);
@@ -480,6 +443,35 @@ export function resolveMatchedNodeWithAction(
 
   const intent = resolveEffectiveIntent(opts);
   return selectCandidateByIntent(candidates, intent, opts.allocatedIds, opts.allocatedDistances);
+}
+
+/**
+ * The node(s) and the action for a passive name in a reply. The sentence decides before the section.
+ * Red and green need a clear cue that also fits the build: only allocated passives can be removed and
+ * only others added. Without one, allocated passives are gold and the rest neutral.
+ */
+export function resolveMatchedNodeWithAction(
+  lookup: PassiveNodeLookup,
+  matchedText: string,
+  beforeText: string,
+  afterText: string,
+  sectionIntent: SectionIntent,
+  allocatedIds?: ReadonlySet<string>,
+  allocatedDistances?: ReadonlyMap<string, number>,
+  inEmphasis = false,
+  plan?: PassivePlan | null
+): { node: TreeLayoutNode; nodes: TreeLayoutNode[]; action: PassiveNodeAction } | null {
+  return resolveMatchedNode({
+    lookup,
+    matchedText,
+    beforeText,
+    afterText,
+    sectionIntent,
+    allocatedIds,
+    allocatedDistances,
+    inEmphasis,
+    plan,
+  });
 }
 
 function seedPathRoots(

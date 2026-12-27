@@ -15,29 +15,24 @@ interface ScrollBox {
   emitScroll: () => void;
 }
 
-function makeScrollBox(init: {
-  scrollTop?: number;
-  scrollHeight?: number;
-  clientWidth?: number;
-  clientHeight?: number;
-} = {}): ScrollBox {
+function makeScrollBox(init: Partial<Pick<ScrollBox, "scrollTop" | "scrollHeight" | "clientWidth" | "clientHeight">> = {}): ScrollBox {
   const listeners = new Set<() => void>();
   const box: ScrollBox = {
-    scrollTop: init.scrollTop ?? 0,
-    scrollHeight: init.scrollHeight ?? 500,
-    clientWidth: init.clientWidth ?? 300,
-    clientHeight: init.clientHeight ?? 100,
+    scrollTop: 0,
+    scrollHeight: 500,
+    clientWidth: 300,
+    clientHeight: 100,
+    ...init,
     removedListeners: 0,
-    addEventListener(type: string, cb: () => void) {
-      if (type === "scroll") listeners.add(cb);
+    addEventListener(_type: string, cb: () => void) {
+      listeners.add(cb);
     },
-    removeEventListener(type: string, cb: () => void) {
-      if (type === "scroll" && listeners.delete(cb)) {
-        box.removedListeners += 1;
-      }
+    removeEventListener(_type: string, cb: () => void) {
+      listeners.delete(cb);
+      box.removedListeners += 1;
     },
     emitScroll() {
-      for (const cb of listeners) cb();
+      listeners.forEach((cb) => cb());
     },
   };
   return box;

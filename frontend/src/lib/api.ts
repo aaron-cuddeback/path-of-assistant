@@ -482,7 +482,7 @@ export async function stopChatTurn(turnId: string): Promise<void> {
   );
 }
 
-export interface StreamChatRequest {
+interface StreamChatRequest {
   messages: ChatMessagePayload[];
   mode: ModelMode;
   sourcesMode: SourcesMode;
@@ -493,37 +493,6 @@ export interface StreamChatRequest {
   loadedBuildContext?: Record<string, unknown> | null;
   images?: string[];
   turnId?: string;
-}
-
-type LegacyStreamChatArgs = [
-  messages: ChatMessagePayload[],
-  mode: ModelMode,
-  sourcesMode: SourcesMode,
-  onEvent: (event: StreamEvent) => void,
-  signal?: AbortSignal,
-  sessionId?: string | null,
-  attachedElements?: AttachedBuildElement[],
-  loadedBuildContext?: Record<string, unknown> | null,
-  images?: string[],
-  turnId?: string,
-];
-
-function normalizeStreamRequest(
-  args: [request: StreamChatRequest] | LegacyStreamChatArgs
-): StreamChatRequest {
-  if (args.length === 1) return args[0];
-  return {
-    messages: args[0],
-    mode: args[1],
-    sourcesMode: args[2],
-    onEvent: args[3],
-    signal: args[4],
-    sessionId: args[5],
-    attachedElements: args[6],
-    loadedBuildContext: args[7],
-    images: args[8],
-    turnId: args[9],
-  };
 }
 
 function nonEmptyOrNull<T>(items?: T[]): T[] | null {
@@ -585,10 +554,7 @@ async function consumeChatStream(
   }
 }
 
-export async function streamChat(
-  ...args: [request: StreamChatRequest] | LegacyStreamChatArgs
-): Promise<void> {
-  const req = normalizeStreamRequest(args);
+async function streamChatRequest(req: StreamChatRequest): Promise<void> {
   const res = await authFetch(`${API_BASE}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -601,6 +567,32 @@ export async function streamChat(
     return;
   }
   await consumeChatStream(res.body, req.onEvent);
+}
+
+export async function streamChat(
+  messages: ChatMessagePayload[],
+  mode: ModelMode,
+  sourcesMode: SourcesMode,
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
+  sessionId?: string | null,
+  attachedElements?: AttachedBuildElement[],
+  loadedBuildContext?: Record<string, unknown> | null,
+  images?: string[],
+  turnId?: string
+): Promise<void> {
+  return streamChatRequest({
+    messages,
+    mode,
+    sourcesMode,
+    onEvent,
+    signal,
+    sessionId,
+    attachedElements,
+    loadedBuildContext,
+    images,
+    turnId,
+  });
 }
 
 export interface ClientLogState {
