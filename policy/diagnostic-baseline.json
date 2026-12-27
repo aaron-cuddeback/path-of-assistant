@@ -1,11 +1,8 @@
 {
   "totals": {
-    "escape": 3,
     "ruff": 1
   },
   "counts": {
-    "escape|frontend/src/components/ChatInterface.tsx|ts_non_null": 2,
-    "escape|frontend/src/components/ChatInterface.tsx|ts_suppression": 1,
     "ruff|backend/app/main.py|S603": 1
   }
 }
