@@ -239,19 +239,29 @@ def test_failed_translation_is_not_retried_until_the_cache_expires(monkeypatch):
 
 
 def test_background_update_is_dropped_when_the_item_was_compared_again(monkeypatch):
-    async def translate(text):
+    from app.overlay_state import OverlayHub
+
+    async def translate(_text):
         return {"ok": False, "error": "nope"}
 
+    hub = OverlayHub(prefs_path=Path("/nonexistent/overlay_prefs.json"))
+    hub.record_comparison(TURKISH_RAW, {"matched_slot": "belt"})
+    active_stamp = hub.latest_comparison_at
+    queue = hub.subscribe()
+
     monkeypatch.setattr(main_mod, "translate_item_to_english", translate)
-    published: list = []
-    monkeypatch.setattr(main_mod.overlay_hub, "record_comparison", lambda *a, **k: published.append(a[1]))
-    monkeypatch.setattr(main_mod.overlay_hub, "latest_comparison_raw", TURKISH_RAW)
-    monkeypatch.setattr(main_mod.overlay_hub, "latest_comparison_at", 200.0)
+    monkeypatch.setattr(main_mod, "overlay_hub", hub)
     req = main_mod.OverlayCompareRequest(raw_text=TURKISH_RAW)
-    asyncio.run(main_mod._overlay_translated_character_dps(req, _mock_loaded_build(), "<x/>", TURKISH_RAW, 100.0))
-    assert published == []  # a newer compare of the same item owns the card now
-    asyncio.run(main_mod._overlay_translated_character_dps(req, _mock_loaded_build(), "<x/>", TURKISH_RAW, 200.0))
-    assert len(published) == 1 and published[0]["character_unavailable"]["code"] == "translation_failed"
+
+    asyncio.run(main_mod._overlay_translated_character_dps(req, _mock_loaded_build(), "<x/>", TURKISH_RAW, active_stamp - 50.0))
+    assert queue.empty()  # a newer compare of the same item owns the card now
+    assert hub.latest_comparison.get("character_unavailable") is None
+
+    asyncio.run(main_mod._overlay_translated_character_dps(req, _mock_loaded_build(), "<x/>", TURKISH_RAW, active_stamp))
+    event = queue.get_nowait()
+    assert event["type"] == "item_compared"
+    assert event["payload"]["update"] is True
+    assert hub.latest_comparison["character_unavailable"]["code"] == "translation_failed"
 
 
 # -- item 12: body-less POSTs and the Client.txt path ---------------------------------------------

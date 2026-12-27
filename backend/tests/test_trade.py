@@ -553,26 +553,31 @@ def test_loose_text_never_puts_a_wrong_mod_in_the_link():
     assert _stat_ids(again) == ["explicit.stat_3299347043", "explicit.stat_1509134228"] and again["unresolved"] == []
 
 
-def test_unambiguous_shorthand_resolves_to_the_common_stat():
-    cases = {
-        "movement speed 30%": ("explicit.stat_2250533757", {"min": 30}),
-        "movement speed": ("explicit.stat_2250533757", None),
-        "ms 30": ("explicit.stat_2250533757", {"min": 30}),
-        "life 80": ("explicit.stat_3299347043", {"min": 80}),
-        "life 8%": ("explicit.stat_983749596", {"min": 8}),
-        "increased life": ("explicit.stat_983749596", None),
-        "physical damage 30%": ("explicit.stat_1509134228", {"min": 30}),
-        "physical damage 10": ("explicit.stat_1940865751", {"min": 10}),
-        "attack speed": ("explicit.stat_681332047", None),
-        "less movement speed 10%": ("explicit.stat_2146799605", {"min": 10}),
-        "elemental resistances 12%": ("explicit.stat_2901986750", {"min": 12}),
-        "Life Recharges": ("explicit.stat_3971919056", None),
-    }
-    for text, (stat_id, value) in cases.items():
-        out = build_trade_query({"stats": [text]}, DATA)
-        assert _stat_ids(out) == [stat_id], text
-        assert out["query"]["query"]["stats"][0]["filters"][0].get("value") == value, text
-        assert out["unresolved"] == [], text
+@pytest.mark.parametrize(
+    ("text", "stat_id", "value"),
+    [
+        ("movement speed 30%", "explicit.stat_2250533757", {"min": 30}),
+        ("movement speed", "explicit.stat_2250533757", None),
+        ("ms 30", "explicit.stat_2250533757", {"min": 30}),
+        ("life 80", "explicit.stat_3299347043", {"min": 80}),
+        ("life 8%", "explicit.stat_983749596", {"min": 8}),
+        ("increased life", "explicit.stat_983749596", None),
+        ("physical damage 30%", "explicit.stat_1509134228", {"min": 30}),
+        ("physical damage 10", "explicit.stat_1940865751", {"min": 10}),
+        ("attack speed", "explicit.stat_681332047", None),
+        ("less movement speed 10%", "explicit.stat_2146799605", {"min": 10}),
+        ("elemental resistances 12%", "explicit.stat_2901986750", {"min": 12}),
+        ("Life Recharges", "explicit.stat_3971919056", None),
+    ],
+)
+def test_unambiguous_shorthand_resolves_to_the_common_stat(text: str, stat_id: str, value: dict | None):
+    out = build_trade_query({"stats": [text]}, DATA)
+    assert _stat_ids(out) == [stat_id], text
+    assert out["query"]["query"]["stats"][0]["filters"][0].get("value") == value, text
+    assert out["unresolved"] == [], text
+
+
+def test_shorthand_fuzzy_warning_and_weapon_local_twin():
     fuzzy = build_trade_query({"stats": ["movement speed 30%"]}, DATA)
     assert fuzzy["resolved_stats"][0]["exact"] is False
     assert any("not exact stat text" in w for w in fuzzy["warnings"])
@@ -631,20 +636,25 @@ def test_same_text_stats_are_searched_as_either_one():
 
 
 # --- 12. the value is read where the stat has its '#' ------------------------------------
-def test_value_comes_from_the_placeholder_not_the_first_number():
-    cases = {
-        "Every 3 seconds, Consume a nearby Corpse to Recover 20% of maximum Life": ("explicit.stat_3764198549", {"min": 20}),
-        "+1 to Maximum Spirit per 25 Maximum Life": ("explicit.stat_1345486764", {"min": 25}),
-        "Gain 0% to 40% increased Movement Speed at random when Hit, until Hit again": ("explicit.stat_796381300", {"min": 40}),
-        "Skills reserve 50% less Spirit": ("explicit.stat_2838161567", None),
-        "Adds 3 to 7 Physical Damage to Attacks": ("explicit.stat_3032590688", {"min": 5}),
-        "total maximum Life 60": ("pseudo.pseudo_total_life", {"min": 60}),
-    }
-    for text, (stat_id, value) in cases.items():
-        out = build_trade_query({"stats": [text]}, DATA)
-        assert _stat_ids(out) == [stat_id], text
-        assert out["query"]["query"]["stats"][0]["filters"][0].get("value") == value, text
-        assert out["resolved_stats"][0]["exact"] is True, text
+@pytest.mark.parametrize(
+    ("text", "stat_id", "value"),
+    [
+        ("Every 3 seconds, Consume a nearby Corpse to Recover 20% of maximum Life", "explicit.stat_3764198549", {"min": 20}),
+        ("+1 to Maximum Spirit per 25 Maximum Life", "explicit.stat_1345486764", {"min": 25}),
+        ("Gain 0% to 40% increased Movement Speed at random when Hit, until Hit again", "explicit.stat_796381300", {"min": 40}),
+        ("Skills reserve 50% less Spirit", "explicit.stat_2838161567", None),
+        ("Adds 3 to 7 Physical Damage to Attacks", "explicit.stat_3032590688", {"min": 5}),
+        ("total maximum Life 60", "pseudo.pseudo_total_life", {"min": 60}),
+    ],
+)
+def test_value_comes_from_the_placeholder_not_the_first_number(text: str, stat_id: str, value: dict | None):
+    out = build_trade_query({"stats": [text]}, DATA)
+    assert _stat_ids(out) == [stat_id], text
+    assert out["query"]["query"]["stats"][0]["filters"][0].get("value") == value, text
+    assert out["resolved_stats"][0]["exact"] is True, text
+
+
+def test_first_number_placeholder_edge_cases():
     template = "Every 3 seconds, Consume a nearby Corpse to Recover #% of maximum Life"
     assert first_number("Every 3 seconds, Consume a nearby Corpse to Recover 20% of maximum Life", template) == 20
     # The text without its value has none; the stat's own 3 is never taken for it.

@@ -73,8 +73,7 @@ class FakeEngine:
         }
 
 
-@pytest.fixture
-def env(monkeypatch, tmp_path: Path):
+def build_overlay_test_env(monkeypatch, tmp_path: Path):
     store = SessionStore(db_path=tmp_path / "sessions.db")
     monkeypatch.setattr(main_mod, "session_store", store)
     monkeypatch.setattr(pp, "BUILD_XML_CACHE_DIR", tmp_path / "pob_builds")
@@ -98,6 +97,11 @@ def env(monkeypatch, tmp_path: Path):
     client = TestClient(main_mod.app)
     yield type("Env", (), {"store": store, "engine": engine, "client": client, "new_session": staticmethod(new_session), "tmp": tmp_path})
     main_mod.overlay_hub.clear_comparison()
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path: Path):
+    yield from build_overlay_test_env(monkeypatch, tmp_path)
 
 
 def _build_of(env, sid: str) -> dict:
@@ -124,6 +128,23 @@ def _tool(env, sid: str, slot: str | None = None) -> dict:
     return r.json()
 
 
+def _assert_storm_song_build_state(build: dict, original_path: str, session: dict) -> None:
+    assert _items(build)["mainHand"] == "Storm Song"
+    assert build["pob_stats"]["offence"]["dps"] == 110.0  # re-derived from the new XML
+    assert build["pob_xml_path"] != original_path
+    assert Path(build["pob_xml_path"]).is_file()
+    assert _slots_of(Path(build["pob_xml_path"]).read_text(encoding="utf-8"))["Weapon 1"] == "Storm Song"
+    assert build["local_changes_base_xml_path"] == original_path
+    (change,) = build["local_changes"]
+    assert change["slot"] == "mainHand"
+    assert change["item"] == "Storm Song"
+    assert change["replaced"] == "Old Bow"
+    assert abs(change["at"] - time.time()) < 60
+    assert build["url"] == session["loaded_build"]["url"]
+    assert build["local_file"].endswith("never-written.xml")
+    assert not Path(build["local_file"]).exists()  # the PoB2 save path is never written
+
+
 # -- the HUD button -------------------------------------------------------------------------------
 def test_equip_updates_the_session_build_and_records_a_local_change(env):
     session = env.new_session()
@@ -134,30 +155,22 @@ def test_equip_updates_the_session_build_and_records_a_local_change(env):
     r = _equip(env, sid, SAMPLE_BOW_NEW, "mainHand")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["ok"] is True and body["item"] == "Storm Song" and body["replaced"] == "Old Bow"
-    assert body["slot"] == "mainHand" and body["pob_slot"] == "Weapon 1" and body["slot_label"] == "Main Hand"
+    assert body["ok"] is True
+    assert (body["item"], body["replaced"]) == ("Storm Song", "Old Bow")
+    assert (body["slot"], body["pob_slot"], body["slot_label"]) == ("mainHand", "Weapon 1", "Main Hand")
     assert "PoB2 save file was not touched" in body["message"]
     assert env.engine.equips[0][2] == "Weapon 1"
 
-    build = _build_of(env, sid)
-    assert _items(build)["mainHand"] == "Storm Song"
-    assert build["pob_stats"]["offence"]["dps"] == 110.0  # re-derived from the new XML
-    assert build["pob_xml_path"] != original_path and Path(build["pob_xml_path"]).is_file()
-    assert _slots_of(Path(build["pob_xml_path"]).read_text(encoding="utf-8"))["Weapon 1"] == "Storm Song"
-    assert build["local_changes_base_xml_path"] == original_path
-    (change,) = build["local_changes"]
-    assert change["slot"] == "mainHand" and change["item"] == "Storm Song" and change["replaced"] == "Old Bow"
-    assert abs(change["at"] - time.time()) < 60
-    assert build["url"] == session["loaded_build"]["url"] and build["local_file"].endswith("never-written.xml")
-    assert not Path(build["local_file"]).exists()  # the PoB2 save path is never written
+    _assert_storm_song_build_state(_build_of(env, sid), original_path, session)
 
     memory = env.store.get_session(sid)["character_memory"]
-    assert "Storm Song" in [it["name"] for it in memory["equipped_items"]]
-    assert "Old Bow" not in [it["name"] for it in memory["equipped_items"]]
+    equipped_names = [it["name"] for it in memory["equipped_items"]]
+    assert "Storm Song" in equipped_names
+    assert "Old Bow" not in equipped_names
 
     # The card now compares against the build that has the item, and says it was applied
     card = body["comparison"]
-    assert card["applied"]["item"] == "Storm Song" and card["equipped"]["name"] == "Storm Song"
+    assert (card["applied"]["item"], card["equipped"]["name"]) == ("Storm Song", "Storm Song")
     state = env.client.get(f"/api/overlay/state?session_id={sid}").json()
     assert state["build"]["local_changes"][0]["item"] == "Storm Song"
     assert state["latest_comparison"]["applied"]["slot"] == "mainHand"
@@ -344,7 +357,7 @@ def test_sync_local_with_a_different_character_opens_a_new_session(env, monkeypa
     assert session_a_after["loaded_build"] == build_a_before
 
 
-def _save_in_pob2(env, monkeypatch, name: str, weapon: str, character: str = "") -> None:
+def _save_in_pob2(env, monkeypatch, name: str, weapon: str, *, character: str = "") -> None:
     """Make ``name``.xml the latest local PoB2 save, optionally imported from ``character``."""
     xml = _build_xml({"Weapon 1": weapon})
     if character:
@@ -469,23 +482,26 @@ def test_chat_tool_equips_the_last_compared_item(env):
     assert len(env.engine.equips) == 1
 
 
-def test_chat_tool_refusals(env, monkeypatch):
+def test_chat_tool_session_age_and_engine_refusals(env, monkeypatch):
     session = env.new_session()
     sid = session["id"]
     other = env.new_session(title="Other")
 
     out = _tool(env, sid)
-    assert out["ok"] is False and out["error"] == "no_recent_comparison"
+    assert out["ok"] is False
+    assert out["error"] == "no_recent_comparison"
     assert out["message"].startswith("Nothing was equipped: there is no item comparison on the overlay.")
 
     _compare(env, other["id"])
     out = _tool(env, sid)
-    assert out["error"] == "different_session" and "different session" in out["message"]
+    assert out["error"] == "different_session"
+    assert "different session" in out["message"]
 
     _compare(env, sid)
     main_mod.overlay_hub.latest_comparison_meta["compared_at"] = time.time() - main_mod.EQUIP_LAST_COMPARED_MAX_AGE_S - 61
     out = _tool(env, sid)
-    assert out["error"] == "comparison_too_old" and "16 minutes old (limit 15)" in out["message"]
+    assert out["error"] == "comparison_too_old"
+    assert "16 minutes old (limit 15)" in out["message"]
     assert main_mod.EQUIP_LAST_COMPARED_MAX_AGE_S == 900
 
     monkeypatch.setattr(main_mod.pob_engine, "compare_item", lambda xml, text: None)
@@ -493,26 +509,32 @@ def test_chat_tool_refusals(env, monkeypatch):
     monkeypatch.setattr(main_mod.pob_engine, "last_error", "PoB2 could not read this item.")
     _compare(env, sid)
     out = _tool(env, sid)
-    assert out["error"] == "no_character_result" and "PoB2 could not read this item." in out["message"]
-    monkeypatch.setattr(main_mod.pob_engine, "compare_item", env.engine.compare_item)
+    assert out["error"] == "no_character_result"
+    assert "PoB2 could not read this item." in out["message"]
+
+
+def test_chat_tool_slot_refusals_and_selection(env):
+    session = env.new_session()
+    sid = session["id"]
+    other = env.new_session(title="Other")
 
     # A ring fits two slots: the slot must be named unless the player picked one on the card
     _compare(env, sid, SAMPLE_RING_NEW)
     out = _tool(env, sid)
-    assert out["error"] == "slot_required" and "Left Ring or Right Ring" in out["message"]
+    assert out["error"] == "slot_required"
+    assert "Left Ring or Right Ring" in out["message"]
     assert _tool(env, sid, "helmet")["error"] == "slot_not_available"
     assert _tool(env, sid, "sideways")["error"] == "unknown_slot"
-
-    for sess in (sid, other["id"]):
-        assert "local_changes" not in _build_of(env, sess)
+    assert "local_changes" not in _build_of(env, sid)
+    assert "local_changes" not in _build_of(env, other["id"])
     assert env.engine.equips == []
 
     out = _tool(env, sid, "right")
-    assert out["ok"] is True and out["slot"] == "rightRing" and out["replaced"] == "Old Ring B"
+    assert (out["ok"], out["slot"], out["replaced"]) == (True, "rightRing", "Old Ring B")
 
     _compare(env, sid, SECOND_RING, slot_override="leftRing")  # the player chose the slot on the card
     out = _tool(env, sid)
-    assert out["ok"] is True and out["slot"] == "leftRing" and out["item"] == "Dusk Coil"
+    assert (out["ok"], out["slot"], out["item"]) == (True, "leftRing", "Dusk Coil")
     assert out["replaced"] == "Old Ring A"
 
 
@@ -602,7 +624,10 @@ def test_agent_offers_the_tool_only_on_an_equip_statement(monkeypatch):
 # -- weapon set 2 active in PoB2 ------------------------------------------------------------------
 def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, monkeypatch):
     xml = _build_xml({"Weapon 1": "First Bow", "Weapon 1 Swap": "Second Bow", "Ring 1": "Old Ring A"})
-    in_set_2 = lambda text: text.replace('<ItemSet id="1">', '<ItemSet id="1" weaponSet="2">')  # noqa: E731
+
+    def in_set_2(text: str) -> str:
+        return text.replace('<ItemSet id="1">', '<ItemSet id="1" weaponSet="2">')
+
     build = pp.parse_pob_xml(in_set_2(xml), source_url="pob2-local://two-sets")
     build["pob_xml_path"] = pp.cache_build_xml(in_set_2(xml))
     sid = env.store.create_session(env_key=build["url"], loaded_build=build)["id"]
@@ -635,7 +660,7 @@ def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, 
     assert [it["name"] for it in state["build"]["swap_items"]] == ["Storm Song"]
 
 
-@pytest.mark.parametrize(("mine", "before", "after", "expected"), [
+@pytest.mark.parametrize("notes_case", [
     ("My goals", "", "", "My goals"),
     ("My goals", "PoB notes", "New PoB notes", "My goals"),
     ("", "", "PoB notes", "PoB notes"),
@@ -644,7 +669,9 @@ def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, 
     ("PoB notes", "PoB notes", "", ""),
 ])
 @pytest.mark.parametrize("session_is_open", [True, False])
-def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, mine, before, after, expected, session_is_open):
+def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, notes_case, session_is_open):
+    mine, before, after, expected = notes_case
+
     def save(notes: str) -> None:
         _save_in_pob2(env, monkeypatch, "Noted", "Saved Bow")
         path = env.tmp / "Noted.xml"

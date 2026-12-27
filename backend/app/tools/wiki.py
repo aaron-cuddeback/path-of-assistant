@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Mapping
 from html.parser import HTMLParser
-from typing import Any
+from typing import TypeGuard
 from urllib.parse import quote
 
 import httpx
 
-from app.cache import cache
+from app.cache import JsonValue, cache
 from app.config import get_settings
 
 WIKI_API_URL = "https://www.poe2wiki.net/w/api.php"
@@ -20,6 +21,34 @@ HEADERS = {
 
 EXCESS_BLANKS_RE = re.compile(r"\n{3,}")
 EDIT_LINK_RE = re.compile(r"\[edit(?:\s*\|\s*edit source)?\]", re.IGNORECASE)
+_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4"})
+_END_BLOCK_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "ul", "ol"})
+_SKIP_CLOSE_TAGS = frozenset({"script", "style", "noscript", "sup", "span", "div", "table"})
+_CARGO_QUERY_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError)
+
+
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _as_str_dict(val: object) -> dict[str, object]:
+    if not _is_obj_dict(val):
+        return {}
+    return {str(k): v for k, v in val.items()}
+
+
+def _should_skip_element(tag: str, attrs: list[tuple[str, str | None]], skip_tags: set[str]) -> bool:
+    if tag in skip_tags:
+        return True
+    attr_dict = dict(attrs)
+    if attr_dict.get("id") == "toc":
+        return True
+    cls = (attr_dict.get("class") or "").lower()
+    return "mw-editsection" in cls or "navbox" in cls
 
 
 class _WikiHTMLToMarkdown(HTMLParser):
@@ -36,52 +65,58 @@ class _WikiHTMLToMarkdown(HTMLParser):
         self._current_row: list[str] = []
         self._current_cell: list[str] | None = None
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag = tag.lower()
-        attr_dict = dict(attrs)
-        cls = (attr_dict.get("class") or "").lower()
+    def _handle_table_start(self, tag: str) -> None:
+        if tag == "tr":
+            self._current_row = []
+        elif tag in {"th", "td"}:
+            self._current_cell = []
 
-        if tag in self.SKIP_TAGS or "mw-editsection" in cls or "navbox" in cls or "toc" == attr_dict.get("id"):
+    def _handle_prose_start(self, tag: str) -> None:
+        if tag in _HEADING_TAGS:
+            level = int(tag[1])
+            self.out.append(f"\n\n{'#' * level} ")
+        elif tag == "li":
+            self.out.append("\n- ")
+        elif tag in {"p", "br"}:
+            self.out.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low_tag = tag.lower()
+        if _should_skip_element(low_tag, attrs, self.SKIP_TAGS):
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
             return
-
-        if tag == "table":
+        if low_tag == "table":
             self._in_table = True
             self._table_rows = []
-        elif tag == "tr" and self._in_table:
-            self._current_row = []
-        elif tag in {"th", "td"} and self._in_table:
-            self._current_cell = []
-        elif not self._in_table:
-            if tag in {"h1", "h2", "h3", "h4"}:
-                level = int(tag[1])
-                self.out.append(f"\n\n{'#' * level} ")
-            elif tag == "li":
-                self.out.append("\n- ")
-            elif tag in {"p", "br"}:
-                self.out.append("\n")
+        elif self._in_table:
+            self._handle_table_start(low_tag)
+        else:
+            self._handle_prose_start(low_tag)
 
-    def handle_endtag(self, tag: str) -> None:
-        tag = tag.lower()
-        if self._skip_depth > 0:
-            if tag in self.SKIP_TAGS or tag in {"span", "div", "table"}:
-                self._skip_depth = max(0, self._skip_depth - 1)
-            return
-
-        if tag in {"th", "td"} and self._in_table and self._current_cell is not None:
+    def _handle_table_end(self, tag: str) -> None:
+        if tag in {"th", "td"} and self._current_cell is not None:
             cell_text = " ".join("".join(self._current_cell).split()).replace("|", "/")
             self._current_row.append(cell_text)
             self._current_cell = None
-        elif tag == "tr" and self._in_table:
-            if any(c for c in self._current_row):
+        elif tag == "tr":
+            if any(self._current_row):
                 self._table_rows.append(self._current_row)
             self._current_row = []
-        elif tag == "table" and self._in_table:
+        elif tag == "table":
             self._flush_table()
             self._in_table = False
-        elif not self._in_table and tag in {"p", "h1", "h2", "h3", "h4", "ul", "ol"}:
+
+    def handle_endtag(self, tag: str) -> None:
+        low_tag = tag.lower()
+        if self._skip_depth > 0:
+            if low_tag in _SKIP_CLOSE_TAGS:
+                self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._in_table:
+            self._handle_table_end(low_tag)
+        elif low_tag in _END_BLOCK_TAGS:
             self.out.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -115,62 +150,67 @@ class _WikiHTMLToMarkdown(HTMLParser):
         return EXCESS_BLANKS_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
-def _html_to_markdown(html: str) -> str:
+def _html_to_markdown(raw_html: str) -> str:
     parser = _WikiHTMLToMarkdown()
-    parser.feed(html)
+    parser.feed(raw_html)
     parser.close()
     return parser.get_markdown()
 
 
-async def search_poe2_wiki(query: str, limit: int = 5) -> dict[str, Any]:
+async def _fetch_wiki_json(params: Mapping[str, str | int]) -> dict[str, object]:
+    async with httpx.AsyncClient(timeout=15.0, headers=HEADERS, follow_redirects=True) as client:
+        resp = await client.get(WIKI_API_URL, params=params)
+        resp.raise_for_status()
+        parsed: object = resp.json()
+    return _as_str_dict(parsed)
+
+
+def _parse_search_item(raw_item: object) -> dict[str, str] | None:
+    item = _as_str_dict(raw_item)
+    if not item:
+        return None
+    title = str(item.get("title") or "")
+    raw_snippet = str(item.get("snippet") or "")
+    snippet = html.unescape(raw_snippet.replace('<span class="searchmatch">', "").replace("</span>", ""))
+    return {
+        "title": title,
+        "url": f"{WIKI_PAGE_BASE}{quote(title.replace(' ', '_'))}",
+        "snippet": snippet,
+    }
+
+
+async def search_poe2_wiki(query: str, limit: int = 5) -> dict[str, object]:
     """Search poe2wiki.net using the official MediaWiki API (free, fast, no scraping)."""
     clean_query = query.strip()
     if not clean_query:
         return {"error": "Query cannot be empty.", "results": []}
 
-    limit = max(1, min(limit, 8))
-    cache_key = cache.make_key("wiki_search", f"{clean_query.lower()}:{limit}")
+    clamped_limit = max(1, min(limit, 8))
+    cache_key = cache.make_key("wiki_search", f"{clean_query.lower()}:{clamped_limit}")
     cached = await cache.get(cache_key)
     if cached is not None:
         return {**cached, "cached": True}
 
-    params = {
+    params: dict[str, str | int] = {
         "action": "query",
         "list": "search",
         "srsearch": clean_query,
-        "srlimit": limit,
+        "srlimit": clamped_limit,
         "format": "json",
         "utf8": 1,
     }
+    data = await _fetch_wiki_json(params)
+    query_obj = _as_str_dict(data.get("query"))
+    raw_results = query_obj.get("search")
+    items_list = raw_results if _is_obj_list(raw_results) else []
+    results = [parsed for entry in items_list if (parsed := _parse_search_item(entry)) is not None]
 
-    async with httpx.AsyncClient(timeout=15.0, headers=HEADERS, follow_redirects=True) as client:
-        resp = await client.get(WIKI_API_URL, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-
-    raw_results = data.get("query", {}).get("search", [])
-    results = []
-    for item in raw_results:
-        title = item.get("title", "")
-        snippet = html.unescape(
-            item.get("snippet", "")
-            .replace('<span class="searchmatch">', "")
-            .replace("</span>", "")
-        )
-        results.append(
-            {
-                "title": title,
-                "url": f"{WIKI_PAGE_BASE}{quote(title.replace(' ', '_'))}",
-                "snippet": snippet,
-            }
-        )
-
-    payload = {"query": clean_query, "results": results}
+    payload: dict[str, object] = {"query": clean_query, "results": results}
     await cache.set(cache_key, payload)
     return {**payload, "cached": False}
 
 
-async def get_poe2_wiki_page(title: str) -> dict[str, Any]:
+async def get_poe2_wiki_page(title: str) -> dict[str, object]:
     """Fetch a poe2wiki.net article via MediaWiki Parse API, preserving stat tables as Markdown."""
     clean_title = title.strip()
     if not clean_title:
@@ -182,7 +222,7 @@ async def get_poe2_wiki_page(title: str) -> dict[str, Any]:
     if cached is not None:
         return {**cached, "cached": True}
 
-    params = {
+    params: dict[str, str | int] = {
         "action": "parse",
         "page": clean_title,
         "prop": "text|displaytitle",
@@ -192,27 +232,21 @@ async def get_poe2_wiki_page(title: str) -> dict[str, Any]:
         "format": "json",
         "formatversion": 2,
     }
-
-    async with httpx.AsyncClient(timeout=15.0, headers=HEADERS, follow_redirects=True) as client:
-        resp = await client.get(WIKI_API_URL, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-
+    data = await _fetch_wiki_json(params)
     if "error" in data:
         return {"error": f"Wiki page '{clean_title}' not found on poe2wiki.net."}
 
-    parsed = data.get("parse", {})
-    resolved_title = parsed.get("title", clean_title)
-    html_text = parsed.get("text", "")
+    parsed = _as_str_dict(data.get("parse"))
+    resolved_title = str(parsed.get("title") or clean_title)
+    html_text = str(parsed.get("text") or "")
     full_url = f"{WIKI_PAGE_BASE}{quote(resolved_title.replace(' ', '_'))}"
 
     markdown = _html_to_markdown(html_text)
-    truncated = False
-    if len(markdown) > settings.max_page_chars:
+    truncated = len(markdown) > settings.max_page_chars
+    if truncated:
         markdown = markdown[: settings.max_page_chars] + "\n\n[...truncated for token budget]"
-        truncated = True
 
-    payload = {
+    payload: dict[str, object] = {
         "title": resolved_title,
         "url": full_url,
         "content": markdown,
@@ -227,17 +261,17 @@ def _escape_cargo(val: str) -> str:
     return val.replace("\\", "\\\\").replace("'", "\\'").strip()
 
 
-def _cargo_text(val: Any) -> str:
+def _cargo_text(val: object) -> str:
     """A plain Cargo field (a name): entities decoded ('Atziri&#039;s Disdain' -> "Atziri's Disdain")."""
     return html.unescape(val).strip() if isinstance(val, str) else ""
 
 
-def _clean_cargo_html(val: str | None) -> str:
+def _clean_cargo_html(val: object) -> str:
     """A Cargo text field as plain text: entities decoded, '<br>' as line breaks, other tags dropped.
 
     Cargo returns markup escaped ('&lt;br&gt;'), so it is decoded before the tags are handled.
     """
-    if not val:
+    if not isinstance(val, str) or not val:
         return ""
     text = html.unescape(val)
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
@@ -246,47 +280,55 @@ def _clean_cargo_html(val: str | None) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _coerce_cargo_rows(raw: JsonValue | object) -> list[dict[str, object]] | None:
+    if not _is_obj_list(raw):
+        return None
+    return [_as_str_dict(entry) for entry in raw if _is_obj_dict(entry)]
+
+
 async def _run_cargo_query(
     tables: str,
     fields: str,
     where: str,
+    *,
     limit: int = 8,
     cache_ns: str = "cargo",
-) -> list[dict[str, Any]]:
-    limit = max(1, min(limit, 15))
-    cache_key = cache.make_key(cache_ns, f"{tables}|{fields}|{where}|{limit}")
-    cached = await cache.get(cache_key)
-    if cached is not None:
-        return cached
+) -> list[dict[str, object]]:
+    clamped_limit = max(1, min(limit, 15))
+    cache_key = cache.make_key(cache_ns, f"{tables}|{fields}|{where}|{clamped_limit}")
+    cached_rows = _coerce_cargo_rows(await cache.get_json(cache_key))
+    if cached_rows is not None:
+        return cached_rows
 
-    params: dict[str, Any] = {
+    params: dict[str, str | int] = {
         "action": "cargoquery",
         "tables": tables,
         "fields": fields,
-        "limit": limit,
+        "limit": clamped_limit,
         "format": "json",
     }
     if where:
         params["where"] = where
 
-    async with httpx.AsyncClient(timeout=15.0, headers=HEADERS, follow_redirects=True) as client:
-        resp = await client.get(WIKI_API_URL, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-
-    rows = [item.get("title", {}) for item in data.get("cargoquery", [])]
+    data = await _fetch_wiki_json(params)
+    raw_cargo = data.get("cargoquery")
+    cargo_items = raw_cargo if _is_obj_list(raw_cargo) else []
+    rows = [_as_str_dict(_as_str_dict(item).get("title")) for item in cargo_items]
     await cache.set(cache_key, rows)
     return rows
 
 
-async def query_poe2_items(
-    name: str | None = None,
-    item_class: str | None = None,
-    rarity: str | None = None,
-    stat_contains: str | None = None,
-    limit: int = 8,
-) -> dict[str, Any]:
-    """Query structured PoE 2 items (uniques, base bows, armour, jewels, etc.) via poe2wiki Cargo."""
+def _first_present(row: Mapping[str, object], primary: str, fallback: str) -> object:
+    val = row.get(primary)
+    return val if val else row.get(fallback)
+
+
+def _build_item_where(
+    name: str | None,
+    item_class: str | None,
+    rarity: str | None,
+    stat_contains: str | None,
+) -> str:
     clauses: list[str] = ["is_in_game=1"]
     if name:
         clauses.append(f"name LIKE '%{_escape_cargo(name)}%'")
@@ -299,44 +341,53 @@ async def query_poe2_items(
         clauses.append(
             f"(explicit_stat_text LIKE '%{escaped}%' OR implicit_stat_text LIKE '%{escaped}%' OR stat_text LIKE '%{escaped}%')"
         )
+    return " AND ".join(clauses)
 
-    where = " AND ".join(clauses)
+
+def _format_cargo_item(row: Mapping[str, object]) -> dict[str, object]:
+    item_name = _cargo_text(row.get("name"))
+    return {
+        "name": item_name,
+        "url": f"{WIKI_PAGE_BASE}{quote(item_name.replace(' ', '_'))}",
+        "class": _cargo_text(row.get("class")) or None,
+        "rarity": row.get("rarity"),
+        "base_item": _cargo_text(_first_present(row, "base item", "base_item")) or None,
+        "required_level": _first_present(row, "required level", "required_level"),
+        "implicit": _clean_cargo_html(_first_present(row, "implicit stat text", "implicit_stat_text")),
+        "explicit": _clean_cargo_html(_first_present(row, "explicit stat text", "explicit_stat_text")),
+        "stats": _clean_cargo_html(_first_present(row, "stat text", "stat_text")),
+        "drop_info": _clean_cargo_html(_first_present(row, "drop text", "drop_text")),
+    }
+
+
+async def query_poe2_items(
+    name: str | None = None,
+    item_class: str | None = None,
+    *,
+    rarity: str | None = None,
+    stat_contains: str | None = None,
+    limit: int = 8,
+) -> dict[str, object]:
+    """Query structured PoE 2 items (uniques, base bows, armour, jewels, etc.) via poe2wiki Cargo."""
+    where = _build_item_where(name, item_class, rarity, stat_contains)
     fields = (
         "name,class,rarity,base_item,required_level,drop_level,"
         "implicit_stat_text,explicit_stat_text,stat_text,drop_text"
     )
     try:
         raw_rows = await _run_cargo_query("items", fields, where, limit=limit, cache_ns="cargo_items")
-    except Exception as exc:
+    except _CARGO_QUERY_ERRORS as exc:
         return {"error": f"Cargo items query failed: {exc}", "items": []}
 
-    items = []
-    for r in raw_rows:
-        item_name = _cargo_text(r.get("name"))
-        items.append(
-            {
-                "name": item_name,
-                "url": f"{WIKI_PAGE_BASE}{quote(item_name.replace(' ', '_'))}",
-                "class": _cargo_text(r.get("class")) or None,
-                "rarity": r.get("rarity"),
-                "base_item": _cargo_text(r.get("base_item")) or None,
-                "required_level": r.get("required level") or r.get("required_level"),
-                "implicit": _clean_cargo_html(r.get("implicit stat text") or r.get("implicit_stat_text")),
-                "explicit": _clean_cargo_html(r.get("explicit stat text") or r.get("explicit_stat_text")),
-                "stats": _clean_cargo_html(r.get("stat text") or r.get("stat_text")),
-                "drop_info": _clean_cargo_html(r.get("drop text") or r.get("drop_text")),
-            }
-        )
+    items = [_format_cargo_item(r) for r in raw_rows]
     return {"count": len(items), "items": items}
 
 
-async def query_poe2_skills(
-    name: str | None = None,
-    item_class_restriction: str | None = None,
-    stat_contains: str | None = None,
-    limit: int = 8,
-) -> dict[str, Any]:
-    """Query structured PoE 2 active skills & descriptions via poe2wiki Cargo."""
+def _build_skill_where(
+    name: str | None,
+    item_class_restriction: str | None,
+    stat_contains: str | None,
+) -> str:
     clauses: list[str] = []
     if name:
         clauses.append(f"active_skill_name LIKE '%{_escape_cargo(name)}%'")
@@ -345,72 +396,34 @@ async def query_poe2_skills(
     if stat_contains:
         escaped = _escape_cargo(stat_contains)
         clauses.append(f"(description LIKE '%{escaped}%' OR stat_text LIKE '%{escaped}%')")
+    return " AND ".join(clauses)
 
-    where = " AND ".join(clauses)
+
+def _format_cargo_skill(row: Mapping[str, object]) -> dict[str, object]:
+    sname = _cargo_text(_first_present(row, "active skill name", "active_skill_name"))
+    return {
+        "name": sname,
+        "url": f"{WIKI_PAGE_BASE}{quote(sname.replace(' ', '_'))}",
+        "description": _clean_cargo_html(row.get("description")),
+        "stats": _clean_cargo_html(_first_present(row, "stat text", "stat_text")),
+        "cast_time": _first_present(row, "cast time", "cast_time"),
+        "weapon_restriction": _first_present(row, "item class restriction", "item_class_restriction"),
+    }
+
+
+async def query_poe2_skills(
+    name: str | None = None,
+    item_class_restriction: str | None = None,
+    stat_contains: str | None = None,
+    limit: int = 8,
+) -> dict[str, object]:
+    """Query structured PoE 2 active skills & descriptions via poe2wiki Cargo."""
+    where = _build_skill_where(name, item_class_restriction, stat_contains)
     fields = "active_skill_name,description,stat_text,cast_time,item_class_restriction,max_level"
     try:
         raw_rows = await _run_cargo_query("skill", fields, where, limit=limit, cache_ns="cargo_skill")
-    except Exception as exc:
+    except _CARGO_QUERY_ERRORS as exc:
         return {"error": f"Cargo skills query failed: {exc}", "skills": []}
 
-    skills = []
-    for r in raw_rows:
-        sname = _cargo_text(r.get("active skill name") or r.get("active_skill_name"))
-        skills.append(
-            {
-                "name": sname,
-                "url": f"{WIKI_PAGE_BASE}{quote(sname.replace(' ', '_'))}",
-                "description": _clean_cargo_html(r.get("description")),
-                "stats": _clean_cargo_html(r.get("stat text") or r.get("stat_text")),
-                "cast_time": r.get("cast time") or r.get("cast_time"),
-                "weapon_restriction": r.get("item class restriction") or r.get("item_class_restriction"),
-            }
-        )
+    skills = [_format_cargo_skill(r) for r in raw_rows]
     return {"count": len(skills), "skills": skills}
-
-
-async def query_poe2_passives(
-    name: str | None = None,
-    ascendancy_class: str | None = None,
-    stat_contains: str | None = None,
-    keystones_only: bool = False,
-    notables_only: bool = False,
-    limit: int = 10,
-) -> dict[str, Any]:
-    """Query structured PoE 2 passive tree notables, keystones, and ascendancy nodes via poe2wiki Cargo."""
-    clauses: list[str] = ["is_in_game=1"]
-    if name:
-        clauses.append(f"name LIKE '%{_escape_cargo(name)}%'")
-    if ascendancy_class:
-        clauses.append(f"ascendancy_class LIKE '%{_escape_cargo(ascendancy_class)}%'")
-    if stat_contains:
-        clauses.append(f"stat_text LIKE '%{_escape_cargo(stat_contains)}%'")
-    if keystones_only:
-        clauses.append("is_keystone=1")
-    if notables_only:
-        clauses.append("is_notable=1")
-
-    where = " AND ".join(clauses)
-    fields = "name,ascendancy_class,is_keystone,is_notable,stat_text,reminder_text"
-    try:
-        raw_rows = await _run_cargo_query(
-            "passive_skills", fields, where, limit=limit, cache_ns="cargo_passives"
-        )
-    except Exception as exc:
-        return {"error": f"Cargo passives query failed: {exc}", "passives": []}
-
-    passives = []
-    for r in raw_rows:
-        pname = _cargo_text(r.get("name"))
-        passives.append(
-            {
-                "name": pname,
-                "url": f"{WIKI_PAGE_BASE}{quote(pname.replace(' ', '_'))}",
-                "ascendancy_class": r.get("ascendancy class") or r.get("ascendancy_class"),
-                "is_keystone": str(r.get("is keystone") or r.get("is_keystone")) == "1",
-                "is_notable": str(r.get("is notable") or r.get("is_notable")) == "1",
-                "stats": _clean_cargo_html(r.get("stat text") or r.get("stat_text")),
-                "reminder": _clean_cargo_html(r.get("reminder text") or r.get("reminder_text")),
-            }
-        )
-    return {"count": len(passives), "passives": passives}

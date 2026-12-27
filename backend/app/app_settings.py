@@ -7,9 +7,10 @@ them (``scripts/poe2_tool.py``, ``mcp_server.py``) run as separate processes.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Literal, get_args
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, TypeAdapter, field_validator
@@ -23,6 +24,7 @@ from app.ai.mcp_chat import (
 from app.config import CliProvider, get_settings
 from app.tools import trade_price
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 _DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
@@ -39,6 +41,7 @@ SELECTED_MODELS_KEY = "selected_models"
 UI_LANGUAGE_KEY = "ui_language"
 
 UiLanguage = Literal["en", "tr", "de", "fr", "es", "pt", "ru", "ja", "ko", "zh-TW"]
+_UI_LANGUAGES: tuple[str, ...] = get_args(UiLanguage)
 CLI_LABELS = {"gemini": "Google Gemini API (MCP-only)"}
 
 
@@ -54,14 +57,14 @@ def _read(path: Path) -> dict[str, object]:
 
 def save_setting(key: str, value: object, path: Path | None = None) -> None:
     """Merge one value into the settings file (atomic replace, 0600 perms on POSIX)."""
-    path = path or trade_price.SETTINGS_FILE
-    data = _read(path)
+    target = path or trade_price.SETTINGS_FILE
+    data = _read(target)
     if value is None:
         data.pop(key, None)
     else:
         data[key] = value
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     encoded = json.dumps(data, indent=2).encode("utf-8")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -70,9 +73,9 @@ def save_setting(key: str, value: object, path: Path | None = None) -> None:
         os.close(fd)
     try:
         os.chmod(str(tmp), 0o600)
-    except OSError:
-        pass
-    os.replace(str(tmp), str(path))
+    except OSError as exc:
+        logger.debug("chmod 0600 skipped on %s: %s", tmp, exc)
+    os.replace(str(tmp), str(target))
 
 
 def _saved_models(saved: dict[str, object]) -> dict[str, str]:
@@ -97,8 +100,10 @@ def apply_saved_cli_choices() -> None:
 def ui_language() -> str:
     """The language chosen for the app's interface."""
     saved = _read(trade_price.SETTINGS_FILE).get(UI_LANGUAGE_KEY)
-    return saved if saved in get_args(UiLanguage) else "en"
-def current_settings() -> dict[str, Any]:
+    return saved if isinstance(saved, str) and saved in _UI_LANGUAGES else "en"
+
+
+def current_settings() -> dict[str, object]:
     status = trade_price.price_check_status()
     saved = _read(trade_price.SETTINGS_FILE)
     open_in_app_window = saved.get(OPEN_IN_APP_WINDOW_KEY)
@@ -149,52 +154,54 @@ class SettingsPatch(BaseModel):
     gemini_api_key: str | None = None
 
 
+def _save_or_raise(key: str, value: object) -> None:
+    try:
+        save_setting(key, value)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}") from exc
+
+
+def _update_price_check_setting(enabled: bool | None) -> None:
+    if enabled is None:
+        return
+    if trade_price.price_check_status()["source"] == "environment":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The live price check is fixed by the {trade_price.ENABLE_ENV} environment "
+                "variable this app was started with. Remove it to use this switch."
+            ),
+        )
+    _save_or_raise(trade_price.SETTING_KEY, enabled)
+
+
+def _update_cli_model_setting(choice: CliModelChoice | None) -> None:
+    if choice is None:
+        return
+    saved = _saved_models(_read(trade_price.SETTINGS_FILE))
+    if choice.model:
+        next_models = {**saved, "gemini": choice.model}
+    else:
+        next_models = {k: v for k, v in saved.items() if k != "gemini"}
+    try:
+        _save_or_raise(SELECTED_MODELS_KEY, next_models)
+    finally:
+        apply_saved_cli_choices()
+
+
 @router.get("/api/settings")
-async def get_settings_endpoint() -> dict[str, Any]:
+async def get_settings_endpoint() -> dict[str, object]:
     return current_settings()
 
 
 @router.put("/api/settings")
-async def update_settings_endpoint(patch: SettingsPatch) -> dict[str, Any]:
-    if patch.trade_price_check_enabled is not None:
-        if trade_price.price_check_status()["source"] == "environment":
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"The live price check is fixed by the {trade_price.ENABLE_ENV} environment "
-                    "variable this app was started with. Remove it to use this switch."
-                ),
-            )
-        try:
-            save_setting(trade_price.SETTING_KEY, patch.trade_price_check_enabled)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}")
+async def update_settings_endpoint(patch: SettingsPatch) -> dict[str, object]:
+    _update_price_check_setting(patch.trade_price_check_enabled)
     if patch.open_in_app_window is not None:
-        try:
-            save_setting(OPEN_IN_APP_WINDOW_KEY, patch.open_in_app_window)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}")
+        _save_or_raise(OPEN_IN_APP_WINDOW_KEY, patch.open_in_app_window)
     if patch.ui_language is not None:
-        try:
-            save_setting(UI_LANGUAGE_KEY, patch.ui_language)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}")
+        _save_or_raise(UI_LANGUAGE_KEY, patch.ui_language)
     if patch.gemini_api_key is not None:
-        cleaned_key = patch.gemini_api_key.strip()
-        try:
-            save_setting(GEMINI_API_KEY_SETTING, cleaned_key or None)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}") from exc
-    if patch.cli_model is not None:
-        saved = _saved_models(_read(trade_price.SETTINGS_FILE))
-        if patch.cli_model.model:
-            next_models = {**saved, "gemini": patch.cli_model.model}
-        else:
-            next_models = {k: v for k, v in saved.items() if k != "gemini"}
-        try:
-            save_setting(SELECTED_MODELS_KEY, next_models)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}")
-        finally:
-            apply_saved_cli_choices()
+        _save_or_raise(GEMINI_API_KEY_SETTING, patch.gemini_api_key.strip() or None)
+    _update_cli_model_setting(patch.cli_model)
     return current_settings()

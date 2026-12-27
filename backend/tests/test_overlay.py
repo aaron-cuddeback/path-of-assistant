@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.client_log import ClientLogWatcher, parse_client_log_line
 from app.item_compare import compare_item_against_build, infer_candidate_slots
 from app.main import app
-
 
 SAMPLE_BOW_NEW = """Item Class: Bows
 Rarity: Rare
@@ -41,6 +41,35 @@ Item Level: 79
 """
 
 
+def _mock_build_items() -> list[dict]:
+    return [
+        {
+            "slot": "mainHand",
+            "name": "Gale Volley",
+            "rarity": "Rare",
+            "item_class": "Bows",
+            "stats": ["Physical Damage: 80-160", "Attacks per Second: 1.40"],
+            "modifiers": ["+20% to Fire Resistance"],
+        },
+        {
+            "slot": "leftRing",
+            "name": "Ember Band",
+            "rarity": "Rare",
+            "item_class": "Rings",
+            "stats": [],
+            "modifiers": ["+60 to maximum Life", "+42% to Cold Resistance", "+10% to Fire Resistance"],
+        },
+        {
+            "slot": "rightRing",
+            "name": "Frost Coil",
+            "rarity": "Rare",
+            "item_class": "Rings",
+            "stats": [],
+            "modifiers": ["+50 to maximum Life", "+20% to Fire Resistance"],
+        },
+    ]
+
+
 def _mock_loaded_build() -> dict:
     return {
         "title": "Lightning Arrow Deadeye",
@@ -67,42 +96,7 @@ def _mock_loaded_build() -> dict:
             {
                 "id": "v1",
                 "title": "Main",
-                "items": [
-                    {
-                        "slot": "mainHand",
-                        "name": "Gale Volley",
-                        "rarity": "Rare",
-                        "item_class": "Bows",
-                        "stats": [
-                            "Physical Damage: 80-160",
-                            "Attacks per Second: 1.40",
-                        ],
-                        "modifiers": ["+20% to Fire Resistance"],
-                    },
-                    {
-                        "slot": "leftRing",
-                        "name": "Ember Band",
-                        "rarity": "Rare",
-                        "item_class": "Rings",
-                        "stats": [],
-                        "modifiers": [
-                            "+60 to maximum Life",
-                            "+42% to Cold Resistance",
-                            "+10% to Fire Resistance",
-                        ],
-                    },
-                    {
-                        "slot": "rightRing",
-                        "name": "Frost Coil",
-                        "rarity": "Rare",
-                        "item_class": "Rings",
-                        "stats": [],
-                        "modifiers": [
-                            "+50 to maximum Life",
-                            "+20% to Fire Resistance",
-                        ],
-                    },
-                ],
+                "items": _mock_build_items(),
                 "skills": [],
                 "passives": {"total_selected": 0, "selected_ids": [], "keystones": [], "notables": []},
             }
@@ -295,17 +289,12 @@ def test_compare_without_loaded_build_returns_inspect():
     assert res["candidate"]["dps"]["total_dps"] > 0
 
 
-def test_game_client_class_names_find_the_same_slot_as_english():
-    from app.item_text_table import load_table
-
+def test_game_client_specific_class_names_find_expected_slots():
     # 'Ayakkabı' (boots) and 'Sadak' (quivers) were missing, so those items showed as "Unmatched"
     assert infer_candidate_slots({"item_class": "Ayakkabı", "base_type": "Dolgulu Bacaklık"}) == ["boots"]
     assert infer_candidate_slots({"item_class": "Sadak"}) == ["offHand"]
     assert infer_candidate_slots({"item_class": "Dövüş Sopası"}) == ["mainHand"]
     assert infer_candidate_slots({"item_class": "Talisman"}) == ["mainHand"]
-    for local, english in load_table().item_classes.items():
-        assert infer_candidate_slots({"item_class": local}) == infer_candidate_slots({"item_class": english}), local
-
     # Spanish client: the class names find the equipped slot too ('Cascos' -> 'Helmets' -> helmet)
     assert infer_candidate_slots({"item_class": "Cascos"}) == ["helmet"]
     assert infer_candidate_slots({"item_class": "Botas"}) == ["boots"]
@@ -313,10 +302,15 @@ def test_game_client_class_names_find_the_same_slot_as_english():
     assert infer_candidate_slots({"item_class": "Armaduras corporales"}) == ["body"]
 
 
-def test_compare_spanish_helmet_and_weapon_end_to_end():
-    from app.item_parser import parse_poe2_items_with_text
+@pytest.mark.parametrize(
+    ("local", "english"),
+    sorted(__import__("app.item_text_table", fromlist=["load_table"]).load_table().item_classes.items()),
+)
+def test_game_client_class_names_find_the_same_slot_as_english(local: str, english: str):
+    assert infer_candidate_slots({"item_class": local}) == infer_candidate_slots({"item_class": english}), local
 
-    spanish_helm = """Clase de objeto: Cascos
+
+_SPANISH_HELM = """Clase de objeto: Cascos
 Rareza: Raro
 Corona de Hierro
 Yelmo reforzado
@@ -333,7 +327,8 @@ Nivel de objeto: 80
 +90 a la vida máxima
 +35% a la resistencia al rayo
 """
-    spanish_bow = """Clase de objeto: Arcos
+
+_SPANISH_BOW = """Clase de objeto: Arcos
 Rareza: Raro
 Canto de Tormenta
 Arco de doble cuerda
@@ -349,8 +344,13 @@ Nivel de objeto: 81
 +32% a la resistencia al fuego
 +110 a la vida máxima
 """
+
+
+def test_compare_spanish_helmet_end_to_end():
+    from app.item_parser import parse_poe2_items_with_text
+
     # Multi-item paste splits Spanish items cleanly on 'Clase de objeto:'
-    assert len(parse_poe2_items_with_text(spanish_helm + "\n" + spanish_bow)) == 2
+    assert len(parse_poe2_items_with_text(_SPANISH_HELM + "\n" + _SPANISH_BOW)) == 2
 
     build = _mock_loaded_build()
     build["variants"][0]["items"].append(
@@ -364,7 +364,7 @@ Nivel de objeto: 81
         }
     )
 
-    helm_res = compare_item_against_build(spanish_helm, loaded_build=build)
+    helm_res = compare_item_against_build(_SPANISH_HELM, loaded_build=build)
     assert helm_res["matched_slot"] == "helmet"
     assert helm_res["verdict"] == "upgrade"
     cand_h = helm_res["candidate"]
@@ -382,7 +382,9 @@ Nivel de objeto: 81
     assert helm_res["deltas"]["defences"]["armour"] == 120.0
     assert helm_res["deltas"]["highlights"]["max_life"] == 70
 
-    bow_res = compare_item_against_build(spanish_bow, loaded_build=build)
+
+def test_compare_spanish_weapon_end_to_end():
+    bow_res = compare_item_against_build(_SPANISH_BOW, loaded_build=_mock_loaded_build())
     assert bow_res["matched_slot"] == "mainHand"
     assert bow_res["verdict"] == "upgrade"
     cand_b = bow_res["candidate"]
@@ -449,6 +451,7 @@ def test_overlay_api_endpoints(monkeypatch, tmp_path: Path):
 
 def test_overlay_launch_endpoint_spawns_or_reuses(monkeypatch):
     import sys
+
     import app.main as main_mod
 
     monkeypatch.setattr(sys, "platform", "win32")
@@ -492,6 +495,7 @@ def test_overlay_launch_endpoint_spawns_or_reuses(monkeypatch):
 
 def test_overlay_launch_message_uses_bound_drawer_key(monkeypatch, tmp_path: Path):
     import sys
+
     import app.main as main_mod
 
     settings = tmp_path / "overlay_settings.json"
@@ -619,15 +623,9 @@ def test_compare_traditional_chinese_helmet_and_bow_end_to_end():
     assert bc["dps"]["critical_hit_chance_pct"] == 6.5
 
 
-def test_compare_french_portuguese_japanese_helmets_end_to_end():
-    from app.item_compare import compare_item_against_build
-
-    build = {
-        "equipment": [
-            {"slot": "helmet", "name": "Old Helm", "base_type": "Brimmed Helm", "rarity": "Rare", "mods": ["+30 to maximum Life"]},
-        ]
-    }
-    samples = [
+@pytest.mark.parametrize(
+    "sample",
+    [
         (
             "Classe d'objet : Casques\nRareté : Rare\nCouronne\nCasque cabasset\n--------\n"
             "Qualité : +20% (augmenté)\nArmure : 240 (augmenté)\n--------\nNiveau de l'objet : 78\n--------\n"
@@ -643,17 +641,25 @@ def test_compare_french_portuguese_japanese_helmets_end_to_end():
             "品質：+20%（強化）\nアーマー：240（強化）\n--------\nアイテムレベル：78\n--------\n"
             "最大ライフ +85\n冷気耐性 +32%\n"
         ),
-    ]
-    for sample in samples:
-        cmp = compare_item_against_build(sample, build)
-        cand = cmp["candidate"]
-        assert cmp["matched_slot"] == "helmet"
-        assert cand["item_class"] == "Helmets"
-        assert cand["rarity"] == "Rare"
-        assert cand["defences"]["armour"] == 240
-        assert cand["quality"] == 20
-        assert cand["item_level"] == 78
-        assert cand["resistances"]["cold"] == 32
+    ],
+)
+def test_compare_french_portuguese_japanese_helmets_end_to_end(sample: str):
+    from app.item_compare import compare_item_against_build
+
+    build = {
+        "equipment": [
+            {"slot": "helmet", "name": "Old Helm", "base_type": "Brimmed Helm", "rarity": "Rare", "mods": ["+30 to maximum Life"]},
+        ]
+    }
+    cmp = compare_item_against_build(sample, build)
+    cand = cmp["candidate"]
+    assert cmp["matched_slot"] == "helmet"
+    assert cand["item_class"] == "Helmets"
+    assert cand["rarity"] == "Rare"
+    assert cand["defences"]["armour"] == 240
+    assert cand["quality"] == 20
+    assert cand["item_level"] == 78
+    assert cand["resistances"]["cold"] == 32
 
 
 def test_compare_korean_helmet_and_bow_end_to_end():

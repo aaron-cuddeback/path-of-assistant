@@ -12,12 +12,27 @@ import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TypeGuard
 from urllib.parse import urlsplit
 
 DEFAULT_PORT = 8765
 REQUEST_TIMEOUT_S = 120.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+def _data_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "data"
+
+
+def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(val, dict)
+
+
+def _read_saved_port() -> str:
+    try:
+        return (_data_dir() / "server_port.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def default_api_base() -> str:
@@ -27,18 +42,13 @@ def default_api_base() -> str:
     port = os.environ.get("PORT", "").strip()
     if port.isdigit():
         return f"http://127.0.0.1:{port}"
-    try:
-        from pathlib import Path
-
-        saved = (Path(__file__).resolve().parents[2] / "data" / "server_port.txt").read_text(encoding="utf-8").strip()
-        if saved.isdigit():
-            return f"http://127.0.0.1:{saved}"
-    except OSError:
-        pass
+    saved = _read_saved_port()
+    if saved.isdigit():
+        return f"http://127.0.0.1:{saved}"
     return f"http://127.0.0.1:{DEFAULT_PORT}"
 
 
-def _refusal(code: str, message: str) -> dict[str, Any]:
+def _refusal(code: str, message: str) -> dict[str, object]:
     return {"ok": False, "error": code, "message": message}
 
 
@@ -47,10 +57,8 @@ def _local_server_token() -> str:
     if token:
         return token
     try:
-        from pathlib import Path
-
         tok_file = os.environ.get("POA_TOKEN_FILE", "").strip()
-        path = Path(tok_file) if tok_file else (Path(__file__).resolve().parents[2] / "data" / "server_token")
+        path = Path(tok_file) if tok_file else (_data_dir() / "server_token")
         if path.is_file():
             return path.read_text(encoding="utf-8").strip()
     except OSError:
@@ -58,53 +66,75 @@ def _local_server_token() -> str:
     return ""
 
 
-def post_to_app(
-    path: str, body: dict[str, Any], api_base: str | None, nothing: str, hint: str = ""
-) -> dict[str, Any]:
-    """POST ``body`` to the running app. ``nothing`` starts every failure message ("Nothing was equipped")."""
-    base = (api_base or default_api_base()).rstrip("/")
+def _build_loopback_request(base: str, path: str, body: Mapping[str, object]) -> urllib.request.Request | None:
     parts = urlsplit(base)
     if parts.scheme != "http" or (parts.hostname or "") not in _LOOPBACK_HOSTS:
-        return _refusal(
-            "bad_api_address",
-            f"{nothing}: the tool only talks to the Path of Assistant server on this PC (127.0.0.1).",
-        )
+        return None
     headers = {"Content-Type": "application/json"}
     token = _local_server_token()
     if token:
         headers["X-POA-Token"] = token
-    request = urllib.request.Request(
+    return urllib.request.Request(
         f"{base}{path}",
-        data=json.dumps(body).encode("utf-8"),
+        data=json.dumps(dict(body)).encode("utf-8"),
         headers=headers,
         method="POST",
     )
+
+
+def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_S) as response:  # noqa: S310 - loopback only
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = str(json.loads(exc.read().decode("utf-8")).get("detail") or "")
-        except Exception:  # noqa: BLE001
-            pass
+        parsed: object = json.loads(exc.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return ""
+    if not _is_obj_dict(parsed):
+        return ""
+    raw_detail = parsed.get("detail")
+    return str(raw_detail) if raw_detail else ""
+
+
+def _parse_app_response(raw_bytes: bytes, nothing: str) -> dict[str, object]:
+    parsed: object = json.loads(raw_bytes.decode("utf-8"))
+    if not _is_obj_dict(parsed) or "ok" not in parsed:
+        return _refusal("unexpected_response", f"{nothing}: the server sent an unexpected answer.")
+    return {str(k): v for k, v in parsed.items()}
+
+
+def post_to_app(
+    path: str,
+    body: Mapping[str, object],
+    api_base: str | None,
+    nothing: str,
+    *,
+    hint: str = "",
+) -> dict[str, object]:
+    """POST ``body`` to the running app. ``nothing`` starts every failure message ("Nothing was equipped")."""
+    base = (api_base or default_api_base()).rstrip("/")
+    request = _build_loopback_request(base, path, body)
+    if request is None:
         return _refusal(
-            "server_error",
-            f"{nothing}: the Path of Assistant server answered HTTP {exc.code}" + (f" ({detail})" if detail else "") + ".",
+            "bad_api_address",
+            f"{nothing}: the tool only talks to the Path of Assistant server on this PC (127.0.0.1).",
         )
-    except (urllib.error.URLError, OSError, ValueError):
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_S) as response:
+            raw_bytes: bytes = response.read()
+        return _parse_app_response(raw_bytes, nothing)
+    except urllib.error.HTTPError as exc:
+        detail = _extract_http_error_detail(exc)
+        suffix = f" ({detail})" if detail else ""
+        return _refusal("server_error", f"{nothing}: the Path of Assistant server answered HTTP {exc.code}{suffix}.")
+    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError):
+        suffix = f" {hint}" if hint else ""
         return _refusal(
             "backend_unreachable",
-            f"{nothing}: the Path of Assistant server could not be reached at {base}." + (f" {hint}" if hint else ""),
+            f"{nothing}: the Path of Assistant server could not be reached at {base}.{suffix}",
         )
-    if not isinstance(payload, dict) or "ok" not in payload:
-        return _refusal("unexpected_response", f"{nothing}: the server sent an unexpected answer.")
-    return payload
 
 
 def equip_last_compared(
     session_id: str | None, slot: str | None = None, api_base: str | None = None
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Equip the item of the last overlay comparison into ``session_id``'s build.
 
     With ``None`` the server takes the session the comparison was made for.
@@ -112,7 +142,7 @@ def equip_last_compared(
     Returns the server's answer: ``{"ok": true, "item", "slot_label", "replaced", ...}`` or
     ``{"ok": false, "error", "message"}`` (nothing changed).
     """
-    payload_in: dict[str, Any] = {"slot": slot or None}
+    payload_in: dict[str, object] = {"slot": slot or None}
     if session_id is not None:
         payload_in = {"session_id": session_id.strip(), **payload_in}
     if payload_in.get("session_id") == "":

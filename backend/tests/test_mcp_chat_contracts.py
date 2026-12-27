@@ -111,59 +111,38 @@ def test_post_gemini_status_and_error_detail() -> None:
 
 
 def test_stream_gemini_mcp_turn_custom_server_path_and_part_text_filtering(tmp_path: Path) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
     captured_args: list[list[str]] = []
+    empty_tools = mcp_types.ListToolsResult(tools=[])
 
-    class _FakeSession:
-        def __init__(self, _r: object, _w: object) -> None:
-            pass
+    @asynccontextmanager
+    async def _recording_stdio(params: mcp_chat.StdioServerParameters):
+        captured_args.append(list(params.args))
+        yield ("rx", "tx")
 
-        async def __aenter__(self) -> _FakeSession:
-            return self
-
-        async def __aexit__(self, *_exc: object) -> None:
-            return None
-
-        async def initialize(self) -> None:
-            return None
-
-        async def list_tools(self) -> mcp_types.ListToolsResult:
-            return mcp_types.ListToolsResult(tools=[])
-
-    class _FakeStdio:
-        def __init__(self, params: mcp_chat.StdioServerParameters) -> None:
-            captured_args.append(list(params.args))
-
-        async def __aenter__(self) -> tuple[object, object]:
-            return (object(), object())
-
-        async def __aexit__(self, *_exc: object) -> None:
-            return None
+    @asynccontextmanager
+    async def _noop_client_session(_r: object, _w: object):
+        yield SimpleNamespace(
+            initialize=AsyncMock(return_value=None),
+            list_tools=AsyncMock(return_value=empty_tools),
+        )
 
     async def fake_post(
         _client: httpx.AsyncClient, _model: str, _key: str, _payload: dict[str, object]
     ) -> dict[str, object]:
-        return {
-            "candidates": [
-                {
-                    "content": {
-                        "parts": [
-                            {"text": ""},
-                            {"text": 123},
-                            {"text": "clean"},
-                            {"text": " answer"},
-                        ]
-                    }
-                }
-            ]
-        }
+        parts = [{"text": ""}, {"text": 123}, {"text": "clean"}, {"text": " answer"}]
+        return {"candidates": [{"content": {"parts": parts}}]}
 
     custom_path = tmp_path / "custom_mcp.py"
 
     async def run(server_path: Path | None) -> list[dict[str, object]]:
         with (
             patch.object(mcp_chat, "resolve_gemini_api_key", return_value="test-key"),
-            patch.object(mcp_chat, "stdio_client", _FakeStdio),
-            patch.object(mcp_chat, "ClientSession", _FakeSession),
+            patch.object(mcp_chat, "stdio_client", _recording_stdio),
+            patch.object(mcp_chat, "ClientSession", _noop_client_session),
             patch.object(mcp_chat, "_post_gemini", side_effect=fake_post),
         ):
             return [

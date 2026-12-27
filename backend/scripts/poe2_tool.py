@@ -59,15 +59,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.passive_respec import GOALS, MAX_POINTS, MODES
 from app.passive_tree import get_passive_tree
 from app.pob_details import build_section
 from app.pob_engine import pob_engine
 from app.pob_gems import search_gems
-from app.passive_respec import GOALS, MAX_POINTS, MODES
-from app.tools.equip_compared import equip_last_compared
-from app.tools.passive_respec_tool import respec_for_build, respec_for_session, stored_build_xml
 from app.rune_advice import rune_advice, try_runes
 from app.support_advice import MAX_TIER, support_advice
+from app.tools.equip_compared import equip_last_compared
+from app.tools.passive_respec_tool import respec_for_build, respec_for_session, stored_build_xml
 from app.tools.trade import EQUIPMENT_FILTERS, STAT_TYPE_ALIASES, STAT_TYPES, build_trade_search_link
 from app.tools.trade_price import price_check
 from app.tools.wiki import (
@@ -85,8 +85,10 @@ def split_stat_type(raw: str) -> dict[str, str] | str:
     Only a known stat type counts as a prefix, so 'Grants Skill: Level 10 Spark' stays one mod line.
     """
     prefix, sep, rest = raw.partition(":")
+    if not sep or not rest.strip():
+        return raw
     key = prefix.strip().lower()
-    if sep and rest.strip() and (key in STAT_TYPES or key in STAT_TYPE_ALIASES):
+    if key in STAT_TYPES or key in STAT_TYPE_ALIASES:
         return {"text": rest.strip(), "type": key}
     return raw
 
@@ -96,10 +98,7 @@ def split_node_ids(raw: str | None) -> list[str]:
     return [part for part in re.split(r"[,;\s]+", raw or "") if part]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="PoE 2 deterministic data & graph tools")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
+def _add_wiki_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_ws = sub.add_parser("wiki-search")
     p_ws.add_argument("query")
     p_ws.add_argument("--limit", type=int, default=5)
@@ -120,9 +119,15 @@ def main() -> None:
     p_sk.add_argument("--stat", default=None)
     p_sk.add_argument("--limit", type=int, default=8)
 
+
+def _add_pob_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_gm = sub.add_parser("gems", help="Skill and support gems from the installed Path of Building 2")
     p_gm.add_argument("--name", default=None)
-    p_gm.add_argument("--for-skill", default=None, help="Only the supports that fit this skill (a gem, or a skill from a weapon, item or the passive tree)")
+    p_gm.add_argument(
+        "--for-skill",
+        default=None,
+        help="Only the supports that fit this skill (a gem, or a skill from a weapon, item or the passive tree)",
+    )
     p_gm.add_argument("--query", default=None, help="Words that must all be in the gem's text")
     p_gm.add_argument("--type", default="all", choices=["all", "skill", "support"])
     p_gm.add_argument("--limit", type=int, default=40)
@@ -141,6 +146,8 @@ def main() -> None:
     p_pb.add_argument("--id", required=True)
     p_pb.add_argument("--section", default=None)
 
+
+def _add_tree_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_ts = sub.add_parser("tree-search")
     p_ts.add_argument("--query", default=None)
     p_ts.add_argument("--type", default="all", choices=["all", "keystone", "notable", "ascendancy", "small"])
@@ -182,41 +189,50 @@ def main() -> None:
     p_pr.add_argument("--weapon-set", type=int, default=None, choices=range(4), help="0: shared passives only, 1-3: that set only")
     p_pr.add_argument("--api", default=None, help="Path of Assistant server address (default http://127.0.0.1:8765)")
 
+
+def _configure_shared_trade_args(p_trade: argparse.ArgumentParser) -> None:
+    p_trade.add_argument("--league", default=None, help="Trade league (default: current softcore league)")
+    p_trade.add_argument("--category", default=None, help="e.g. 'Two-Handed Sword', 'ring', 'boots', 'weapon.onesword'")
+    p_trade.add_argument("--rarity", default=None, choices=["normal", "magic", "rare", "unique", "nonunique"])
+    p_trade.add_argument("--name", dest="item_name", default=None, help="Unique name or base type, e.g. 'Greentusk'")
+    p_trade.add_argument("--base", dest="base_type", default=None, help="Base type, e.g. 'Runeforged Arced Blade'")
+    p_trade.add_argument(
+        "--stat",
+        dest="stats",
+        action="append",
+        default=[],
+        help="Exact mod text; its number becomes the minimum (e.g. '+80 to maximum Life'). Repeatable. "
+        "Prefix with a stat type to pick the mod source: 'pseudo:+60 total maximum Life', "
+        "'implicit:+30 to maximum Life', 'rune:+12%% to Fire Resistance' (also fractured, crafted, enchant, "
+        "desecrated, sanctum, skill). Text that could mean several stats is left out and listed in "
+        "`stat_candidates`; repeat it with the exact text of one candidate.",
+    )
+    for key in EQUIPMENT_FILTERS:
+        p_trade.add_argument(f"--min-{key.replace('_', '-')}", dest=f"min_{key}", type=float, default=None)
+        p_trade.add_argument(f"--max-{key.replace('_', '-')}", dest=f"max_{key}", type=float, default=None)
+    p_trade.add_argument("--max-level", type=int, default=None, help="Max required character level")
+    p_trade.add_argument("--min-item-level", type=int, default=None)
+    p_trade.add_argument("--corrupted", choices=["yes", "no"], default=None)
+    p_trade.add_argument("--min-matches", type=int, default=None, help="At least N of the --stat mods instead of all")
+    p_trade.add_argument("--max-price", type=float, default=None)
+    p_trade.add_argument("--currency", dest="price_currency", default=None, help="exalted (default), divine, chaos...")
+    p_trade.add_argument(
+        "--status",
+        default=None,
+        choices=["available", "securable", "onlineleague", "online", "any"],
+        help="securable = instant buyout only; available (default) = buyout + in person",
+    )
+
+
+def _add_trade_and_equip_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_tr = sub.add_parser("trade-link", help="Build a pathofexile.com/trade2 search URL with filters applied")
-    p_tp = sub.add_parser("trade-price", help="Live price check (opt-in: TRADE_PRICE_CHECK_ENABLED=true; uses the trade site's undocumented API, "
+    p_tp = sub.add_parser(
+        "trade-price",
+        help="Live price check (opt-in: TRADE_PRICE_CHECK_ENABLED=true; uses the trade site's undocumented API, "
         "not approved by GGG): cheapest listing + median asking price for the same filters",
     )
-    for p_trade in (p_tr, p_tp):
-        p_trade.add_argument("--league", default=None, help="Trade league (default: current softcore league)")
-        p_trade.add_argument("--category", default=None, help="e.g. 'Two-Handed Sword', 'ring', 'boots', 'weapon.onesword'")
-        p_trade.add_argument("--rarity", default=None, choices=["normal", "magic", "rare", "unique", "nonunique"])
-        p_trade.add_argument("--name", dest="item_name", default=None, help="Unique name or base type, e.g. 'Greentusk'")
-        p_trade.add_argument("--base", dest="base_type", default=None, help="Base type, e.g. 'Runeforged Arced Blade'")
-        p_trade.add_argument(
-            "--stat",
-            dest="stats",
-            action="append",
-            default=[],
-            help="Exact mod text; its number becomes the minimum (e.g. '+80 to maximum Life'). Repeatable. "
-            "Prefix with a stat type to pick the mod source: 'pseudo:+60 total maximum Life', "
-            "'implicit:+30 to maximum Life', 'rune:+12%% to Fire Resistance' (also fractured, crafted, enchant, "
-            "desecrated, sanctum, skill). Text that could mean several stats is left out and listed in "
-            "`stat_candidates`; repeat it with the exact text of one candidate.",
-        )
-        for key in EQUIPMENT_FILTERS:
-            p_trade.add_argument(f"--min-{key.replace('_', '-')}", dest=f"min_{key}", type=float, default=None)
-            p_trade.add_argument(f"--max-{key.replace('_', '-')}", dest=f"max_{key}", type=float, default=None)
-        p_trade.add_argument("--max-level", type=int, default=None, help="Max required character level")
-        p_trade.add_argument("--min-item-level", type=int, default=None)
-        p_trade.add_argument("--corrupted", choices=["yes", "no"], default=None)
-        p_trade.add_argument("--min-matches", type=int, default=None, help="At least N of the --stat mods instead of all")
-        p_trade.add_argument("--max-price", type=float, default=None)
-        p_trade.add_argument("--currency", dest="price_currency", default=None, help="exalted (default), divine, chaos...")
-        p_trade.add_argument(
-            "--status", default=None, choices=["available", "securable", "onlineleague", "online", "any"],
-            help="securable = instant buyout only; available (default) = buyout + in person",
-        )
-
+    _configure_shared_trade_args(p_tr)
+    _configure_shared_trade_args(p_tp)
     p_tr.add_argument("--id", dest="build_id", default=None, help="PoB2 build id: weigh the mods of --slot for this build")
     p_tr.add_argument("--slot", default=None, help="PoB2 slot to improve, e.g. 'Ring 1', 'Weapon 2', 'Boots' (with --id)")
 
@@ -228,135 +244,207 @@ def main() -> None:
     p_eq.add_argument("--slot", default=None, help="Only when the item fits two slots: left / right (ring)")
     p_eq.add_argument("--api", default=None, help="Path of Assistant server address (default http://127.0.0.1:8765)")
 
-    args = parser.parse_args()
 
-    if args.cmd == "wiki-search":
-        out = asyncio.run(search_poe2_wiki(args.query, limit=args.limit))
-    elif args.cmd == "wiki-page":
-        out = asyncio.run(get_poe2_wiki_page(args.title))
-    elif args.cmd == "items":
-        out = asyncio.run(
-            query_poe2_items(
-                name=args.name,
-                item_class=args.item_class,
-                rarity=args.rarity,
-                stat_contains=args.stat,
-                limit=args.limit,
-            )
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="PoE 2 deterministic data & graph tools")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add_wiki_parsers(sub)
+    _add_pob_parsers(sub)
+    _add_tree_parsers(sub)
+    _add_trade_and_equip_parsers(sub)
+    return parser
+
+
+def _cmd_wiki_search(args: argparse.Namespace) -> object:
+    return asyncio.run(search_poe2_wiki(args.query, limit=args.limit))
+
+
+def _cmd_wiki_page(args: argparse.Namespace) -> object:
+    return asyncio.run(get_poe2_wiki_page(args.title))
+
+
+def _cmd_items(args: argparse.Namespace) -> object:
+    return asyncio.run(
+        query_poe2_items(
+            name=args.name,
+            item_class=args.item_class,
+            rarity=args.rarity,
+            stat_contains=args.stat,
+            limit=args.limit,
         )
-    elif args.cmd == "skills":
-        out = asyncio.run(
-            query_poe2_skills(
-                name=args.name,
-                item_class_restriction=args.weapon,
-                stat_contains=args.stat,
-                limit=args.limit,
-            )
+    )
+
+
+def _cmd_skills(args: argparse.Namespace) -> object:
+    return asyncio.run(
+        query_poe2_skills(
+            name=args.name,
+            item_class_restriction=args.weapon,
+            stat_contains=args.stat,
+            limit=args.limit,
         )
-    elif args.cmd == "gems":
+    )
+
+
+def _cmd_gems(args: argparse.Namespace) -> object:
+    try:
+        return search_gems(args.name, args.for_skill, args.query, args.type, max(1, args.limit))
+    finally:
+        pob_engine.shutdown()
+
+
+def _cmd_support_gems(args: argparse.Namespace) -> object:
+    xml_or_err = stored_build_xml(args.id)
+    if not isinstance(xml_or_err, str):
+        return xml_or_err
+    try:
+        return support_advice(xml_or_err, pob_engine, args.skill, args.max_tier)
+    finally:
+        pob_engine.shutdown()
+
+
+def _cmd_runes(args: argparse.Namespace) -> object:
+    xml_or_err = stored_build_xml(args.id)
+    if not isinstance(xml_or_err, str):
+        return xml_or_err
+    try:
+        return try_runes(xml_or_err, pob_engine, args.tries) if args.tries else rune_advice(xml_or_err, pob_engine, args.slot)
+    finally:
+        pob_engine.shutdown()
+
+
+def _cmd_pob_build(args: argparse.Namespace) -> object:
+    return build_section(args.id, args.section)
+
+
+def _cmd_tree_search(args: argparse.Namespace) -> object:
+    tree = get_passive_tree()
+    origin = (args.class_origin or "").strip()
+    if origin and not tree.resolve_start_id(args.class_origin)[0]:
+        classes = ", ".join(sorted(name.title() for name in tree.class_start_ids))
+        return {
+            "error": (
+                f"Unknown class origin '{args.class_origin}'. Use a class ({classes}), an ascendancy "
+                "or an exact main-tree node name."
+            )
+        }
+    return tree.search_nodes(
+        query=args.query,
+        node_type=args.type,
+        class_origin=args.class_origin,
+        ascendancy=args.ascendancy,
+        limit=args.limit,
+    )
+
+
+def _cmd_tree_path(args: argparse.Namespace) -> object:
+    allocated = split_node_ids(args.allocated)
+    if allocated:
+        return get_passive_tree().plan_from_allocated(
+            allocated, args.targets, class_name=args.class_name, ascendancy=args.ascendancy
+        )
+    if args.start:
+        return get_passive_tree().for_character(args.class_name or "", args.ascendancy or "").plan_path(
+            start=args.start, targets=args.targets
+        )
+    return {"error": 'Give --allocated "id,id,..." (the character\'s allocated node ids) or --start <Class>.'}
+
+
+def _cmd_tree_nearby(args: argparse.Namespace) -> object:
+    allocated = split_node_ids(args.allocated)
+    if allocated:
+        return get_passive_tree().find_nearby_unallocated(
+            allocated,
+            max_distance=args.max_distance,
+            stat_filter=args.stat_filter,
+            limit=args.limit,
+            class_name=args.class_name,
+            ascendancy=args.ascendancy,
+        )
+    if args.anchor:
+        return get_passive_tree().for_character(args.class_name or "", args.ascendancy or "").find_nearby_notables(
+            anchor=args.anchor,
+            max_distance=args.max_distance,
+            stat_filter=args.stat_filter,
+            limit=args.limit,
+        )
+    return {"error": 'Give --allocated "id,id,..." (the character\'s allocated node ids) or --anchor <Class>.'}
+
+
+_EXCLUDED_TRADE_ARGS = frozenset({"cmd", "build_id", "slot", "stats", "corrupted"})
+
+
+def _normalize_trade_arg(val: object) -> object:
+    return int(val) if isinstance(val, float) and val.is_integer() else val
+
+
+def _is_included_trade_arg(key: str, val: object) -> bool:
+    return key not in _EXCLUDED_TRADE_ARGS and val is not None and val != []
+
+
+def _build_trade_spec_from_args(args: argparse.Namespace) -> dict[str, object]:
+    spec: dict[str, object] = {
+        key: _normalize_trade_arg(val)
+        for key, val in vars(args).items()
+        if _is_included_trade_arg(key, val)
+    }
+    if args.corrupted:
+        spec["corrupted"] = args.corrupted == "yes"
+    if args.stats:
+        spec["stats"] = [split_stat_type(raw) for raw in args.stats]
+    return spec
+
+
+def _cmd_trade_price(args: argparse.Namespace) -> object:
+    return asyncio.run(price_check(_build_trade_spec_from_args(args)))
+
+
+def _cmd_trade_link(args: argparse.Namespace) -> object:
+    spec = _build_trade_spec_from_args(args)
+    if args.build_id and args.slot:
         try:
-            out = search_gems(args.name, args.for_skill, args.query, args.type, max(1, args.limit))
+            return asyncio.run(build_trade_link(args.build_id, args.slot, spec, build_trade_search_link))
         finally:
             pob_engine.shutdown()
-    elif args.cmd == "support-gems":
-        out = stored_build_xml(args.id)
-        if isinstance(out, str):
-            try:
-                out = support_advice(out, pob_engine, args.skill, args.max_tier)
-            finally:
-                pob_engine.shutdown()
-    elif args.cmd == "runes":
-        out = stored_build_xml(args.id)
-        if isinstance(out, str):
-            try:
-                out = try_runes(out, pob_engine, args.tries) if args.tries else rune_advice(out, pob_engine, args.slot)
-            finally:
-                pob_engine.shutdown()
-    elif args.cmd == "pob-build":
-        out = build_section(args.id, args.section)
-    elif args.cmd == "tree-search":
-        tree = get_passive_tree()
-        if args.class_origin and args.class_origin.strip() and not tree.resolve_start_id(args.class_origin)[0]:
-            # It used to be ignored silently, and the results then carried no distances.
-            classes = ", ".join(sorted(name.title() for name in tree.class_start_ids))
-            out = {
-                "error": (
-                    f"Unknown class origin '{args.class_origin}'. Use a class ({classes}), an ascendancy "
-                    "or an exact main-tree node name."
-                )
-            }
-        else:
-            out = tree.search_nodes(
-                query=args.query,
-                node_type=args.type,
-                class_origin=args.class_origin,
-                ascendancy=args.ascendancy,
-                limit=args.limit,
-            )
-    elif args.cmd == "tree-path":
-        allocated = split_node_ids(args.allocated)
-        if allocated:
-            out = get_passive_tree().plan_from_allocated(
-                allocated, args.targets, class_name=args.class_name, ascendancy=args.ascendancy
-            )
-        elif args.start:
-            out = get_passive_tree().for_character(args.class_name or "", args.ascendancy or "").plan_path(
-                start=args.start, targets=args.targets
-            )
-        else:
-            out = {"error": "Give --allocated \"id,id,...\" (the character's allocated node ids) or --start <Class>."}
-    elif args.cmd == "tree-nearby":
-        allocated = split_node_ids(args.allocated)
-        if allocated:
-            out = get_passive_tree().find_nearby_unallocated(
-                allocated,
-                max_distance=args.max_distance,
-                stat_filter=args.stat_filter,
-                limit=args.limit,
-                class_name=args.class_name,
-                ascendancy=args.ascendancy,
-            )
-        elif args.anchor:
-            out = get_passive_tree().for_character(args.class_name or "", args.ascendancy or "").find_nearby_notables(
-                anchor=args.anchor,
-                max_distance=args.max_distance,
-                stat_filter=args.stat_filter,
-                limit=args.limit,
-            )
-        else:
-            out = {"error": "Give --allocated \"id,id,...\" (the character's allocated node ids) or --anchor <Class>."}
-    elif args.cmd in ("trade-link", "trade-price"):
-        spec = {
-            k: (int(v) if isinstance(v, float) and v.is_integer() else v)
-            for k, v in vars(args).items()
-            if k not in ("cmd", "build_id", "slot") and v is not None and v != []
-        }
-        if args.corrupted:
-            spec["corrupted"] = args.corrupted == "yes"
-        stats = [split_stat_type(raw) for raw in args.stats]
-        if stats:
-            spec["stats"] = stats
-        if args.cmd == "trade-price":
-            out = asyncio.run(price_check(spec))
-        elif args.build_id and args.slot:
-            try:
-                out = asyncio.run(build_trade_link(args.build_id, args.slot, spec, build_trade_search_link))
-            finally:
-                pob_engine.shutdown()
-        elif args.build_id or args.slot:
-            out = {"error": "A PoB2-weighted link needs both --id <PoB2 build id> and --slot <PoB2 slot>."}
-        else:
-            out = asyncio.run(build_trade_search_link(spec))
-    elif args.cmd == "passive-respec":
-        options = {"goal": args.goal, "points": args.points, "mode": args.mode, "weapon_set": args.weapon_set}
-        out = (
-            respec_for_session(args.session, options, args.api) if args.session else respec_for_build(args.build or "", options)
-        )
-    elif args.cmd == "equip-compared":
-        out = equip_last_compared(args.session, slot=args.slot, api_base=args.api)
-    else:
-        out = {"error": "Unknown command"}
+    if args.build_id or args.slot:
+        return {"error": "A PoB2-weighted link needs both --id <PoB2 build id> and --slot <PoB2 slot>."}
+    return asyncio.run(build_trade_search_link(spec))
 
+
+def _cmd_passive_respec(args: argparse.Namespace) -> object:
+    options = {"goal": args.goal, "points": args.points, "mode": args.mode, "weapon_set": args.weapon_set}
+    if args.session:
+        return respec_for_session(args.session, options, args.api)
+    return respec_for_build(args.build or "", options)
+
+
+def _cmd_equip_compared(args: argparse.Namespace) -> object:
+    return equip_last_compared(args.session, slot=args.slot, api_base=args.api)
+
+
+_COMMAND_HANDLERS = {
+    "wiki-search": _cmd_wiki_search,
+    "wiki-page": _cmd_wiki_page,
+    "items": _cmd_items,
+    "skills": _cmd_skills,
+    "gems": _cmd_gems,
+    "support-gems": _cmd_support_gems,
+    "runes": _cmd_runes,
+    "pob-build": _cmd_pob_build,
+    "tree-search": _cmd_tree_search,
+    "tree-path": _cmd_tree_path,
+    "tree-nearby": _cmd_tree_nearby,
+    "trade-link": _cmd_trade_link,
+    "trade-price": _cmd_trade_price,
+    "passive-respec": _cmd_passive_respec,
+    "equip-compared": _cmd_equip_compared,
+}
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    handler = _COMMAND_HANDLERS.get(args.cmd)
+    out = handler(args) if handler is not None else {"error": "Unknown command"}
     print(json.dumps(out, ensure_ascii=False))
 
 

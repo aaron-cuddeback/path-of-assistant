@@ -66,7 +66,7 @@ def test_parses_bow_dps_deterministically():
     assert "rune_mods" not in bow
 
 
-def test_parses_rune_sockets_and_rune_mods_en_and_tr():
+def test_parses_rune_sockets_and_rune_mods_en():
     from app.agent import _swap_for_prompt
 
     en_item = """Item Class: Body Armours
@@ -114,6 +114,8 @@ Item Level: 55
         "rune_mods": ["+12% to Fire Resistance", "+12% to Fire Resistance"],
     }
 
+
+def test_parses_rune_sockets_and_rune_mods_tr():
     tr_item = """Eşya Sınıfı: Yaylar
 Nadirlik: Nadir
 Fırtına Yayı
@@ -372,25 +374,41 @@ def test_only_item_copies_look_like_items():
     assert looks_like_item_copy("Gegenstandsklasse: Ringe\nSeltenheit: Selten\nRubinring\n--------\nGegenstandsstufe: 80\n")
 
 
-def test_item_shaped_free_text_is_not_an_item():
-    look_alikes = (
-        "Hello: world\nfoo\n--------\nbar",  # the live probe: one label line, a second line, a separator
-        "name: demo\nversion: 2\ndeps:\n  - a\n--------\nport: 80\n--------\nx",  # YAML-ish
-        "name: demo\nversion: 2\n--------\nport: 80\n--------\nx",  # two labels, no name line
-        "Ali: selam\nVeli: naber\n--------\nAli: 5 dk sonra gelirim\n--------\nok",  # chat log
-        "Ali: selam\nVeli: naber\niyi\n--------\nsonra konusuruz\n--------\nok",  # no 'Label: number' below
-        "Title: notes\nAuthor: me\nintro\n--------\nLevel: 5",  # one separator only
-        "# Heading\nNote: text\n--------\n| a | b |\n--------\ndone",  # markdown
-        "Note: the Rarity: Rare line is missing\nfoo\n--------\nbar",  # a label inside prose
-        "some talk\nmore talk\nRarity: Rare\n--------\nbar",  # label below the first two lines
-        "Rarity: Rare\n--------\nbar",  # no name line
-    )
-    for text in look_alikes:
-        assert looks_like_item_copy(text) is False, text
-    for sample in (SAMPLE_BOW, SAMPLE_TURKISH_HELM, RING_PLAIN, RING_ADVANCED, SPEAR_PLAIN, SPEAR_ADVANCED,
-                   ARMOUR_PLAIN, ARMOUR_ADVANCED):
-        assert looks_like_item_copy(sample) is True, sample
-        assert looks_like_item_copy("\r\n" + sample.replace("\n", "\r\n")) is True, sample
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello: world\nfoo\n--------\nbar",
+        "name: demo\nversion: 2\ndeps:\n  - a\n--------\nport: 80\n--------\nx",
+        "name: demo\nversion: 2\n--------\nport: 80\n--------\nx",
+        "Ali: selam\nVeli: naber\n--------\nAli: 5 dk sonra gelirim\n--------\nok",
+        "Ali: selam\nVeli: naber\niyi\n--------\nsonra konusuruz\n--------\nok",
+        "Title: notes\nAuthor: me\nintro\n--------\nLevel: 5",
+        "# Heading\nNote: text\n--------\n| a | b |\n--------\ndone",
+        "Note: the Rarity: Rare line is missing\nfoo\n--------\nbar",
+        "some talk\nmore talk\nRarity: Rare\n--------\nbar",
+        "Rarity: Rare\n--------\nbar",
+    ],
+)
+def test_item_shaped_free_text_is_not_an_item(text: str):
+    assert looks_like_item_copy(text) is False, text
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        SAMPLE_BOW,
+        SAMPLE_TURKISH_HELM,
+        RING_PLAIN,
+        RING_ADVANCED,
+        SPEAR_PLAIN,
+        SPEAR_ADVANCED,
+        ARMOUR_PLAIN,
+        ARMOUR_ADVANCED,
+    ],
+)
+def test_real_item_samples_and_crlf_copies_look_like_items(sample: str):
+    assert looks_like_item_copy(sample) is True, sample
+    assert looks_like_item_copy("\r\n" + sample.replace("\n", "\r\n")) is True, sample
 
 
 def test_bonded_rune_lines_are_listed_but_not_counted():
