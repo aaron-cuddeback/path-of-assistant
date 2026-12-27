@@ -31,7 +31,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TypeGuard
+from typing import NotRequired, TypedDict, TypeGuard
 
 from app.item_text_table import normalise_decimal_commas
 
@@ -55,6 +55,17 @@ _cache_lock = threading.Lock()
 _cache: dict[str, str] | None = None
 
 Runner = Callable[[str, int], Awaitable[str | None]]
+
+
+class TranslationResult(TypedDict):
+    ok: bool
+    text: str
+    source: NotRequired[str]
+    note: NotRequired[str]
+    cached: NotRequired[bool]
+    error: NotRequired[str]
+    unknown: NotRequired[list[str]]
+    cli_can_help: NotRequired[bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,15 +414,21 @@ def _cache_put(key: str, value: str, note: str | None = None) -> None:
             logger.info("Could not save item translation cache: %s", exc)
 
 
-def _ok_result(text: str, source: str, note: str | None = None) -> dict[str, object]:
-    result: dict[str, object] = {"ok": True, "text": text, "source": source}
+def _ok_result(text: str, source: str, note: str | None = None) -> TranslationResult:
+    result: TranslationResult = {"ok": True, "text": text, "source": source}
     if note:
         result["note"] = note
     return result
 
 
-def _failure_result(error: str, unknown: list[str] | None = None, cli_can_help: bool = True) -> dict[str, object]:
-    return {"ok": False, "unknown": unknown if unknown is not None else [], "error": error, "cli_can_help": cli_can_help}
+def _failure_result(error: str, unknown: list[str] | None = None, cli_can_help: bool = True) -> TranslationResult:
+    return {
+        "ok": False,
+        "text": "",
+        "unknown": unknown if unknown is not None else [],
+        "error": error,
+        "cli_can_help": cli_can_help,
+    }
 
 
 def _verify_offline_candidate(
@@ -431,7 +448,7 @@ def _verify_offline_candidate(
     return checked, note, [base_problem], cli_can_help
 
 
-def translate_item_offline(item_text: str, language: str | None = None) -> dict[str, object]:
+def translate_item_offline(item_text: str, language: str | None = None) -> TranslationResult:
     """Translate with the game's own text table (instant, no LLM)."""
     from app.item_text_table import load_table
 
@@ -469,14 +486,14 @@ def english_text_for_metrics(item_text: str, language: str | None = None) -> str
     return _with_known_lines(source, hit, resolved_lang) if hit else partial
 
 
-def _lookup_cached_translation(source: str, language: str | None) -> tuple[str, dict[str, object] | None]:
+def _lookup_cached_translation(source: str, language: str | None) -> tuple[str, TranslationResult | None]:
     key = _cache_key(source)
     hit = _cache_get(key)
     if not hit:
         return key, None
     repaired = _with_known_lines(source, hit, language)  # also repairs answers cached before this check
     note = _cache_get(_note_key(key))
-    result: dict[str, object] = {"ok": True, "text": repaired, "cached": True, "source": "ai cli"}
+    result: TranslationResult = {"ok": True, "text": repaired, "cached": True, "source": "ai cli"}
     if note:
         result["note"] = note
     return key, result
@@ -500,15 +517,15 @@ async def _resolve_runner(runner: Runner | None) -> Runner:
     return run_cli_oneshot
 
 
-def _from_offline_result(offline: Mapping[str, object]) -> dict[str, object] | None:
+def _from_offline_result(offline: TranslationResult) -> TranslationResult | None:
     if offline.get("ok"):
         note = offline.get("note")
-        result: dict[str, object] = {"ok": True, "text": offline["text"], "cached": False, "source": "game data"}
+        result: TranslationResult = {"ok": True, "text": offline["text"], "cached": False, "source": "game data"}
         if note:
             result["note"] = note
         return result
     if offline.get("cli_can_help") is False:
-        return {"ok": False, "error": f"Translation failed the checks: {offline.get('error')}."}
+        return {"ok": False, "text": "", "error": f"Translation failed the checks: {offline.get('error')}."}
     return None
 
 
@@ -517,25 +534,25 @@ def _finish_cli_translation(
     reply: str,
     language: str | None,
     key: str,
-) -> dict[str, object]:
+) -> TranslationResult:
     translated, note, problems = _verify_cli_reply(source, reply, language)
     if problems:
         logger.info("Rejected item translation: %s", "; ".join(problems))
-        return {"ok": False, "error": "Translation failed the checks: " + "; ".join(problems) + "."}
+        return {"ok": False, "text": "", "error": "Translation failed the checks: " + "; ".join(problems) + "."}
     if note:
         logger.info("Item translation: %s", note)
     _cache_put(key, translated, note)
-    result: dict[str, object] = {"ok": True, "text": translated, "cached": False, "source": "ai cli"}
+    result: TranslationResult = {"ok": True, "text": translated, "cached": False, "source": "ai cli"}
     if note:
         result["note"] = note
     return result
 
 
-async def translate_item_to_english(item_text: str, runner: Runner | None = None) -> dict[str, object]:
+async def translate_item_to_english(item_text: str, runner: Runner | None = None) -> TranslationResult:
     """Return ``{"ok": True, "text": <English item>, "cached": bool, "source": ...}`` or ``{"ok": False, "error": ...}``."""
     source = strip_advanced_headers(item_text)
     if not source:
-        return {"ok": False, "error": "Empty item text."}
+        return {"ok": False, "text": "", "error": "Empty item text."}
     if is_english_item(source):
         return {"ok": True, "text": source, "cached": False, "source": "english"}
 
@@ -551,5 +568,5 @@ async def translate_item_to_english(item_text: str, runner: Runner | None = None
     active_runner = await _resolve_runner(runner)
     reply = await active_runner(build_prompt(source), TRANSLATE_TIMEOUT_S)
     if not reply:
-        return {"ok": False, "error": "The AI CLI did not answer the translation request."}
+        return {"ok": False, "text": "", "error": "The AI CLI did not answer the translation request."}
     return _finish_cli_translation(source, reply, language, key)

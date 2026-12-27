@@ -7,6 +7,8 @@ from functools import lru_cache
 from app._item_compare_helpers import (
     HIGHLIGHT_KEYS,
     RES_KEYS,
+    CharacterUnavailable,
+    EquippedItemEntry,
     VerdictInputs,
     append_stat_summary,
     as_dict_list,
@@ -20,12 +22,15 @@ from app._item_compare_helpers import (
     compute_resistance_impact,
     decide_verdict,
     extract_metrics_from_equipped,
+    is_equipped_entry,
     is_obj_dict,
     is_obj_list,
+    is_str_obj_dict,
     resolve_char_vitals,
 )
 from app.item_parser import (
     NOT_AN_ITEM_MESSAGE,
+    ParsedItem,
     looks_like_item_copy,
     parse_poe2_items,
     parse_single_item,
@@ -347,10 +352,10 @@ def character_unavailable(
     detail: str | None = None,
     retry_in_s: float | None = None,
     message: str | None = None,
-) -> dict[str, object]:
+) -> CharacterUnavailable:
     """Build the ``character_unavailable`` entry of a comparison (see CHARACTER_UNAVAILABLE_MESSAGES)."""
     text = message or CHARACTER_UNAVAILABLE_MESSAGES.get(code, "Character DPS is not available.")
-    out: dict[str, object] = {"code": code, "message": text}
+    out: CharacterUnavailable = {"code": code, "message": text}
     if retry_in_s is not None:
         minutes = max(1, int((float(retry_in_s) + 59) // 60))
         out["retry_in_s"] = int(retry_in_s)
@@ -375,19 +380,21 @@ def active_weapon_slot(variant: Mapping[str, object], slot: str, pob_slot: str) 
 
 def _swap_weapons_for_set(
     variant: Mapping[str, object], suffixes: tuple[str, str]
-) -> list[dict[str, object]]:
+) -> list[EquippedItemEntry]:
     hands = {slot + suffixes[0]: slot for slot in _WEAPON_SLOTS}
-    out: list[dict[str, object]] = []
+    out: list[EquippedItemEntry] = []
     for item in as_dict_list(variant.get("swap_items")):
         slot = item.get("slot")
         if isinstance(slot, str) and slot in hands:
-            out.append({**item, "slot": hands[slot]})
+            swapped = {**item, "slot": hands[slot]}
+            if is_equipped_entry(swapped):
+                out.append(swapped)
     return out
 
 
-def items_in_use(variant: Mapping[str, object]) -> list[dict[str, object]]:
+def items_in_use(variant: Mapping[str, object]) -> list[EquippedItemEntry]:
     """The equipped items with the weapons of the set PoB2 calculates with as mainHand / offHand."""
-    items = as_dict_list(variant.get("items"))
+    items = [it for it in as_dict_list(variant.get("items")) if is_equipped_entry(it)]
     raw_set = variant.get("weapon_set")
     set_id = raw_set if isinstance(raw_set, int) and not isinstance(raw_set, bool) else 1
     suffixes = _WEAPON_SET_SUFFIXES.get(set_id)

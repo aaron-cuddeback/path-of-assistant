@@ -11,9 +11,37 @@ So is one PoB2 has no calculation for at all (Vampirism): what little it shows i
 from __future__ import annotations
 
 import re
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Protocol
 
+from app._advice_types import as_dict as _as_dict
+from app._advice_types import as_dict_list as _as_dict_list
+from app._advice_types import as_float as _as_float
+from app._advice_types import as_int as _as_int
+from app._advice_types import as_str_list as _as_str_list
+from app._advice_types import is_obj_mapping as _is_obj_mapping
+from app._advice_types import is_obj_seq as _is_obj_seq
 from app.pob_gems import can_support, load_gems
+
+GemDict = dict[str, object]
+StatsDict = dict[str, object]
+Variant = dict[int, GemDict | None]
+
+
+class SupportEngine(Protocol):
+    def skill_details(self, build_xml: str) -> Sequence[Mapping[str, object]] | None: ...
+
+    def try_supports(
+        self,
+        build_xml: str,
+        group: int,
+        variants: list[list[dict[str, object]]],
+        budget_s: float,
+    ) -> Mapping[str, object] | None: ...
+
+    def support_conditions(self, build_xml: str, group: int) -> Sequence[Mapping[str, object]] | None: ...
+
 
 MAX_TIER = 5
 MIN_GAIN = 0.01  # smaller differences are not worth a gem
@@ -23,6 +51,15 @@ SHORTLIST = 25  # best supports of the first look that are tried in every socket
 MAX_SOCKETS = 5
 TRY_BUDGET_S = 20.0
 
+_EXCLUDED_SUPPORT_FLAGS = frozenset({"legacy", "hidden", "from_item", "from_tree", "lineage"})
+_ATTRS: tuple[str, ...] = ("Str", "Dex", "Int")
+_SUMMARY_STATS: tuple[tuple[str, str], ...] = (
+    ("Speed", "uses_per_second"),
+    ("ManaPerSecondCost", "mana_per_second"),
+    ("ManaCost", "mana_cost"),
+    ("AreaOfEffectRadiusMetres", "area_radius_m"),
+)
+
 # Text of supports PoB2 rates too high: a condition it takes as met, or a price it does not see
 _CONDITION_RE = re.compile(
     r"unusable|only usable|become usable|cannot|consume|within \d|or further|further than|each second|recently|until|"
@@ -31,223 +68,507 @@ _CONDITION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NOTE = (
+    "Each skill's own damage with its supports exchanged in PoB2, with the build's Config. `swaps` build on each other in this "
+    "order. `utility` supports do not change this skill's damage: they are there for something else and were left in. "
+    "`condition_off` supports wait for a condition that is off in PoB2's Config, so `dps_percent` is not what they give in play "
+    "(`dps_percent_if_met` is, while the condition holds) and they were left in: taking one out is only right when the player "
+    "never meets the condition. PoB2 does not offer the option for every skill. "
+    "`not_calculated` lists effects of a support that PoB2 cannot calculate, so its `dps_percent` leaves them out. With "
+    "`nothing_calculated` that is all it does: its worth is unknown, not low, and it was left in. "
+    "`only_under_a_condition`: PoB2 counts the condition or price in the text as always met or free, so the number is an upper "
+    "bound. A support in none of the lists fits but adds no measured damage here (or only at a distance or state the Config does "
+    "not have, like Longshot). Lineage supports were left out. How many support sockets the player has is not known."
+)
 
-def _dps(stats: dict[str, Any] | None) -> float:
-    stats = stats or {}
-    return float(stats.get("CombinedDPS") or 0) or float(stats.get("MinionDPS") or 0)
+
+@dataclass(frozen=True)
+class _Look:
+    gem: GemDict
+    variant: Variant
+    stats: StatsDict
 
 
-def _effects(gem: dict[str, Any]) -> str:
-    return " / ".join(gem.get("effects") or [])
+@dataclass(frozen=True)
+class _SwapContext:
+    skill: _Skill
+    shortlist: list[GemDict]
+    base_dps: float
 
 
-def _is_conditional(gem: dict[str, Any]) -> bool:
+def _gem_name(gem: Mapping[str, object]) -> str:
+    return str(gem.get("name") or "")
+
+
+def _dps(stats: Mapping[str, object] | None) -> float:
+    if not stats:
+        return 0.0
+    return _as_float(stats.get("CombinedDPS")) or _as_float(stats.get("MinionDPS"))
+
+
+def _effects(gem: Mapping[str, object]) -> str:
+    return " / ".join(_as_str_list(gem.get("effects")))
+
+
+def is_conditional(gem: Mapping[str, object]) -> bool:
     return bool(_CONDITION_RE.search(_effects(gem)))
 
 
-def _families(gem: dict[str, Any] | None) -> set[str]:
-    return set((gem or {}).get("family") or [])
+_is_conditional = is_conditional
 
 
-def _wearable(stats: dict[str, Any], base: dict[str, Any]) -> bool:
+def _families(gem: Mapping[str, object] | None) -> set[str]:
+    if not gem:
+        return set()
+    return set(_as_str_list(gem.get("family")))
+
+
+def wearable(stats: Mapping[str, object], base: Mapping[str, object]) -> bool:
     """False when the change is what breaks an attribute requirement or overspends Spirit."""
-    for attribute in ("Str", "Dex", "Int"):
-        short = stats.get(f"Req{attribute}", 0) - stats.get(attribute, 0)
-        if short > 0 and short > base.get(f"Req{attribute}", 0) - base.get(attribute, 0):
+    for attribute in _ATTRS:
+        short = _as_float(stats.get(f"Req{attribute}")) - _as_float(stats.get(attribute))
+        base_short = _as_float(base.get(f"Req{attribute}")) - _as_float(base.get(attribute))
+        if short > 0 and short > base_short:
             return False
-    spirit = stats.get("SpiritUnreserved", 0)
-    return spirit >= 0 or spirit >= base.get("SpiritUnreserved", 0)
+    spirit = _as_float(stats.get("SpiritUnreserved"))
+    return spirit >= 0 or spirit >= _as_float(base.get("SpiritUnreserved"))
 
 
-def _percent(new: float, old: float) -> float:
+_wearable = wearable
+
+
+def percent(new: float, old: float) -> float:
     return round((new / old - 1) * 100, 1) if old else 0.0
 
 
-def _summary(stats: dict[str, Any]) -> dict[str, float]:
-    out = {"dps": round(_dps(stats))}
-    for key, label in (("Speed", "uses_per_second"), ("ManaPerSecondCost", "mana_per_second"), ("ManaCost", "mana_cost"), ("AreaOfEffectRadiusMetres", "area_radius_m")):
-        if stats.get(key):
-            out[label] = round(stats[key], 2)
+_percent = percent
+
+
+def _summary(stats: Mapping[str, object]) -> dict[str, float | int]:
+    out: dict[str, float | int] = {"dps": round(_dps(stats))}
+    for key, label in _SUMMARY_STATS:
+        val = _as_float(stats.get(key))
+        if val:
+            out[label] = round(val, 2)
     return out
+
+
+def _socket_map(entry_gems: Sequence[Mapping[str, object]], by_name: dict[str, GemDict]) -> dict[int, GemDict]:
+    sockets: dict[int, GemDict] = {}
+    for place, gem in enumerate(entry_gems, start=1):
+        if gem.get("support"):
+            name = _gem_name(gem)
+            sockets[place] = by_name.get(name) or {"name": name}
+    return sockets
 
 
 class _Skill:
     """One skill of the build and the supports that can go into it."""
 
-    def __init__(self, build_xml: str, engine: Any, entry: dict[str, Any], active: dict[str, Any], gems: list[dict[str, Any]]):
-        self.build_xml, self.engine, self.entry, self.active = build_xml, engine, entry, active
-        by_name = {g["name"]: g for g in gems if g.get("support")}
-        # Place in the skill's gem list -> the support there now
-        self.sockets = {
-            place: by_name.get(gem["name"]) or {"name": gem["name"]}
-            for place, gem in enumerate(entry["gems"], start=1)
-            if gem.get("support")
-        }
-        self.free_place = len(entry["gems"]) + 1
+    def __init__(
+        self,
+        build_xml: str,
+        engine: SupportEngine,
+        entry: Mapping[str, object],
+        active: Mapping[str, object],
+        *,
+        gems: Sequence[GemDict],
+    ) -> None:
+        self.build_xml = build_xml
+        self.engine = engine
+        self.entry = _as_dict(entry)
+        self.active = _as_dict(active)
+        self.base: StatsDict = {}
+        entry_gems = _as_dict_list(self.entry.get("gems"))
+        by_name = {_gem_name(g): g for g in gems if g.get("support")}
+        self.sockets: dict[int, GemDict] = _socket_map(entry_gems, by_name)
+        self.free_place = len(entry_gems) + 1
 
-    def measure(self, variants: list[dict[int, dict[str, Any] | None]]) -> list[dict[str, Any] | None]:
+    def measure(self, variants: Sequence[Variant]) -> list[StatsDict | None]:
         """Stats of the skill for each {place: support, or None for an empty socket}."""
         payload = [
-            [{"index": place, **({"gem": gem["id"]} if gem else {})} for place, gem in variant.items()] for variant in variants
+            [{"index": place, **({"gem": gem["id"]} if gem else {})} for place, gem in variant.items()]
+            for variant in variants
         ]
-        answer = self.engine.try_supports(self.build_xml, self.entry["index"], payload, TRY_BUDGET_S)
+        answer = self.engine.try_supports(self.build_xml, _as_int(self.entry.get("index")), payload, TRY_BUDGET_S)
         if answer is None:
             raise RuntimeError("PoB2 did not answer")
-        self.base = answer["base"]
-        return [r if r and _wearable(r, self.base) else None for r in answer["results"]]
+        self.base = _as_dict(answer.get("base"))
+        raw_results = answer.get("results")
+        if not _is_obj_seq(raw_results):
+            return []
+        return [self._filter_result(r) for r in raw_results]
+
+    def _filter_result(self, raw: object) -> StatsDict | None:
+        if not _is_obj_mapping(raw):
+            return None
+        stats = _as_dict(raw)
+        return stats if stats and wearable(stats, self.base) else None
 
     def waiting(self) -> dict[int, tuple[list[str], float]]:
         """{place: (conditions, share of the damage with them on)} of the supports whose condition PoB2 has off."""
-        out = {}
-        for entry in self.engine.support_conditions(self.build_xml, self.entry["index"]) or []:
-            if _dps(entry["without"]):
-                out[entry["index"]] = (entry["conditions"], _dps(entry["with"]) / _dps(entry["without"]) - 1)
+        out: dict[int, tuple[list[str], float]] = {}
+        entries = self.engine.support_conditions(self.build_xml, _as_int(self.entry.get("index"))) or []
+        for raw_entry in entries:
+            entry = _as_dict(raw_entry)
+            without = _as_dict(entry.get("without"))
+            without_dps = _dps(without)
+            if without_dps:
+                with_stats = _as_dict(entry.get("with"))
+                out[_as_int(entry.get("index"))] = (
+                    _as_str_list(entry.get("conditions")),
+                    _dps(with_stats) / without_dps - 1,
+                )
         return out
 
-    def fits(self, gem: dict[str, Any], place: int, sockets: dict[int, dict[str, Any]]) -> bool:
+    def fits(self, gem: Mapping[str, object], place: int, sockets: Mapping[int, GemDict]) -> bool:
         """One support of a family per skill, and no gem twice."""
-        others = [other for at, other in sockets.items() if at != place]
-        return not any(other["name"] == gem["name"] or _families(other) & _families(gem) for other in others)
+        name = _gem_name(gem)
+        families = _families(gem)
+        for at, other in sockets.items():
+            if at == place:
+                continue
+            if _gem_name(other) == name or (_families(other) & families):
+                return False
+        return True
 
 
-def _advise(skill: _Skill, candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    places = list(skill.sockets)
-    removed = skill.measure([{place: None} for place in places])
-    base_dps = _dps(skill.base)
-    waiting = skill.waiting()
-    current, left_in = [], set()
-    for place, stats in zip(places, removed):
-        gem = skill.sockets[place]
-        share = base_dps / _dps(stats) - 1 if _dps(stats) else None
-        row: dict[str, Any] = {"name": gem["name"], "effects": _effects(gem)}
-        if gem.get("not_calculated"):
-            row["not_calculated"] = gem["not_calculated"]
-        if gem.get("nothing_calculated"):
+def _apply_share_status(
+    row: dict[str, object],
+    share: float,
+    waiting_entry: tuple[list[str], float] | None,
+    keep_in: bool,
+) -> bool:
+    row["dps_percent"] = round(share * 100, 1)
+    conditions, share_if_met = waiting_entry if waiting_entry is not None else ([], share)
+    if share_if_met - share >= UTILITY_BELOW:
+        row["condition_off"] = conditions
+        row["dps_percent_if_met"] = round(share_if_met * 100, 1)
+        return True
+    if abs(share) < UTILITY_BELOW and not keep_in:
+        row["utility"] = True
+        return True
+    return keep_in
+
+
+def _current_support_row(
+    gem: GemDict,
+    stats: StatsDict | None,
+    base_dps: float,
+    waiting_entry: tuple[list[str], float] | None,
+) -> tuple[dict[str, object], bool]:
+    row: dict[str, object] = {"name": _gem_name(gem), "effects": _effects(gem)}
+    if gem.get("not_calculated"):
+        row["not_calculated"] = gem["not_calculated"]
+    keep_in = bool(gem.get("nothing_calculated"))
+    if keep_in:
+        row["nothing_calculated"] = True
+    removed_dps = _dps(stats)
+    if removed_dps:
+        keep_in = _apply_share_status(row, base_dps / removed_dps - 1, waiting_entry, keep_in)
+    return row, keep_in
+
+
+def _current_support_rows(
+    skill: _Skill,
+    places: list[int],
+    removed: Sequence[StatsDict | None],
+    base_dps: float,
+    *,
+    waiting: Mapping[int, tuple[list[str], float]],
+) -> tuple[list[dict[str, object]], set[int]]:
+    current: list[dict[str, object]] = []
+    left_in: set[int] = set()
+    for place, stats in zip(places, removed, strict=False):
+        row, keep_in = _current_support_row(skill.sockets[place], stats, base_dps, waiting.get(place))
+        if keep_in:
             left_in.add(place)
-            row["nothing_calculated"] = True
-        if share is not None:
-            row["dps_percent"] = round(share * 100, 1)
-            conditions, share_if_met = waiting.get(place, ([], share))
-            if share_if_met - share >= UTILITY_BELOW:
-                left_in.add(place)
-                row["condition_off"] = conditions
-                row["dps_percent_if_met"] = round(share_if_met * 100, 1)
-            elif abs(share) < UTILITY_BELOW and place not in left_in:
-                left_in.add(place)
-                row["utility"] = True
         current.append(row)
+    return current, left_in
 
-    # First look: every support on top of the current ones, or in place of its own family
-    first: list[tuple[dict[str, Any], dict[int, dict[str, Any] | None]]] = []
+
+def _matching_places(skill: _Skill, gem: Mapping[str, object]) -> list[int]:
+    name = _gem_name(gem)
+    families = _families(gem)
+    return [p for p, now in skill.sockets.items() if _gem_name(now) == name or bool(_families(now) & families)]
+
+
+def _first_look_variants(skill: _Skill, candidates: Sequence[GemDict]) -> list[tuple[GemDict, Variant]]:
+    first: list[tuple[GemDict, Variant]] = []
     for gem in candidates:
-        same = [place for place, now in skill.sockets.items() if now["name"] == gem["name"] or _families(now) & _families(gem)]
-        if any(skill.sockets[place]["name"] == gem["name"] for place in same) or len(same) > 1:
+        name = _gem_name(gem)
+        same = _matching_places(skill, gem)
+        if any(_gem_name(skill.sockets[p]) == name for p in same) or len(same) > 1:
             continue
-        first.append((gem, {same[0] if same else skill.free_place: gem}))
+        target_place = same[0] if same else skill.free_place
+        first.append((gem, {target_place: gem}))
+    return first
+
+
+def _dedupe_by_family(looks: list[_Look]) -> list[_Look]:
+    kept: list[_Look] = []
+    seen_families: set[str] = set()
+    for look in looks:
+        fams = _families(look.gem)
+        if fams & seen_families:
+            continue
+        kept.append(look)
+        seen_families.update(fams)
+    return kept
+
+
+def _measure_looks(skill: _Skill, candidates: Sequence[GemDict], base_dps: float) -> list[_Look]:
+    first = _first_look_variants(skill, candidates)
+    results = skill.measure([variant for _, variant in first])
+    threshold = base_dps * (1 + MIN_GAIN)
     looks = [
-        (gem, variant, stats)
-        for (gem, variant), stats in zip(first, skill.measure([variant for _, variant in first]))
-        if stats and _dps(stats) > base_dps * (1 + MIN_GAIN)
+        _Look(gem=gem, variant=variant, stats=stats)
+        for (gem, variant), stats in zip(first, results, strict=False)
+        if stats is not None and _dps(stats) > threshold
     ]
-    looks.sort(key=lambda look: -_dps(look[2]))
-    # The best tier of a family says enough
-    looks = [look for i, look in enumerate(looks) if not any(_families(look[0]) & _families(better[0]) for better in looks[:i])]
-    steady = [look for look in looks if not _is_conditional(look[0]) and look[0].get("tier")]
+    looks.sort(key=lambda look: -_dps(look.stats))
+    return _dedupe_by_family(looks)
 
-    def row(gem: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
-        out = {"name": gem["name"], "tier": gem.get("tier"), "dps_percent": _percent(_dps(stats), base_dps), "effects": _effects(gem)}
-        if not gem.get("tier"):
-            out["not_from_uncut_gems"] = True
-        return out
 
-    # Swaps, best first, each on top of the one before; sockets whose support is there for something else, or is
-    # worth more than PoB2 shows, are left alone
-    sockets, stats_now, swaps = dict(skill.sockets), skill.base, []
-    shortlist = [gem for gem, _, _ in steady[:SHORTLIST]]
+def _format_look_row(gem: Mapping[str, object], stats: Mapping[str, object], base_dps: float) -> dict[str, object]:
+    out: dict[str, object] = {
+        "name": _gem_name(gem),
+        "tier": gem.get("tier"),
+        "dps_percent": percent(_dps(stats), base_dps),
+        "effects": _effects(gem),
+    }
+    if not gem.get("tier"):
+        out["not_from_uncut_gems"] = True
+    return out
+
+
+def _candidate_changes(
+    ctx: _SwapContext,
+    sockets: Mapping[int, GemDict],
+    open_places: list[int],
+) -> list[tuple[int, GemDict]]:
+    return [
+        (place, gem)
+        for place in open_places
+        for gem in ctx.shortlist
+        if ctx.skill.fits(gem, place, sockets) and _gem_name(gem) != _gem_name(sockets[place])
+    ]
+
+
+def _best_single_swap(
+    ctx: _SwapContext,
+    sockets: Mapping[int, GemDict],
+    open_places: list[int],
+    stats_now: Mapping[str, object],
+) -> tuple[int, GemDict, StatsDict] | None:
+    changes = _candidate_changes(ctx, sockets, open_places)
+    kept = {place: gem for place, gem in sockets.items() if gem is not ctx.skill.sockets[place]}
+    results = ctx.skill.measure([{**kept, place: gem} for place, gem in changes])
+    best = max(zip(changes, results, strict=False), key=lambda pair: _dps(pair[1]), default=None)
+    if best is None:
+        return None
+    (place, gem), stats = best
+    if stats is None or _dps(stats) <= _dps(stats_now) * (1 + MIN_GAIN):
+        return None
+    return place, gem, stats
+
+
+def _find_swaps(
+    ctx: _SwapContext,
+    places: list[int],
+    left_in: set[int],
+) -> tuple[list[dict[str, object]], StatsDict]:
+    sockets = dict(ctx.skill.sockets)
+    stats_now = ctx.skill.base
+    swaps: list[dict[str, object]] = []
     open_places = [place for place in places if place not in left_in]
-    for _ in open_places:
-        changes = [
-            (place, gem)
-            for place in open_places
-            for gem in shortlist
-            if skill.fits(gem, place, sockets) and gem["name"] != sockets[place]["name"]
-        ]
-        kept = {place: gem for place, gem in sockets.items() if gem is not skill.sockets[place]}
-        results = skill.measure([{**kept, place: gem} for place, gem in changes])
-        best = max(zip(changes, results), key=lambda pair: _dps(pair[1]), default=None)
-        if best is None or _dps(best[1]) <= _dps(stats_now) * (1 + MIN_GAIN):
+    for _ in range(len(open_places)):
+        chosen = _best_single_swap(ctx, sockets, open_places, stats_now)
+        if chosen is None:
             break
-        (place, gem), stats = best
+        place, gem, stats = chosen
         swaps.append(
             {
-                "take_out": sockets[place]["name"],
-                "put_in": gem["name"],
+                "take_out": _gem_name(sockets[place]),
+                "put_in": _gem_name(gem),
                 "tier": gem.get("tier"),
                 "effects": _effects(gem),
-                "gain_percent": _percent(_dps(stats), _dps(stats_now)),
+                "gain_percent": percent(_dps(stats), _dps(stats_now)),
                 "after": _summary(stats),
             }
         )
         open_places.remove(place)
-        sockets[place], stats_now = gem, stats
+        sockets[place] = gem
+        stats_now = stats
+    return swaps, stats_now
 
-    out: dict[str, Any] = {
-        "skill": skill.active["name"],
+
+def _steady_looks(looks: Sequence[_Look]) -> list[_Look]:
+    return [look for look in looks if not is_conditional(look.gem) and look.gem.get("tier")]
+
+
+def _format_look_rows(looks: Sequence[_Look], base_dps: float, limit: int) -> list[dict[str, object]]:
+    return [_format_look_row(lk.gem, lk.stats, base_dps) for lk in looks[:limit]]
+
+
+def _free_socket_rows(skill: _Skill, looks: Sequence[_Look], base_dps: float) -> list[dict[str, object]]:
+    return _format_look_rows([lk for lk in _steady_looks(looks) if skill.free_place in lk.variant], base_dps, 6)
+
+
+def _special_look_rows(looks: Sequence[_Look], base_dps: float) -> list[dict[str, object]]:
+    special = [lk for lk in looks if not is_conditional(lk.gem) and not lk.gem.get("tier")]
+    return _format_look_rows(special, base_dps, 4)
+
+
+def _attach_extra_look_lists(
+    out: dict[str, object],
+    skill: _Skill,
+    looks: Sequence[_Look],
+    base_dps: float,
+) -> None:
+    if len(skill.sockets) < MAX_SOCKETS:
+        out["if_a_support_socket_is_free"] = _free_socket_rows(skill, looks, base_dps)
+    out["only_under_a_condition"] = _format_look_rows([lk for lk in looks if is_conditional(lk.gem)], base_dps, 6)
+    special = _special_look_rows(looks, base_dps)
+    if special:
+        out["not_from_uncut_gems"] = special
+
+
+def _advise(skill: _Skill, candidates: Sequence[GemDict]) -> dict[str, object]:
+    places = list(skill.sockets)
+    removed = skill.measure([{place: None} for place in places])
+    base_dps = _dps(skill.base)
+    current, left_in = _current_support_rows(skill, places, removed, base_dps, waiting=skill.waiting())
+    looks = _measure_looks(skill, candidates, base_dps)
+    shortlist = [look.gem for look in _steady_looks(looks)[:SHORTLIST]]
+    swaps, stats_now = _find_swaps(_SwapContext(skill=skill, shortlist=shortlist, base_dps=base_dps), places, left_in)
+    out: dict[str, object] = {
+        "skill": _gem_name(skill.active),
         "now": _summary(skill.base),
         "current_supports": current,
         "swaps": swaps,
     }
     if swaps:
-        out["after_all_swaps"] = {**_summary(stats_now), "dps_percent": _percent(_dps(stats_now), base_dps)}
-    if len(places) < MAX_SOCKETS:
-        out["if_a_support_socket_is_free"] = [row(gem, s) for gem, variant, s in steady if skill.free_place in variant][:6]
-    out["only_under_a_condition"] = [row(gem, s) for gem, _, s in looks if _is_conditional(gem)][:6]
-    other = [row(gem, s) for gem, _, s in looks if not _is_conditional(gem) and not gem.get("tier")][:4]
-    if other:
-        out["not_from_uncut_gems"] = other
+        out["after_all_swaps"] = {**_summary(stats_now), "dps_percent": percent(_dps(stats_now), base_dps)}
+    _attach_extra_look_lists(out, skill, looks, base_dps)
     return out
 
 
-def support_advice(build_xml: str, engine: Any, skill: str | None = None, max_tier: int | None = None) -> dict[str, Any]:
-    """Measured support swaps for one skill, or for the skills with the most damage."""
-    gems = load_gems()
-    details = engine.skill_details(build_xml) if gems else None
-    if not gems or not details:
-        return {"ok": False, "error": "not_available", "message": "Path of Building 2 could not calculate this build."}
-    actives = {g["name"]: g for g in sorted(gems, key=lambda g: not (g.get("from_item") or g.get("from_tree"))) if not g.get("support")}
-    found = []
-    for entry in details:
-        active = next((actives.get(g["name"]) for g in entry["gems"] if not g.get("support") and g.get("enabled", True)), None)
-        if entry.get("enabled") and active and not active.get("unsupportable"):
-            found.append((entry, active))
-    names = [active["name"] for _, active in found]
-    if skill:
-        wanted = skill.strip().lower()
-        chosen = [f for f in found if f[1]["name"].lower() == wanted] or [f for f in found if wanted in f[1]["name"].lower()]
-        if not chosen:
-            return {"ok": False, "error": "unknown_skill", "message": f"The build has no active skill '{skill}'.", "skills": names}
-        chosen = chosen[:1]
-    else:
-        # A skill without supports is the weapon's own attack or not in use
-        chosen = [f for f in found if any(g.get("support") for g in f[0]["gems"]) and _dps(f[0].get("stats"))]
-        chosen.sort(key=lambda f: (not f[0].get("main"), -_dps(f[0].get("stats"))))
-        chosen = chosen[:SKILLS_WITHOUT_NAME]
+def _normalize_gems(raw: Sequence[Mapping[str, object]] | None) -> list[GemDict]:
+    if not raw:
+        return []
+    return [_as_dict(gem) for gem in raw]
 
-    usable = [
-        g for g in gems
-        if g.get("support") and not any(g.get(k) for k in ("legacy", "hidden", "from_item", "from_tree", "lineage"))
-        and (max_tier is None or 0 < (g.get("tier") or 0) <= max_tier)
-    ]
-    skills, not_measured = [], []
+
+def _active_map(gems: Sequence[GemDict]) -> dict[str, GemDict]:
+    non_supports = [g for g in gems if not g.get("support")]
+    ordered = sorted(non_supports, key=lambda g: not (g.get("from_item") or g.get("from_tree")))
+    return {_gem_name(g): g for g in ordered}
+
+
+def _entry_active(entry: Mapping[str, object], actives: Mapping[str, GemDict]) -> GemDict | None:
+    if not entry.get("enabled"):
+        return None
+    for gem in _as_dict_list(entry.get("gems")):
+        if not gem.get("support") and gem.get("enabled", True):
+            active = actives.get(_gem_name(gem))
+            return active if active and not active.get("unsupportable") else None
+    return None
+
+
+def _find_build_skills(
+    details: Sequence[Mapping[str, object]],
+    gems: Sequence[GemDict],
+) -> list[tuple[dict[str, object], GemDict]]:
+    actives = _active_map(gems)
+    found: list[tuple[dict[str, object], GemDict]] = []
+    for raw_entry in details:
+        entry = _as_dict(raw_entry)
+        active = _entry_active(entry, actives)
+        if active is not None:
+            found.append((entry, active))
+    return found
+
+
+def _select_named_skill(
+    found: list[tuple[dict[str, object], GemDict]],
+    skill: str,
+    names: list[str],
+) -> tuple[list[tuple[dict[str, object], GemDict]] | None, dict[str, object] | None]:
+    wanted = skill.strip().lower()
+    exact = [f for f in found if _gem_name(f[1]).lower() == wanted]
+    chosen = exact or [f for f in found if wanted in _gem_name(f[1]).lower()]
+    if chosen:
+        return chosen[:1], None
+    return None, {
+        "ok": False,
+        "error": "unknown_skill",
+        "message": f"The build has no active skill '{skill}'.",
+        "skills": names,
+    }
+
+
+def _has_support_and_dps(pair: tuple[dict[str, object], GemDict]) -> bool:
+    entry = pair[0]
+    has_support = any(g.get("support") for g in _as_dict_list(entry.get("gems")))
+    return has_support and _dps(_as_dict(entry.get("stats"))) > 0
+
+
+def _select_skills(
+    found: list[tuple[dict[str, object], GemDict]],
+    skill: str | None,
+    names: list[str],
+) -> tuple[list[tuple[dict[str, object], GemDict]] | None, dict[str, object] | None]:
+    if skill:
+        return _select_named_skill(found, skill, names)
+    supported = [f for f in found if _has_support_and_dps(f)]
+    supported.sort(key=lambda f: (not f[0].get("main"), -_dps(_as_dict(f[0].get("stats")))))
+    return supported[:SKILLS_WITHOUT_NAME], None
+
+
+def _is_usable_support(gem: GemDict, max_tier: int | None) -> bool:
+    if not gem.get("support") or any(gem.get(flag) for flag in _EXCLUDED_SUPPORT_FLAGS):
+        return False
+    if max_tier is not None and not 0 < _as_int(gem.get("tier")) <= max_tier:
+        return False
+    return True
+
+
+def _usable_supports(gems: Sequence[GemDict], max_tier: int | None) -> list[GemDict]:
+    return [gem for gem in gems if _is_usable_support(gem, max_tier)]
+
+
+def _advise_selected(
+    chosen: Sequence[tuple[dict[str, object], GemDict]],
+    build_xml: str,
+    engine: SupportEngine,
+    gems: Sequence[GemDict],
+    *,
+    max_tier: int | None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    usable = _usable_supports(gems, max_tier)
+    skills: list[dict[str, object]] = []
+    not_measured: list[str] = []
     for entry, active in chosen:
-        if not _dps(entry.get("stats")):
-            not_measured.append(active["name"])
+        active_name = _gem_name(active)
+        if not _dps(_as_dict(entry.get("stats"))):
+            not_measured.append(active_name)
             continue
+        candidates = [g for g in usable if can_support(g, active)]
         try:
-            skills.append(_advise(_Skill(build_xml, engine, entry, active, gems), [g for g in usable if can_support(g, active)]))
+            skills.append(_advise(_Skill(build_xml, engine, entry, active, gems=gems), candidates))
         except RuntimeError:
-            not_measured.append(active["name"])
-    done = {s["skill"] for s in skills} | set(not_measured)
+            not_measured.append(active_name)
+    return skills, not_measured
+
+
+def _build_advice_result(
+    skills: list[dict[str, object]],
+    not_measured: list[str],
+    names: list[str],
+    max_tier: int | None,
+) -> dict[str, object]:
+    done = {str(s["skill"]) for s in skills} | set(not_measured)
     return {
         "ok": True,
         "source": "Path of Building 2",
@@ -255,16 +576,25 @@ def support_advice(build_xml: str, engine: Any, skill: str | None = None, max_ti
         "skills": skills,
         "not_measured": not_measured,
         "other_skills": [name for name in names if name not in done],
-        "note": (
-            "Each skill's own damage with its supports exchanged in PoB2, with the build's Config. `swaps` build on each other in this "
-            "order. `utility` supports do not change this skill's damage: they are there for something else and were left in. "
-            "`condition_off` supports wait for a condition that is off in PoB2's Config, so `dps_percent` is not what they give in play "
-            "(`dps_percent_if_met` is, while the condition holds) and they were left in: taking one out is only right when the player "
-            "never meets the condition. PoB2 does not offer the option for every skill. "
-            "`not_calculated` lists effects of a support that PoB2 cannot calculate, so its `dps_percent` leaves them out. With "
-            "`nothing_calculated` that is all it does: its worth is unknown, not low, and it was left in. "
-            "`only_under_a_condition`: PoB2 counts the condition or price in the text as always met or free, so the number is an upper "
-            "bound. A support in none of the lists fits but adds no measured damage here (or only at a distance or state the Config does "
-            "not have, like Longshot). Lineage supports were left out. How many support sockets the player has is not known."
-        ),
+        "note": _NOTE,
     }
+
+
+def support_advice(
+    build_xml: str,
+    engine: SupportEngine,
+    skill: str | None = None,
+    max_tier: int | None = None,
+) -> dict[str, object]:
+    """Measured support swaps for one skill, or for the skills with the most damage."""
+    gems = _normalize_gems(load_gems())
+    details = engine.skill_details(build_xml) if gems else None
+    if not gems or not details:
+        return {"ok": False, "error": "not_available", "message": "Path of Building 2 could not calculate this build."}
+    found = _find_build_skills(details, gems)
+    names = [_gem_name(active) for _, active in found]
+    chosen, problem = _select_skills(found, skill, names)
+    if problem is not None or chosen is None:
+        return problem or {"ok": False, "error": "unknown_skill", "skills": names}
+    skills, not_measured = _advise_selected(chosen, build_xml, engine, gems, max_tier=max_tier)
+    return _build_advice_result(skills, not_measured, names, max_tier)

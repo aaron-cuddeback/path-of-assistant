@@ -3,8 +3,31 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Required, TypedDict
 
 SECTION_SEP = "--------"
+
+
+class ParsedItem(TypedDict, total=False):
+    error: str
+    item_class: str | None
+    rarity: str | None
+    name: str | None
+    base_type: str | None
+    item_level: int | None
+    quality: int
+    sockets: int
+    empty_sockets: int
+    properties: dict[str, str | float | bool]
+    dps: Required[dict[str, float]]
+    defences: dict[str, float]
+    resistances: dict[str, int]
+    highlights: dict[str, int]
+    mods: list[str]
+    rune_mods: list[str]
+    english_text: str
+    translation_note: str
+    untranslated_lines: list[str]
 
 RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)")
 NUMBER_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
@@ -575,16 +598,21 @@ def _non_zero_resistances(res_totals: dict[str, int]) -> dict[str, int]:
     return non_zero
 
 
-def _strip_empty_sections(result: dict[str, object]) -> None:
-    for key in ("properties", "dps", "defences", "resistances", "highlights"):
-        if not result[key]:
-            result.pop(key, None)
+def _strip_empty_sections(result: ParsedItem) -> None:
+    if not result.get("properties"):
+        result.pop("properties", None)
+    if not result.get("defences"):
+        result.pop("defences", None)
+    if not result.get("resistances"):
+        result.pop("resistances", None)
+    if not result.get("highlights"):
+        result.pop("highlights", None)
 
 
 def _finalize_parsed_item(
-    result: dict[str, object],
+    result: ParsedItem,
     state: _ItemParseState,
-) -> dict[str, object]:
+) -> ParsedItem:
     if state.sockets is not None:
         result["sockets"] = state.sockets
     res_totals, highlights, rune_mods = _collect_mod_stats(state.mods)
@@ -602,15 +630,15 @@ def _finalize_parsed_item(
     return result
 
 
-def parse_single_item(raw_text: str) -> dict[str, object]:
+def parse_single_item(raw_text: str) -> ParsedItem:
     """Deterministically parse a single PoE 2 Ctrl+C item block and compute exact DPS & key stats."""
     sections = _split_item_sections(raw_text)
     if not sections:
-        return {"error": "Empty item text."}
+        return {"error": "Empty item text.", "dps": {}}
     item_class, rarity, name, base_type = _parse_header(sections[0])
     state = _ItemParseState()
     _parse_body_sections(sections[1:], state)
-    result: dict[str, object] = {
+    result: ParsedItem = {
         "item_class": item_class,
         "rarity": rarity,
         "name": name,
@@ -657,7 +685,7 @@ def _split_item_chunks(normalized: str) -> list[str]:
     return re.split(split_pattern, normalized, flags=re.IGNORECASE)
 
 
-def _parse_chunk(raw_chunk: str) -> tuple[str, dict[str, object]] | None:
+def _parse_chunk(raw_chunk: str) -> tuple[str, ParsedItem] | None:
     chunk, _typed = split_typed_text(raw_chunk)
     if not chunk or not is_poe_item_text(chunk):
         return None
@@ -665,7 +693,7 @@ def _parse_chunk(raw_chunk: str) -> tuple[str, dict[str, object]] | None:
     return None if "error" in parsed else (chunk, parsed)
 
 
-def parse_poe2_items_with_text(raw_text: str) -> list[tuple[str, dict[str, object]]]:
+def parse_poe2_items_with_text(raw_text: str) -> list[tuple[str, ParsedItem]]:
     """``(item text, parsed item)`` for each PoE 2 Ctrl+C item block pasted together."""
     normalized = raw_text.replace("\r\n", "\n").strip()
     if not normalized:
@@ -678,6 +706,6 @@ def parse_poe2_items_with_text(raw_text: str) -> list[tuple[str, dict[str, objec
     return items
 
 
-def parse_poe2_items(raw_text: str) -> list[dict[str, object]]:
+def parse_poe2_items(raw_text: str) -> list[ParsedItem]:
     """Parse one or more PoE 2 Ctrl+C item blocks pasted together."""
     return [parsed for _text, parsed in parse_poe2_items_with_text(raw_text)]
