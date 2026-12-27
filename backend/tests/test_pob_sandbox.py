@@ -126,6 +126,37 @@ def test_pob_sandbox_blocks_network_sets_nnp_rlimits_and_minimal_env(monkeypatch
     assert info["net_errno"] in (errno.ENETUNREACH, errno.EACCES, errno.EPERM)
 
 
+_LINUX_FS_PROBE_SCRIPT = (
+    "import errno, json, os, socket, sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from app.security.pob_sandbox import apply_linux_fs_isolation, verify_worker_sandbox_enforced\n"
+    "home, canary, ro_dir, rw_dir, data_dir = [Path(p) for p in sys.argv[2:7]]\n"
+    "apply_linux_fs_isolation([home], [ro_dir], [rw_dir])\n"
+    "verify_worker_sandbox_enforced(linux_fs_isolated=True)\n"
+    "ro_write_errno = 0\n"
+    "try:\n"
+    "    (ro_dir / 'write.tmp').write_text('no')\n"
+    "except OSError as exc:\n"
+    "    ro_write_errno = exc.errno\n"
+    "(rw_dir / 'ok.txt').write_text('written')\n"
+    "net_errno = 0\n"
+    "try:\n"
+    "    s = socket.socket(); s.settimeout(1); s.connect(('1.1.1.1', 80))\n"
+    "except OSError as exc:\n"
+    "    net_errno = exc.errno\n"
+    "print(json.dumps({\n"
+    "    'canary_exists': canary.exists(),\n"
+    "    'data_dir_exists': data_dir.exists(),\n"
+    "    'ro_content': (ro_dir / 'ok.txt').read_text(),\n"
+    "    'ro_write_errno': ro_write_errno,\n"
+    "    'rw_content': (rw_dir / 'ok.txt').read_text(),\n"
+    "    'net_errno': net_errno,\n"
+    "    'env': sorted(os.environ.keys()),\n"
+    "}))\n"
+)
+
+
 def test_linux_fs_isolation_masks_home_and_enforces_ro_binds():
     import shutil
 
@@ -135,65 +166,23 @@ def test_linux_fs_isolation_masks_home_and_enforces_ro_binds():
         pytest.skip("Linux mount namespace FS isolation test")
     home = Path.home().resolve()
     probe_root = home / f".poa_fs_probe_{os.getpid()}"
-    canary = probe_root / "canary.txt"
-    ro_dir = probe_root / "ro"
-    rw_dir = probe_root / "rw"
-    masked_data_dir = probe_root / "data"
-    ro_dir.mkdir(parents=True, exist_ok=True)
-    rw_dir.mkdir(parents=True, exist_ok=True)
-    masked_data_dir.mkdir(parents=True, exist_ok=True)
+    canary, ro_dir, rw_dir, masked_data_dir = (
+        probe_root / "canary.txt",
+        probe_root / "ro",
+        probe_root / "rw",
+        probe_root / "data",
+    )
+    for d in (ro_dir, rw_dir, masked_data_dir):
+        d.mkdir(parents=True, exist_ok=True)
     canary.write_text("secret", encoding="utf-8")
     (ro_dir / "ok.txt").write_text("readable", encoding="utf-8")
-    probe = (
-        "import errno, json, os, socket, sys\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "from app.security.pob_sandbox import apply_linux_fs_isolation, verify_worker_sandbox_enforced\n"
-        "home, canary, ro_dir, rw_dir, data_dir = [Path(p) for p in sys.argv[2:7]]\n"
-        "apply_linux_fs_isolation([home], [ro_dir], [rw_dir])\n"
-        "verify_worker_sandbox_enforced(linux_fs_isolated=True)\n"
-        "ro_write_errno = 0\n"
-        "try:\n"
-        "    (ro_dir / 'write.tmp').write_text('no')\n"
-        "except OSError as exc:\n"
-        "    ro_write_errno = exc.errno\n"
-        "(rw_dir / 'ok.txt').write_text('written')\n"
-        "net_errno = 0\n"
-        "try:\n"
-        "    s = socket.socket(); s.settimeout(1); s.connect(('1.1.1.1', 80))\n"
-        "except OSError as exc:\n"
-        "    net_errno = exc.errno\n"
-        "print(json.dumps({\n"
-        "    'canary_exists': canary.exists(),\n"
-        "    'data_dir_exists': data_dir.exists(),\n"
-        "    'ro_content': (ro_dir / 'ok.txt').read_text(),\n"
-        "    'ro_write_errno': ro_write_errno,\n"
-        "    'rw_content': (rw_dir / 'ok.txt').read_text(),\n"
-        "    'net_errno': net_errno,\n"
-        "    'env': sorted(os.environ.keys()),\n"
-        "}))\n"
-    )
     try:
         spec = pob_sandbox.sandbox_spawn_spec(
             sys.executable,
-            [
-                "-c",
-                probe,
-                str(REPO / "backend"),
-                str(home),
-                str(canary),
-                str(ro_dir),
-                str(rw_dir),
-                str(masked_data_dir),
-            ],
+            ["-c", _LINUX_FS_PROBE_SCRIPT, str(REPO / "backend"), str(home), str(canary), str(ro_dir), str(rw_dir), str(masked_data_dir)],
         )
         proc = subprocess.run(
-            spec.cmd,
-            env=spec.env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            preexec_fn=spec.preexec_fn,
+            spec.cmd, env=spec.env, capture_output=True, text=True, timeout=15, preexec_fn=spec.preexec_fn
         )
         if proc.returncode != 0 and "Operation not permitted" in proc.stderr and _apparmor_blocks_userns():
             pytest.skip("Ubuntu AppArmor restricts unprivileged userns on this host")
@@ -330,6 +319,18 @@ end
         symlink_path.unlink(missing_ok=True)
 
 
+def _relative_files(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob("*")}
+
+
+def _assert_linux_worker_env(pid: int) -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    raw_env = Path(f"/proc/{pid}/environ").read_bytes()
+    env_keys = sorted(item.split(b"=", 1)[0].decode("utf-8") for item in raw_env.split(b"\x00") if item)
+    assert env_keys == ["LANG", "PATH"], f"Unexpected PoB2 worker env keys: {env_keys}"
+
+
 @pytest.mark.real_pob2
 def test_sandboxed_pob_engine_dps_parity_env_and_poa_equip_no_disk_writes(monkeypatch):
     pob_dir, luajit_lib = _pob_env()
@@ -342,17 +343,15 @@ def test_sandboxed_pob_engine_dps_parity_env_and_poa_equip_no_disk_writes(monkey
 
     baseline = json.loads((GOLDEN / "pob2_real_baseline.json").read_text(encoding="utf-8"))
     sample_xml = (GOLDEN / "pob2_sample_build.xml").read_text(encoding="utf-8")
-    before_files = set(p.relative_to(pob_dir).as_posix() for p in pob_dir.rglob("*"))
+    before_files = _relative_files(pob_dir)
 
     engine = PobEngine()
     try:
         cmp_res = engine.compare_item(sample_xml, SAMPLE_RING)
-        assert cmp_res is not None and cmp_res.get("ok") is True, engine.last_error
+        assert cmp_res is not None, engine.last_error
+        assert cmp_res.get("ok") is True, engine.last_error
         assert engine._proc is not None
-        if sys.platform.startswith("linux"):
-            raw_env = Path(f"/proc/{engine._proc.pid}/environ").read_bytes()
-            env_keys = sorted(item.split(b"=", 1)[0].decode("utf-8") for item in raw_env.split(b"\x00") if item)
-            assert env_keys == ["LANG", "PATH"], f"Unexpected PoB2 worker env keys: {env_keys}"
+        _assert_linux_worker_env(engine._proc.pid)
 
         base = cmp_res["base"]
         assert base["CombinedDPS"] == baseline["CombinedDPS"]
@@ -361,15 +360,16 @@ def test_sandboxed_pob_engine_dps_parity_env_and_poa_equip_no_disk_writes(monkey
 
         user_dir = engine._user_dir
         assert user_dir is not None
-        before_user = set(p.name for p in user_dir.iterdir())
+        before_user = {p.name for p in user_dir.iterdir()}
 
         eq_res = engine.equip_item(sample_xml, SAMPLE_RING, "Ring 1")
-        assert eq_res is not None and eq_res.get("ok") is True, engine.last_error
-        assert eq_res.get("xml") and "<PathOfBuilding2>" in eq_res["xml"]
+        assert eq_res is not None, engine.last_error
+        assert eq_res.get("ok") is True, engine.last_error
+        assert "<PathOfBuilding2>" in (eq_res.get("xml") or "")
         assert eq_res["stats"]["Life"] >= base["Life"]
 
-        after_user = set(p.name for p in user_dir.iterdir())
-        after_files = set(p.relative_to(pob_dir).as_posix() for p in pob_dir.rglob("*"))
+        after_user = {p.name for p in user_dir.iterdir()}
+        after_files = _relative_files(pob_dir)
         assert after_user == before_user, f"poa_equip wrote files to user_dir: {after_user - before_user}"
         assert after_files == before_files, f"poa_equip wrote files to install_dir: {after_files - before_files}"
     finally:

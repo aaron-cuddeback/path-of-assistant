@@ -357,7 +357,7 @@ def test_sync_local_with_a_different_character_opens_a_new_session(env, monkeypa
     assert session_a_after["loaded_build"] == build_a_before
 
 
-def _save_in_pob2(env, monkeypatch, name: str, weapon: str, character: str = "") -> None:
+def _save_in_pob2(env, monkeypatch, name: str, weapon: str, *, character: str = "") -> None:
     """Make ``name``.xml the latest local PoB2 save, optionally imported from ``character``."""
     xml = _build_xml({"Weapon 1": weapon})
     if character:
@@ -660,7 +660,7 @@ def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, 
     assert [it["name"] for it in state["build"]["swap_items"]] == ["Storm Song"]
 
 
-@pytest.mark.parametrize(("mine", "before", "after", "expected"), [
+@pytest.mark.parametrize("notes_case", [
     ("My goals", "", "", "My goals"),
     ("My goals", "PoB notes", "New PoB notes", "My goals"),
     ("", "", "PoB notes", "PoB notes"),
@@ -669,7 +669,9 @@ def test_a_weapon_is_compared_with_and_equipped_into_the_active_weapon_set(env, 
     ("PoB notes", "PoB notes", "", ""),
 ])
 @pytest.mark.parametrize("session_is_open", [True, False])
-def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, mine, before, after, expected, session_is_open):
+def test_sync_local_keeps_the_notes_the_player_wrote(env, monkeypatch, notes_case, session_is_open):
+    mine, before, after, expected = notes_case
+
     def save(notes: str) -> None:
         _save_in_pob2(env, monkeypatch, "Noted", "Saved Bow")
         path = env.tmp / "Noted.xml"

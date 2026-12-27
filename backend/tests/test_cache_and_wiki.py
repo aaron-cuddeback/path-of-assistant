@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ctypes
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -312,7 +311,7 @@ def test_overlay_state_prefs_queue_overflow_and_config(tmp_path: Path) -> None:
     hub.poll_client_log()
 
 
-def test_session_store_guides_squire_cli_usage_and_memory(tmp_path: Path) -> None:
+def test_session_store_cli_usage_guides_and_squire_gear(tmp_path: Path) -> None:
     assert _load_build('{"x": Infinity}') == {"x": None}
     assert _load_build("{broken") is None
     long_title = _title_from_text("How should I scale my Lightning Arrow Deadeye into tier fifteen maps right now?")
@@ -339,6 +338,12 @@ def test_session_store_guides_squire_cli_usage_and_memory(tmp_path: Path) -> Non
     assert store.get_squire_gear(s2) == {"helmet": {"name": "Crown"}}
     store.set_squire_gear(s1, None)
     assert store.get_squire_gear(s1) == {}
+
+
+def test_session_store_agy_messages_and_auto_memory(tmp_path: Path) -> None:
+    store = SessionStore(db_path=tmp_path / "memory_sessions.db")
+    s1 = store.create_session(env_key="env-deadeye", env_title="Deadeye", loaded_build={"title": "LA"})
+    s2 = store.create_session(env_key="env-deadeye", env_title="Deadeye")
 
     store.set_agy_state(s1["id"], "conv-1", "hash-1")
     assert store.get_session(s1["id"])["agy_conversation_id"] == "conv-1"
@@ -415,8 +420,8 @@ def test_pob_sandbox_linux_mounts_and_windows_job_unit_paths(
     mount_calls: list[tuple[object, ...]] = []
 
     class _FakeLibc:
-        def mount(self, src: object, dst: object, fstype: object, flags: int, data: object) -> int:
-            mount_calls.append((src, dst, fstype, flags, data))
+        def mount(self, *args: object) -> int:
+            mount_calls.append(args)
             return 0
 
         def umount2(self, dst: object, flags: int) -> int:
@@ -446,7 +451,7 @@ def test_pob_sandbox_windows_job_helpers_with_mock_kernel32(monkeypatch: pytest.
             return self._fn(*args)
 
     def _first_thread(_snap: object, entry_ptr: object) -> int:
-        entry = ctypes.cast(entry_ptr, ctypes.POINTER(sandbox_mod._ThreadEntry32)).contents
+        entry = entry_ptr._obj
         entry.th32OwnerProcessID = 4242
         entry.th32ThreadID = 77
         return 1
@@ -527,7 +532,7 @@ def test_equip_compared_http_and_url_error_branches(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(urllib.request, "urlopen", _raise_url_err)
     unreachable = equip_mod.equip_last_compared("sid-1", api_base="http://127.0.0.1:9123")
-    assert unreachable["error"] == "app_not_running"
+    assert unreachable["error"] == "backend_unreachable"
 
 
 def test_worker_luajit_wrapper_and_macos_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -621,7 +626,9 @@ def test_pob_sandbox_cross_platform_specs_and_fail_closed_paths(
     win_spec = sandbox_mod.sandbox_spawn_spec("python.exe", ["worker.py"])
     assert win_spec.creationflags != 0
 
-    # Windows Job Object fail-closed rollback when AssignProcessToJobObject fails
+
+def test_pob_sandbox_windows_job_assign_failure_closes_handles(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "win32")
     closed: list[object] = []
 
     class _Fn:
@@ -639,6 +646,11 @@ def test_pob_sandbox_cross_platform_specs_and_fail_closed_paths(
         OpenProcess=_Fn(lambda *_a: 400),
         AssignProcessToJobObject=_Fn(lambda *_a: 0),
         CloseHandle=_Fn(lambda h: closed.append(h) or 1),
+        CreateToolhelp32Snapshot=_Fn(lambda *_a: 0),
+        Thread32First=_Fn(lambda *_a: 0),
+        Thread32Next=_Fn(lambda *_a: 0),
+        OpenThread=_Fn(lambda *_a: 0),
+        ResumeThread=_Fn(lambda *_a: 0),
     )
     monkeypatch.setattr(sandbox_mod.ctypes, "windll", SimpleNamespace(kernel32=k32_fail), raising=False)
     terminated: list[bool] = []

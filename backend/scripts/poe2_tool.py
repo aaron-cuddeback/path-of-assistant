@@ -371,18 +371,27 @@ def _cmd_tree_nearby(args: argparse.Namespace) -> object:
     return {"error": 'Give --allocated "id,id,..." (the character\'s allocated node ids) or --anchor <Class>.'}
 
 
+_EXCLUDED_TRADE_ARGS = frozenset({"cmd", "build_id", "slot", "stats", "corrupted"})
+
+
+def _normalize_trade_arg(val: object) -> object:
+    return int(val) if isinstance(val, float) and val.is_integer() else val
+
+
+def _is_included_trade_arg(key: str, val: object) -> bool:
+    return key not in _EXCLUDED_TRADE_ARGS and val is not None and val != []
+
+
 def _build_trade_spec_from_args(args: argparse.Namespace) -> dict[str, object]:
-    excluded = {"cmd", "build_id", "slot", "stats", "corrupted"}
-    spec: dict[str, object] = {}
-    for key, val in vars(args).items():
-        if key in excluded or val is None or val == []:
-            continue
-        spec[key] = int(val) if isinstance(val, float) and val.is_integer() else val
+    spec: dict[str, object] = {
+        key: _normalize_trade_arg(val)
+        for key, val in vars(args).items()
+        if _is_included_trade_arg(key, val)
+    }
     if args.corrupted:
         spec["corrupted"] = args.corrupted == "yes"
-    stats = [split_stat_type(raw) for raw in args.stats]
-    if stats:
-        spec["stats"] = stats
+    if args.stats:
+        spec["stats"] = [split_stat_type(raw) for raw in args.stats]
     return spec
 
 

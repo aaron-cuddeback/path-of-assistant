@@ -66,7 +66,7 @@ def test_parses_bow_dps_deterministically():
     assert "rune_mods" not in bow
 
 
-def test_parses_rune_sockets_and_rune_mods_en_and_tr():
+def test_parses_rune_sockets_and_rune_mods_en():
     from app.agent import _swap_for_prompt
 
     en_item = """Item Class: Body Armours
@@ -114,6 +114,8 @@ Item Level: 55
         "rune_mods": ["+12% to Fire Resistance", "+12% to Fire Resistance"],
     }
 
+
+def test_parses_rune_sockets_and_rune_mods_tr():
     tr_item = """Eşya Sınıfı: Yaylar
 Nadirlik: Nadir
 Fırtına Yayı

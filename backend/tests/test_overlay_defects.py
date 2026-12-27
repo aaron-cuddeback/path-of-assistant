@@ -9,9 +9,23 @@ import pytest
 import app.main as main_mod
 from app.item_compare import compare_item_against_build
 from app.pob_engine import pob_safe_item_text
-from tests.test_item_parser import ARMOUR_ADVANCED, ARMOUR_PLAIN, RING_ADVANCED, RING_PLAIN, SPEAR_ADVANCED, SPEAR_PLAIN
+from tests.test_item_parser import (
+    ARMOUR_ADVANCED,
+    ARMOUR_PLAIN,
+    RING_ADVANCED,
+    RING_PLAIN,
+    SPEAR_ADVANCED,
+    SPEAR_PLAIN,
+)
 from tests.test_overlay import SAMPLE_BOW_NEW, SAMPLE_RING_NEW, _mock_loaded_build
-from tests.test_overlay_equip import _build_of, _compare, _equip, _items, _tool, build_overlay_test_env
+from tests.test_overlay_equip import (
+    _build_of,
+    _compare,
+    _equip,
+    _items,
+    _tool,
+    build_overlay_test_env,
+)
 
 
 @pytest.fixture(name="env")

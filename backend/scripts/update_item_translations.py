@@ -158,15 +158,17 @@ def _read_description_blocks(lines: list[str], start: int) -> tuple[dict[str, li
         line = lines[idx].strip()
         if not line:
             idx += 1
-        elif line.startswith("lang "):
+            continue
+        if line.startswith("lang "):
             lang = line[5:].strip().strip('"')
             idx += 1
-        elif line.isdigit():
+            continue
+        if line.isdigit():
             count = int(line)
             blocks[lang] = _read_quoted_texts(lines, idx, count)
             idx += count + 1
-        else:
-            break
+            continue
+        break
     return blocks, idx
 
 

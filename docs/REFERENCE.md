@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `332`.
+Total tracked files `334`.
 
 | Area | Files |
 | --- | ---: |
@@ -14,7 +14,7 @@ Total tracked files `332`.
 | `.github` | 11 |
 | `.quarantine` | 4 |
 | `assets` | 6 |
-| `backend` | 134 |
+| `backend` | 136 |
 | `docs` | 26 |
 | `formal` | 4 |
 | `frontend` | 78 |
@@ -71,9 +71,9 @@ Total tracked files `332`.
 | `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:55`, `frontend/src/components/MobalyticsPanel.tsx:117`, `frontend/src/lib/messages.ts:742` |
 | `pastebin.com` | link-or-metadata | `backend/app/pob_parser.py:120` |
 | `pobb.in` | link-or-metadata | `backend/app/pob_parser.py:115` |
-| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:30`, `backend/app/tools/wiki.py:17` |
+| `poe2wiki.net` | active-api | `backend/app/pob_parser.py:30`, `backend/app/tools/wiki.py:18` |
 | `www.pathofexile.com` | link-or-metadata | `backend/app/build_guide.py:4`, `backend/app/tools/trade.py:43`, `frontend/src/lib/api.ts:1061` |
-| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1888`, `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:14`, `backend/app/tools/wiki.py:15` |
+| `www.poe2wiki.net` | active-api | `backend/app/agent.py:1888`, `backend/app/pob_parser.py:28`, `backend/app/tools/wiki.py:15`, `backend/app/tools/wiki.py:16` |
 
 ## Release archive exclusions and protected paths
 

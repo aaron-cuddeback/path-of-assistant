@@ -125,11 +125,10 @@ def test_mcp_tree_path_accepts_the_allocated_set():
     assert mcp_server.poe2_tree_path(start="Ranger", targets=[target])["total_passive_points"] > 0
 
 
-def test_allocated_path_and_nearby_resolve_class_variants_across_engine_cli_and_mcp(monkeypatch, capsys):
+def test_allocated_path_and_nearby_resolve_class_variants_in_engine():
     tree = get_passive_tree()
     shadow_start = tree.class_start_ids["shadow"]
 
-    # Engine: plan_from_allocated and find_nearby_unallocated with class_name / ascendancy
     plan = tree.plan_from_allocated([shadow_start], ["Weak Points"], class_name="Shadow")
     assert "error" not in plan
     assert plan["path"][-1]["name"] == "Weak Points"
@@ -137,7 +136,6 @@ def test_allocated_path_and_nearby_resolve_class_variants_across_engine_cli_and_
 
     plan_asc = tree.plan_from_allocated([shadow_start], ["Weak Points"], ascendancy="Assassin")
     assert plan_asc["new_points"] == plan["new_points"]
-
     assert "error" in tree.plan_from_allocated([shadow_start], ["Weak Points"], class_name="Monk")
 
     nearby = tree.find_nearby_unallocated(
@@ -149,7 +147,12 @@ def test_allocated_path_and_nearby_resolve_class_variants_across_engine_cli_and_
     )
     assert not any(n["name"] == "Weak Points" for n in nearby_monk["nearby_nodes"])
 
-    # CLI: --class / --ascendancy with --allocated
+
+def test_allocated_path_and_nearby_resolve_class_variants_in_cli_and_mcp(monkeypatch, capsys):
+    tree = get_passive_tree()
+    shadow_start = tree.class_start_ids["shadow"]
+    expected_points = tree.plan_from_allocated([shadow_start], ["Weak Points"], class_name="Shadow")["new_points"]
+
     cli_path = _run_cli(
         monkeypatch,
         capsys,
@@ -162,7 +165,7 @@ def test_allocated_path_and_nearby_resolve_class_variants_across_engine_cli_and_
         "Shadow",
     )
     assert cli_path["path"][-1]["name"] == "Weak Points"
-    assert cli_path["new_points"] == plan["new_points"]
+    assert cli_path["new_points"] == expected_points
 
     cli_nearby = _run_cli(
         monkeypatch,
@@ -179,10 +182,9 @@ def test_allocated_path_and_nearby_resolve_class_variants_across_engine_cli_and_
     )
     assert any(n["name"] == "Weak Points" for n in cli_nearby["nearby_nodes"])
 
-    # MCP: class_name / ascendancy with allocated
     mcp_path = mcp_server.poe2_tree_path(targets=["Weak Points"], allocated=[shadow_start], class_name="Shadow")
     assert mcp_path["path"][-1]["name"] == "Weak Points"
-    assert mcp_path["new_points"] == plan["new_points"]
+    assert mcp_path["new_points"] == expected_points
 
     mcp_nearby = mcp_server.poe2_tree_nearby(
         allocated=[shadow_start], max_distance=8, stat_filter="Impale", ascendancy="Assassin"

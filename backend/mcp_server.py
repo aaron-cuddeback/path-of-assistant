@@ -27,6 +27,8 @@ import httpx
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from app.item_parser import parse_poe2_items
 from app.mobalytics_parser import MobalyticsBlockedError, fetch_and_parse_mobalytics_build
 from app.passive_respec import MAX_POINTS
@@ -100,19 +102,25 @@ _LOCAL_WRITE = ToolAnnotations(
 )
 
 
+_FAILURE_CODES: tuple[tuple[type[BaseException] | tuple[type[BaseException], ...], str], ...] = (
+    (ValueError, "invalid_input"),
+    (MobalyticsBlockedError, "upstream_blocked"),
+    (httpx.HTTPStatusError, "upstream_http_error"),
+    ((httpx.HTTPError, OSError), "network_error"),
+)
+
+
+def _failure_code(exc: Exception) -> str:
+    for exc_type, code in _FAILURE_CODES:
+        if isinstance(exc, exc_type):
+            return code
+    return "tool_failed"
+
+
 def _failure(tool: str, exc: Exception) -> dict[str, object]:
     """A failed tool call as a result the client can read: MCP clients show only a bare
     'Error executing tool ...' for a raised exception, without its reason."""
-    if isinstance(exc, ValueError):
-        code = "invalid_input"
-    elif isinstance(exc, MobalyticsBlockedError):
-        code = "upstream_blocked"
-    elif isinstance(exc, httpx.HTTPStatusError):
-        code = "upstream_http_error"
-    elif isinstance(exc, (httpx.HTTPError, OSError)):
-        code = "network_error"
-    else:
-        code = "tool_failed"
+    code = _failure_code(exc)
     reason = str(exc).strip() or type(exc).__name__
     logging.getLogger(__name__).warning("%s failed: %s", tool, reason)
     out: dict[str, object] = {"error": code, "message": reason, "tool": tool}
@@ -975,106 +983,176 @@ _TRADE_PRICE_DESCRIPTION = (
 _TradeRunner = Callable[[dict[str, object]], Awaitable[dict[str, object]]]
 
 
-def _trade_tool(
-    name: str,
-    title: str,
-    description: str,
-    runner: _TradeRunner,
-    *,
-    weighted: bool = False,
-) -> Callable[..., Awaitable[dict[str, object]]]:
-    """Register one trade tool. Both take the same filters, so the signature is written once.
+_TradeCategory = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Item category, e.g. 'Two-Handed Sword', 'One-Handed Sword', 'bow', 'ring', 'amulet', 'boots', "
+            "'Body Armour', 'charm', 'jewel', or a trade id like 'weapon.twosword'."
+        )
+    ),
+]
+_TradeRarity = Annotated[
+    Literal["normal", "magic", "rare", "unique", "nonunique"] | None,
+    Field(description="Item rarity filter. Set automatically to 'unique' when `item_name` is a unique."),
+]
+_TradeItemName = Annotated[
+    str | None,
+    Field(description="Unique item name (e.g. 'Greentusk', 'Hiltless') or exact base type (e.g. 'Arced Blade')."),
+]
+_TradeBaseType = Annotated[
+    str | None,
+    Field(
+        description="Base type, also used to pick the base of a unique that exists on several bases (e.g. 'Runeforged Arced Blade')."
+    ),
+]
+_TradeStats = Annotated[
+    list[TradeStat] | None,
+    Field(
+        description=(
+            "Modifier filters (all must match, unless `min_matches` is given). Use exact mod text; see "
+            "`stat_candidates` in the result when one is left out."
+        )
+    ),
+]
+_TradeMinMatches = Annotated[
+    int | None,
+    Field(
+        ge=1,
+        description="At least this many of `stats` must match instead of all. For an upgrade with 4 wanted mods use 3: few items have all.",
+    ),
+]
+_TradeMinPdps = Annotated[float | None, Field(description="Minimum physical DPS (weapons).")]
+_TradeMaxPdps = Annotated[float | None, Field(description="Maximum physical DPS (weapons).")]
+_TradeMinEdps = Annotated[float | None, Field(description="Minimum elemental DPS (weapons).")]
+_TradeMaxEdps = Annotated[float | None, Field(description="Maximum elemental DPS (weapons).")]
+_TradeMinDps = Annotated[float | None, Field(description="Minimum total DPS (weapons).")]
+_TradeMaxDps = Annotated[float | None, Field(description="Maximum total DPS (weapons).")]
+_TradeMinAps = Annotated[float | None, Field(description="Minimum attacks per second.")]
+_TradeMaxAps = Annotated[float | None, Field(description="Maximum attacks per second.")]
+_TradeMinCrit = Annotated[float | None, Field(description="Minimum critical hit chance of the weapon, in percent (e.g. 7).")]
+_TradeMaxCrit = Annotated[float | None, Field(description="Maximum critical hit chance of the weapon, in percent.")]
+_TradeMinArmour = Annotated[float | None, Field(description="Minimum armour.")]
+_TradeMaxArmour = Annotated[float | None, Field(description="Maximum armour.")]
+_TradeMinEvasion = Annotated[float | None, Field(description="Minimum evasion.")]
+_TradeMaxEvasion = Annotated[float | None, Field(description="Maximum evasion.")]
+_TradeMinEs = Annotated[float | None, Field(description="Minimum energy shield.")]
+_TradeMaxEs = Annotated[float | None, Field(description="Maximum energy shield.")]
+_TradeMinBlock = Annotated[float | None, Field(description="Minimum block chance of the shield, in percent.")]
+_TradeMaxBlock = Annotated[float | None, Field(description="Maximum block chance of the shield, in percent.")]
+_TradeMinSpirit = Annotated[float | None, Field(description="Minimum spirit.")]
+_TradeMaxSpirit = Annotated[float | None, Field(description="Maximum spirit.")]
+_TradeMinRuneSockets = Annotated[float | None, Field(description="Minimum number of rune sockets.")]
+_TradeMaxRuneSockets = Annotated[float | None, Field(description="Maximum number of rune sockets.")]
+_TradeMaxLevel = Annotated[
+    int | None,
+    Field(description="Maximum required character level (use the player's level to only show equippable items)."),
+]
+_TradeMinItemLevel = Annotated[int | None, Field(description="Minimum item level.")]
+_TradeCorrupted = Annotated[bool | None, Field(description="True = only corrupted, False = exclude corrupted, omit = any.")]
+_TradeMaxPrice = Annotated[float | None, Field(ge=0, description="Maximum buyout price, in `price_currency` (not negative).")]
+_TradePriceCurrency = Annotated[
+    str | None,
+    Field(description="Currency for `max_price`: exalted (default), divine, chaos, regal, alch, vaal, annul, mirror, exalted_divine."),
+]
+_TradeStatus = Annotated[
+    Literal["available", "securable", "onlineleague", "online", "any"] | None,
+    Field(description="'available' (default) = instant buyout + in person; 'securable' = instant buyout only."),
+]
+_TradeLeague = Annotated[
+    str | None,
+    Field(
+        description="Trade league id, e.g. 'Conquerors of Wraeclast' or 'Standard' (case does not matter). Default: the current softcore league."
+    ),
+]
+_TradeBuild = Annotated[
+    str | None,
+    Field(description="With `slot`: the `pob_xml_path` an import tool returned, or just its 40-character file name."),
+]
+_TradeSlot = Annotated[
+    str | None,
+    Field(description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'."),
+]
 
-    Only a ``weighted`` tool offers ``build`` and ``slot``.
-    """
+
+def _build_trade_tool_spec(given: dict[str, object]) -> dict[str, object]:
+    spec: dict[str, object] = {key: given[key] for key in _TRADE_SPEC_KEYS if given.get(key) is not None}
+    raw_stats = given.get("stats")
+    if isinstance(raw_stats, list) and raw_stats:
+        spec["stats"] = [s.model_dump(exclude_none=True) if isinstance(s, TradeStat) else s for s in raw_stats]
+    return spec
+
+
+def _non_empty_str(val: object) -> str | None:
+    return val if isinstance(val, str) and val else None
+
+
+async def _execute_trade_tool(given: dict[str, object], runner: _TradeRunner) -> dict[str, object]:
+    spec = _build_trade_tool_spec(given)
+    build = _non_empty_str(given.get("build"))
+    slot = _non_empty_str(given.get("slot"))
+    if not build and not slot:
+        return await runner(spec)
+    if not build or not slot:
+        return {"error": "invalid_input", "message": "A PoB2-weighted link needs both `build` and `slot`."}
+    return await build_trade_link(_build_id(build), slot, spec, runner)
+
+
+def _trim_unweighted_signature(tool: Callable[..., Awaitable[dict[str, object]]]) -> None:
+    signature = inspect.signature(tool, eval_str=True)
+    kept = [p for key, p in signature.parameters.items() if key not in ("build", "slot")]
+    tool.__signature__ = signature.replace(parameters=kept)
+
+
+def _trade_tool(
+    name: str, title: str, description: str, runner: _TradeRunner, *, weighted: bool = False,
+) -> Callable[..., Awaitable[dict[str, object]]]:
+    """Register one trade tool; only a ``weighted`` tool exposes ``build`` and ``slot``."""
 
     async def tool(
-        category: Annotated[
-            str | None,
-            Field(description="Item category, e.g. 'Two-Handed Sword', 'One-Handed Sword', 'bow', 'ring', 'amulet', 'boots', 'Body Armour', 'charm', 'jewel', or a trade id like 'weapon.twosword'."),
-        ] = None,
-        rarity: Annotated[
-            Literal["normal", "magic", "rare", "unique", "nonunique"] | None,
-            Field(description="Item rarity filter. Set automatically to 'unique' when `item_name` is a unique."),
-        ] = None,
-        item_name: Annotated[
-            str | None,
-            Field(description="Unique item name (e.g. 'Greentusk', 'Hiltless') or exact base type (e.g. 'Arced Blade')."),
-        ] = None,
-        base_type: Annotated[
-            str | None,
-            Field(description="Base type, also used to pick the base of a unique that exists on several bases (e.g. 'Runeforged Arced Blade')."),
-        ] = None,
-        stats: Annotated[
-            list[TradeStat] | None,
-            Field(description="Modifier filters (all must match, unless `min_matches` is given). Use exact mod text; see `stat_candidates` in the result when one is left out."),
-        ] = None,
-        min_matches: Annotated[
-            int | None,
-            Field(ge=1, description="At least this many of `stats` must match instead of all. For an upgrade with 4 wanted mods use 3: few items have all."),
-        ] = None,
-        min_pdps: Annotated[float | None, Field(description="Minimum physical DPS (weapons).")] = None,
-        max_pdps: Annotated[float | None, Field(description="Maximum physical DPS (weapons).")] = None,
-        min_edps: Annotated[float | None, Field(description="Minimum elemental DPS (weapons).")] = None,
-        max_edps: Annotated[float | None, Field(description="Maximum elemental DPS (weapons).")] = None,
-        min_dps: Annotated[float | None, Field(description="Minimum total DPS (weapons).")] = None,
-        max_dps: Annotated[float | None, Field(description="Maximum total DPS (weapons).")] = None,
-        min_aps: Annotated[float | None, Field(description="Minimum attacks per second.")] = None,
-        max_aps: Annotated[float | None, Field(description="Maximum attacks per second.")] = None,
-        min_crit: Annotated[float | None, Field(description="Minimum critical hit chance of the weapon, in percent (e.g. 7).")] = None,
-        max_crit: Annotated[float | None, Field(description="Maximum critical hit chance of the weapon, in percent.")] = None,
-        min_armour: Annotated[float | None, Field(description="Minimum armour.")] = None,
-        max_armour: Annotated[float | None, Field(description="Maximum armour.")] = None,
-        min_evasion: Annotated[float | None, Field(description="Minimum evasion.")] = None,
-        max_evasion: Annotated[float | None, Field(description="Maximum evasion.")] = None,
-        min_energy_shield: Annotated[float | None, Field(description="Minimum energy shield.")] = None,
-        max_energy_shield: Annotated[float | None, Field(description="Maximum energy shield.")] = None,
-        min_block: Annotated[float | None, Field(description="Minimum block chance of the shield, in percent.")] = None,
-        max_block: Annotated[float | None, Field(description="Maximum block chance of the shield, in percent.")] = None,
-        min_spirit: Annotated[float | None, Field(description="Minimum spirit.")] = None,
-        max_spirit: Annotated[float | None, Field(description="Maximum spirit.")] = None,
-        min_rune_sockets: Annotated[float | None, Field(description="Minimum number of rune sockets.")] = None,
-        max_rune_sockets: Annotated[float | None, Field(description="Maximum number of rune sockets.")] = None,
-        max_level: Annotated[int | None, Field(description="Maximum required character level (use the player's level to only show equippable items).")] = None,
-        min_item_level: Annotated[int | None, Field(description="Minimum item level.")] = None,
-        corrupted: Annotated[bool | None, Field(description="True = only corrupted, False = exclude corrupted, omit = any.")] = None,
-        max_price: Annotated[float | None, Field(ge=0, description="Maximum buyout price, in `price_currency` (not negative).")] = None,
-        price_currency: Annotated[
-            str | None,
-            Field(description="Currency for `max_price`: exalted (default), divine, chaos, regal, alch, vaal, annul, mirror, exalted_divine."),
-        ] = None,
-        status: Annotated[
-            Literal["available", "securable", "onlineleague", "online", "any"] | None,
-            Field(description="'available' (default) = instant buyout + in person; 'securable' = instant buyout only."),
-        ] = None,
-        league: Annotated[
-            str | None,
-            Field(description="Trade league id, e.g. 'Conquerors of Wraeclast' or 'Standard' (case does not matter). Default: the current softcore league."),
-        ] = None,
-        build: Annotated[
-            str | None,
-            Field(description="With `slot`: the `pob_xml_path` an import tool returned, or just its 40-character file name."),
-        ] = None,
-        slot: Annotated[
-            str | None,
-            Field(description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'."),
-        ] = None,
+        category: _TradeCategory = None,
+        rarity: _TradeRarity = None,
+        item_name: _TradeItemName = None,
+        base_type: _TradeBaseType = None,
+        stats: _TradeStats = None,
+        min_matches: _TradeMinMatches = None,
+        min_pdps: _TradeMinPdps = None,
+        max_pdps: _TradeMaxPdps = None,
+        min_edps: _TradeMinEdps = None,
+        max_edps: _TradeMaxEdps = None,
+        min_dps: _TradeMinDps = None,
+        max_dps: _TradeMaxDps = None,
+        min_aps: _TradeMinAps = None,
+        max_aps: _TradeMaxAps = None,
+        min_crit: _TradeMinCrit = None,
+        max_crit: _TradeMaxCrit = None,
+        min_armour: _TradeMinArmour = None,
+        max_armour: _TradeMaxArmour = None,
+        min_evasion: _TradeMinEvasion = None,
+        max_evasion: _TradeMaxEvasion = None,
+        min_energy_shield: _TradeMinEs = None,
+        max_energy_shield: _TradeMaxEs = None,
+        min_block: _TradeMinBlock = None,
+        max_block: _TradeMaxBlock = None,
+        min_spirit: _TradeMinSpirit = None,
+        max_spirit: _TradeMaxSpirit = None,
+        min_rune_sockets: _TradeMinRuneSockets = None,
+        max_rune_sockets: _TradeMaxRuneSockets = None,
+        max_level: _TradeMaxLevel = None,
+        min_item_level: _TradeMinItemLevel = None,
+        corrupted: _TradeCorrupted = None,
+        max_price: _TradeMaxPrice = None,
+        price_currency: _TradePriceCurrency = None,
+        status: _TradeStatus = None,
+        league: _TradeLeague = None,
+        build: _TradeBuild = None,
+        slot: _TradeSlot = None,
     ) -> dict[str, object]:
-        given = dict(locals())
-        spec: dict[str, object] = {key: given[key] for key in _TRADE_SPEC_KEYS if given.get(key) is not None}
-        if stats:
-            spec["stats"] = [s.model_dump(exclude_none=True) if isinstance(s, TradeStat) else s for s in stats]
-        if build or slot:
-            if not (build and slot):
-                return {"error": "invalid_input", "message": "A PoB2-weighted link needs both `build` and `slot`."}
-            return await build_trade_link(_build_id(build), slot, spec, runner)
-        return await runner(spec)
+        return await _execute_trade_tool(dict(locals()), runner)
 
     tool.__name__ = tool.__qualname__ = name
     if not weighted:
-        signature = inspect.signature(tool, eval_str=True)
-        kept = [p for key, p in signature.parameters.items() if key not in ("build", "slot")]
-        tool.__signature__ = signature.replace(parameters=kept)
+        _trim_unweighted_signature(tool)
     return mcp.tool(name=name, title=title, description=description, annotations=_NETWORK_READONLY)(_reports_errors(tool))
 
 

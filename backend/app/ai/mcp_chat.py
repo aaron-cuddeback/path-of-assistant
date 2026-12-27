@@ -143,12 +143,12 @@ def _resolve_any_of_branch(schema_dict: dict[str, object]) -> dict[str, object] 
     any_of = _as_obj_list(schema_dict.get("anyOf"))
     if not any_of:
         return None
-    non_null = [b for b in (_as_str_dict(item) for item in any_of) if b and b.get("type") != "null"]
+    non_null = [b for item in any_of if (b := _as_str_dict(item)) and b.get("type") != "null"]
     if not non_null:
         return {}
     merged = dict(non_null[0])
-    if "description" in schema_dict and "description" not in merged:
-        merged["description"] = schema_dict["description"]
+    if "description" in schema_dict:
+        merged.setdefault("description", schema_dict["description"])
     return merged
 
 
@@ -342,18 +342,61 @@ async def _execute_tool_calls(
         yield None, {"functionResponse": {"name": t_name, "response": payload_out}}
 
 
+async def _initialize_mcp_tools(session: ClientSession) -> tuple[set[str], list[dict[str, object]]]:
+    await session.initialize()
+    mcp_tools = list((await session.list_tools()).tools)
+    return {t.name for t in mcp_tools}, mcp_tools_to_gemini_declarations(mcp_tools)
+
+
+def _extract_function_calls(parts_dicts: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    return [_as_str_dict(p.get("functionCall")) for p in parts_dicts if "functionCall" in p]
+
+
+def _final_text_events(
+    parts_dicts: Sequence[dict[str, object]],
+    usage_total: dict[str, int],
+    streamed_any: bool,
+) -> list[dict[str, object]]:
+    full_text = _joined_text_from_parts(parts_dicts)
+    events: list[dict[str, object]] = []
+    if full_text:
+        streamed_any = True
+        events.append({"type": "token", "text": full_text})
+    events.append(
+        {
+            "type": "_turn_result",
+            "conversation_id": "",
+            "response": full_text,
+            "usage": usage_total,
+            "streamed_any_delta": streamed_any,
+        }
+    )
+    return events
+
+
+async def _stream_tool_round_statuses(
+    session: ClientSession,
+    func_calls: Sequence[dict[str, object]],
+    allowed_names: set[str],
+    response_parts: list[dict[str, object]],
+) -> AsyncGenerator[dict[str, object], None]:
+    async for status_ev, resp_part in _execute_tool_calls(session, func_calls, allowed_names):
+        if status_ev is not None:
+            yield status_ev
+        if resp_part is not None:
+            response_parts.append(resp_part)
+
+
 async def _run_mcp_rounds(
     session: ClientSession,
     client: httpx.AsyncClient,
     model_and_key: tuple[str, str],
     contents: list[dict[str, object]],
-    system_instruction: str | None,
+    *,
+    system_instruction: str | None = None,
 ) -> AsyncGenerator[dict[str, object], None]:
     safe_model, api_key = model_and_key
-    await session.initialize()
-    mcp_tools = list((await session.list_tools()).tools)
-    allowed_names = {t.name for t in mcp_tools}
-    declarations = mcp_tools_to_gemini_declarations(mcp_tools)
+    allowed_names, declarations = await _initialize_mcp_tools(session)
     usage_total: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
     streamed_any = False
 
@@ -364,31 +407,23 @@ async def _run_mcp_rounds(
 
         parts_dicts = _parse_first_candidate_parts(data)
         if parts_dicts is None:
-            yield {"type": "_turn_error", "message": "Gemini returned no candidates.", "streamed_any_delta": streamed_any}
-            return
-        contents.append({"role": "model", "parts": parts_dicts})
-
-        func_calls = [_as_str_dict(p.get("functionCall")) for p in parts_dicts if "functionCall" in p]
-        if not func_calls:
-            full_text = _joined_text_from_parts(parts_dicts)
-            if full_text:
-                streamed_any = True
-                yield {"type": "token", "text": full_text}
             yield {
-                "type": "_turn_result",
-                "conversation_id": "",
-                "response": full_text,
-                "usage": usage_total,
+                "type": "_turn_error",
+                "message": "Gemini returned no candidates.",
                 "streamed_any_delta": streamed_any,
             }
             return
+        contents.append({"role": "model", "parts": parts_dicts})
+
+        func_calls = _extract_function_calls(parts_dicts)
+        if not func_calls:
+            for ev in _final_text_events(parts_dicts, usage_total, streamed_any):
+                yield ev
+            return
 
         response_parts: list[dict[str, object]] = []
-        async for status_ev, resp_part in _execute_tool_calls(session, func_calls, allowed_names):
-            if status_ev is not None:
-                yield status_ev
-            if resp_part is not None:
-                response_parts.append(resp_part)
+        async for status_ev in _stream_tool_round_statuses(session, func_calls, allowed_names, response_parts):
+            yield status_ev
         contents.append({"role": "user", "parts": response_parts})
 
     yield {
@@ -396,6 +431,29 @@ async def _run_mcp_rounds(
         "message": f"Exceeded maximum MCP tool rounds ({MAX_TOOL_ROUNDS}).",
         "streamed_any_delta": streamed_any,
     }
+
+
+async def _run_mcp_session(
+    params: StdioServerParameters,
+    timeout_seconds: int,
+    model_and_key: tuple[str, str],
+    contents: list[dict[str, object]],
+    *,
+    system_instruction: str | None = None,
+) -> AsyncGenerator[dict[str, object], None]:
+    async with (
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+        httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client,
+    ):
+        async for ev in _run_mcp_rounds(
+            session,
+            client,
+            model_and_key,
+            contents,
+            system_instruction=system_instruction,
+        ):
+            yield ev
 
 
 async def stream_gemini_mcp_turn(
@@ -434,15 +492,16 @@ async def stream_gemini_mcp_turn(
     streamed_any = False
 
     try:
-        async with (
-            stdio_client(params) as (read_stream, write_stream),
-            ClientSession(read_stream, write_stream) as session,
-            httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client,
+        async for ev in _run_mcp_session(
+            params,
+            timeout_seconds,
+            (safe_model, api_key),
+            contents,
+            system_instruction=system_instruction,
         ):
-            async for ev in _run_mcp_rounds(session, client, (safe_model, api_key), contents, system_instruction):
-                if ev.get("type") == "token":
-                    streamed_any = True
-                yield ev
+            if ev.get("type") == "token":
+                streamed_any = True
+            yield ev
     except _TURN_ERRORS as exc:
         logger.warning("Gemini MCP turn failed: %s", exc)
         yield {"type": "_turn_error", "message": str(exc)[:400], "streamed_any_delta": streamed_any}

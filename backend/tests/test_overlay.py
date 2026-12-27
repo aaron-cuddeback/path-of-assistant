@@ -41,6 +41,35 @@ Item Level: 79
 """
 
 
+def _mock_build_items() -> list[dict]:
+    return [
+        {
+            "slot": "mainHand",
+            "name": "Gale Volley",
+            "rarity": "Rare",
+            "item_class": "Bows",
+            "stats": ["Physical Damage: 80-160", "Attacks per Second: 1.40"],
+            "modifiers": ["+20% to Fire Resistance"],
+        },
+        {
+            "slot": "leftRing",
+            "name": "Ember Band",
+            "rarity": "Rare",
+            "item_class": "Rings",
+            "stats": [],
+            "modifiers": ["+60 to maximum Life", "+42% to Cold Resistance", "+10% to Fire Resistance"],
+        },
+        {
+            "slot": "rightRing",
+            "name": "Frost Coil",
+            "rarity": "Rare",
+            "item_class": "Rings",
+            "stats": [],
+            "modifiers": ["+50 to maximum Life", "+20% to Fire Resistance"],
+        },
+    ]
+
+
 def _mock_loaded_build() -> dict:
     return {
         "title": "Lightning Arrow Deadeye",
@@ -67,42 +96,7 @@ def _mock_loaded_build() -> dict:
             {
                 "id": "v1",
                 "title": "Main",
-                "items": [
-                    {
-                        "slot": "mainHand",
-                        "name": "Gale Volley",
-                        "rarity": "Rare",
-                        "item_class": "Bows",
-                        "stats": [
-                            "Physical Damage: 80-160",
-                            "Attacks per Second: 1.40",
-                        ],
-                        "modifiers": ["+20% to Fire Resistance"],
-                    },
-                    {
-                        "slot": "leftRing",
-                        "name": "Ember Band",
-                        "rarity": "Rare",
-                        "item_class": "Rings",
-                        "stats": [],
-                        "modifiers": [
-                            "+60 to maximum Life",
-                            "+42% to Cold Resistance",
-                            "+10% to Fire Resistance",
-                        ],
-                    },
-                    {
-                        "slot": "rightRing",
-                        "name": "Frost Coil",
-                        "rarity": "Rare",
-                        "item_class": "Rings",
-                        "stats": [],
-                        "modifiers": [
-                            "+50 to maximum Life",
-                            "+20% to Fire Resistance",
-                        ],
-                    },
-                ],
+                "items": _mock_build_items(),
                 "skills": [],
                 "passives": {"total_selected": 0, "selected_ids": [], "keystones": [], "notables": []},
             }
@@ -316,10 +310,7 @@ def test_game_client_class_names_find_the_same_slot_as_english(local: str, engli
     assert infer_candidate_slots({"item_class": local}) == infer_candidate_slots({"item_class": english}), local
 
 
-def test_compare_spanish_helmet_and_weapon_end_to_end():
-    from app.item_parser import parse_poe2_items_with_text
-
-    spanish_helm = """Clase de objeto: Cascos
+_SPANISH_HELM = """Clase de objeto: Cascos
 Rareza: Raro
 Corona de Hierro
 Yelmo reforzado
@@ -336,7 +327,8 @@ Nivel de objeto: 80
 +90 a la vida máxima
 +35% a la resistencia al rayo
 """
-    spanish_bow = """Clase de objeto: Arcos
+
+_SPANISH_BOW = """Clase de objeto: Arcos
 Rareza: Raro
 Canto de Tormenta
 Arco de doble cuerda
@@ -352,8 +344,13 @@ Nivel de objeto: 81
 +32% a la resistencia al fuego
 +110 a la vida máxima
 """
+
+
+def test_compare_spanish_helmet_end_to_end():
+    from app.item_parser import parse_poe2_items_with_text
+
     # Multi-item paste splits Spanish items cleanly on 'Clase de objeto:'
-    assert len(parse_poe2_items_with_text(spanish_helm + "\n" + spanish_bow)) == 2
+    assert len(parse_poe2_items_with_text(_SPANISH_HELM + "\n" + _SPANISH_BOW)) == 2
 
     build = _mock_loaded_build()
     build["variants"][0]["items"].append(
@@ -367,7 +364,7 @@ Nivel de objeto: 81
         }
     )
 
-    helm_res = compare_item_against_build(spanish_helm, loaded_build=build)
+    helm_res = compare_item_against_build(_SPANISH_HELM, loaded_build=build)
     assert helm_res["matched_slot"] == "helmet"
     assert helm_res["verdict"] == "upgrade"
     cand_h = helm_res["candidate"]
@@ -385,7 +382,9 @@ Nivel de objeto: 81
     assert helm_res["deltas"]["defences"]["armour"] == 120.0
     assert helm_res["deltas"]["highlights"]["max_life"] == 70
 
-    bow_res = compare_item_against_build(spanish_bow, loaded_build=build)
+
+def test_compare_spanish_weapon_end_to_end():
+    bow_res = compare_item_against_build(_SPANISH_BOW, loaded_build=_mock_loaded_build())
     assert bow_res["matched_slot"] == "mainHand"
     assert bow_res["verdict"] == "upgrade"
     cand_b = bow_res["candidate"]

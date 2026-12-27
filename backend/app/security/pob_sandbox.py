@@ -265,6 +265,7 @@ def _stage_masked_binds(
     stage: Path,
     paths: Sequence[Path],
     resolved_masks: Sequence[Path],
+    *,
     prefix: str,
 ) -> list[tuple[Path, Path]]:
     staged: list[tuple[Path, Path]] = []
@@ -323,8 +324,8 @@ def apply_linux_fs_isolation(
     try:
         _libc_mount(libc, str(stage), 0, src="tmpfs", fstype="tmpfs", data="size=1m,mode=0700")
         stage_mounted = True
-        staged_ro = _stage_masked_binds(libc, stage, ro_list, resolved_masks, "r")
-        staged_rw = _stage_masked_binds(libc, stage, rw_list, resolved_masks, "w")
+        staged_ro = _stage_masked_binds(libc, stage, ro_list, resolved_masks, prefix="r")
+        staged_rw = _stage_masked_binds(libc, stage, rw_list, resolved_masks, prefix="w")
         for mask_dir in resolved_masks:
             _libc_mount(libc, str(mask_dir), 0, src="tmpfs", fstype="tmpfs", data="size=2m,mode=0700")
         _restore_staged_binds(libc, staged_ro, read_only=True)

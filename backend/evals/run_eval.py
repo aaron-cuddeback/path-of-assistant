@@ -216,24 +216,41 @@ class _CaseStreamAccumulator:
     usage: dict[str, object] = field(default_factory=dict)
     error: str | None = None
 
+    def _apply_meta(self, ev: Mapping[str, object]) -> None:
+        self.meta = dict(ev)
+
+    def _apply_status(self, ev: Mapping[str, object]) -> None:
+        self.statuses.append(str(ev.get("label") or ""))
+
+    def _apply_token(self, ev: Mapping[str, object]) -> None:
+        self.tokens.append(str(ev.get("text") or ""))
+
+    def _apply_citations(self, ev: Mapping[str, object]) -> None:
+        raw_src = ev.get("sources")
+        if isinstance(raw_src, list):
+            self.sources = [{str(k): str(v) for k, v in s.items()} for s in raw_src if isinstance(s, dict)]
+
+    def _apply_done(self, ev: Mapping[str, object]) -> None:
+        raw_usage = ev.get("usage")
+        self.usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+
+    def _apply_error(self, ev: Mapping[str, object]) -> None:
+        raw_err = ev.get("message")
+        self.error = str(raw_err) if raw_err is not None else None
+
     def apply_event(self, ev: Mapping[str, object]) -> None:
-        t = ev.get("type")
-        if t == "meta":
-            self.meta = dict(ev)
-        elif t == "status":
-            self.statuses.append(str(ev.get("label") or ""))
-        elif t == "token":
-            self.tokens.append(str(ev.get("text") or ""))
-        elif t == "citations":
-            raw_src = ev.get("sources")
-            if isinstance(raw_src, list):
-                self.sources = [{str(k): str(v) for k, v in s.items()} for s in raw_src if isinstance(s, dict)]
-        elif t == "done":
-            raw_usage = ev.get("usage")
-            self.usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
-        elif t == "error":
-            raw_err = ev.get("message")
-            self.error = str(raw_err) if raw_err is not None else None
+        handlers = {
+            "meta": self._apply_meta,
+            "status": self._apply_status,
+            "token": self._apply_token,
+            "citations": self._apply_citations,
+            "done": self._apply_done,
+            "error": self._apply_error,
+        }
+        ev_type = ev.get("type")
+        handler = handlers.get(ev_type) if isinstance(ev_type, str) else None
+        if handler is not None:
+            handler(ev)
 
 
 def _check_domain_hit(expected_domains: Sequence[str], sources: Sequence[Mapping[str, str]]) -> bool:
@@ -243,31 +260,18 @@ def _check_domain_hit(expected_domains: Sequence[str], sources: Sequence[Mapping
     return any(any(exp in cd for cd in cited_domains) for exp in expected_domains)
 
 
-async def run_single_case(
-    case: EvalCase,
-    sources_mode: str = "full",
-    http_client: httpx.AsyncClient | None = None,
-) -> dict[str, object]:
-    start = time.perf_counter()
-    acc = _CaseStreamAccumulator()
-    body = {
-        "mode": case.mode,
-        "sources_mode": sources_mode,
-        "messages": [{"role": "user", "content": case.prompt}],
-    }
+async def _stream_case_events(
+    client: httpx.AsyncClient,
+    body: dict[str, object],
+    acc: _CaseStreamAccumulator,
+) -> None:
+    async with client.stream("POST", f"{API_BASE}/api/chat", json=body) as resp:
+        async for line in resp.aiter_lines():
+            if line.startswith("data: "):
+                acc.apply_event(json.loads(line[6:]))
 
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=150.0)
-    try:
-        async with client.stream("POST", f"{API_BASE}/api/chat", json=body) as resp:
-            async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    acc.apply_event(json.loads(line[6:]))
-    finally:
-        if owns_client:
-            await client.aclose()
 
-    elapsed = round(time.perf_counter() - start, 2)
+def _format_case_result(case: EvalCase, acc: _CaseStreamAccumulator, elapsed: float) -> dict[str, object]:
     answer = "".join(acc.tokens).strip()
     answer_lower = answer.lower()
     return {
@@ -285,6 +289,28 @@ async def run_single_case(
         "error": acc.error,
         "answer": answer,
     }
+
+
+async def run_single_case(
+    case: EvalCase,
+    sources_mode: str = "full",
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, object]:
+    start = time.perf_counter()
+    acc = _CaseStreamAccumulator()
+    body: dict[str, object] = {
+        "mode": case.mode,
+        "sources_mode": sources_mode,
+        "messages": [{"role": "user", "content": case.prompt}],
+    }
+
+    if http_client is None:
+        async with httpx.AsyncClient(timeout=150.0) as client:
+            await _stream_case_events(client, body, acc)
+    else:
+        await _stream_case_events(http_client, body, acc)
+
+    return _format_case_result(case, acc, round(time.perf_counter() - start, 2))
 
 
 def _parse_judge_json(text: str) -> dict[str, object]:

@@ -260,6 +260,14 @@ class ClientLogWatcher:
         self.state.last_event_at = ts
         return True
 
+    def _apply_level_up(self, ev: dict[str, object], ts: str) -> bool:
+        raw_lvl = ev.get("character_level")
+        self.state.character_name = str(ev.get("character_name") or "")
+        self.state.character_class = str(ev.get("character_class") or "")
+        self.state.character_level = raw_lvl if isinstance(raw_lvl, int) else None
+        self.state.last_event_at = ts
+        return True
+
     def _apply_event(self, ev: dict[str, object]) -> bool:
         changed = False
         etype = ev.get("event")
@@ -269,12 +277,7 @@ class ClientLogWatcher:
         elif etype == "zone_entered":
             changed = self._apply_zone_entered(str(ev.get("zone") or ""), ts)
         elif etype == "level_up":
-            raw_lvl = ev.get("character_level")
-            self.state.character_name = str(ev.get("character_name") or "")
-            self.state.character_class = str(ev.get("character_class") or "")
-            self.state.character_level = raw_lvl if isinstance(raw_lvl, int) else None
-            self.state.last_event_at = ts
-            changed = True
+            changed = self._apply_level_up(ev, ts)
         if changed:
             self.state.updated_at = time.time()
         return changed

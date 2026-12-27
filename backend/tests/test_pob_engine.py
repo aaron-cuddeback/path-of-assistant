@@ -259,6 +259,10 @@ def test_real_pob2_install_equips_an_item_into_the_build():
         engine.shutdown()
 
 
+def _assert_ops(sent: list[dict], expected: list[str]) -> None:
+    assert [p["op"] for p in sent] == expected
+
+
 def test_equip_uses_the_same_failure_policy_as_compare(monkeypatch, tmp_path: Path):
     import app.pob_engine as engine_mod
 
@@ -277,23 +281,26 @@ def test_equip_uses_the_same_failure_policy_as_compare(monkeypatch, tmp_path: Pa
     # A refused item is not an engine failure: no back-off, but the build is loaded again next time
     replies[:] = [{"ok": True}, {"ok": False, "error": "PoB2 says this item cannot go in Ring 1 in this build."}]
     assert engine.equip_item("<a/>", "item", "Ring 1") is None
-    assert engine.last_error_kind == "item" and engine.available() is True
+    assert engine.last_error_kind == "item"
+    assert engine.available() is True
     assert engine._loaded_key is None
 
     # After an equip the worker holds the NEW build: the old XML and another build are both re-loaded
     replies[:] = [{"ok": True}, {"ok": True, "xml": "<a2/>", "stats": {}}]
     sent.clear()
     assert engine.equip_item("<a/>", "item", "Ring 1")["xml"] == "<a2/>"
-    assert [p["op"] for p in sent] == ["load", "equip"] and sent[1]["slot"] == "Ring 1"
+    _assert_ops(sent, ["load", "equip"])
+    assert sent[1]["slot"] == "Ring 1"
     replies[:] = [{"ok": True, "slots": []}]
     sent.clear()
     engine.compare_item("<a2/>", "item")
-    assert [p["op"] for p in sent] == ["compare"]  # the updated build is already loaded
+    _assert_ops(sent, ["compare"])
     for other in ("<a/>", "<b/>"):
         replies[:] = [{"ok": True}, {"ok": True, "slots": []}]
         sent.clear()
         engine.compare_item(other, "item")
-        assert [p["op"] for p in sent] == ["load", "compare"] and sent[0]["xml"] == other
+        _assert_ops(sent, ["load", "compare"])
+        assert sent[0]["xml"] == other
 
     # A dead worker: one retry, then the same pause a compare gets
     def broken(payload, timeout):
@@ -301,7 +308,8 @@ def test_equip_uses_the_same_failure_policy_as_compare(monkeypatch, tmp_path: Pa
 
     monkeypatch.setattr(engine, "_request", broken)
     assert engine.equip_item("<a/>", "item", "Ring 1") is None
-    assert engine.available() is False and 0 < engine.paused_for_s() <= engine_mod.FAILURE_BACKOFF_S
+    assert engine.available() is False
+    assert 0 < engine.paused_for_s() <= engine_mod.FAILURE_BACKOFF_S
     assert engine.equip_item("<a/>", "item", "Ring 1") is None
 
 
@@ -579,6 +587,62 @@ def test_real_pob2_install_keeps_a_turkish_item_name_readable():
         engine.shutdown()
 
 
+class _FakeSpawnProc:
+    def __init__(self, killed: list[str], waited: list[float | None]) -> None:
+        self.alive = True
+        self._killed = killed
+        self._waited = waited
+
+    def poll(self) -> int | None:
+        return None if self.alive else -9
+
+    def kill(self) -> None:
+        self._killed.append("kill")
+        self.alive = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._waited.append(timeout)
+        return -9
+
+
+def _install_failing_spawn_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_stage: str,
+    killed: list[str],
+    waited: list[float | None],
+) -> list[int]:
+    import app.pob_engine as engine_mod
+
+    attempts = [0]
+    if fail_stage == "sandbox_spec":
+        def boom_spec(_exe, _args):
+            attempts[0] += 1
+            raise RuntimeError("unexpected sandbox bug")
+
+        monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", boom_spec)
+        return attempts
+
+    class FakeSpec:
+        cmd = ["python", "worker.py"]
+        env = {}
+        creationflags = 0
+        preexec_fn = None
+
+    monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", lambda _exe, _args: FakeSpec())
+
+    def fake_popen(*_a, **_k):
+        attempts[0] += 1
+        return _FakeSpawnProc(killed, waited)
+
+    monkeypatch.setattr(engine_mod.subprocess, "Popen", fake_popen)
+
+    def boom_job(_proc):
+        raise RuntimeError("unexpected job object bug")
+
+    monkeypatch.setattr(engine_mod, "attach_windows_job_object", boom_job)
+    return attempts
+
+
 @pytest.mark.parametrize("fail_stage", ["sandbox_spec", "attach_job"])
 def test_unexpected_spawn_exception_cleans_up_and_triggers_backoff(monkeypatch, tmp_path: Path, fail_stage: str):
     import app.pob_engine as engine_mod
@@ -587,22 +651,6 @@ def test_unexpected_spawn_exception_cleans_up_and_triggers_backoff(monkeypatch, 
     waited: list[float | None] = []
     created_dirs: list[Path] = []
     closed_jobs: list[int | None] = []
-
-    class FakeProc:
-        def __init__(self) -> None:
-            self.alive = True
-
-        def poll(self) -> int | None:
-            return None if self.alive else -9
-
-        def kill(self) -> None:
-            killed.append("kill")
-            self.alive = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            waited.append(timeout)
-            return -9
-
     orig_mkdtemp = engine_mod.tempfile.mkdtemp
 
     def track_mkdtemp(*args, **kwargs):
@@ -615,41 +663,12 @@ def test_unexpected_spawn_exception_cleans_up_and_triggers_backoff(monkeypatch, 
     monkeypatch.setattr(engine_mod, "find_luajit_library", lambda _d=None: None)
     monkeypatch.setattr(engine_mod, "has_luajit_runtime", lambda _d=None: True)
     monkeypatch.setattr(engine_mod, "close_windows_job_object", lambda handle: closed_jobs.append(handle))
-
-    spawn_attempts = 0
-
-    if fail_stage == "sandbox_spec":
-        def boom_spec(_exe, _args):
-            nonlocal spawn_attempts
-            spawn_attempts += 1
-            raise RuntimeError("unexpected sandbox bug")
-
-        monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", boom_spec)
-    else:
-        class FakeSpec:
-            cmd = ["python", "worker.py"]
-            env = {}
-            creationflags = 0
-            preexec_fn = None
-
-        monkeypatch.setattr(engine_mod, "sandbox_spawn_spec", lambda _exe, _args: FakeSpec())
-
-        def fake_popen(*_a, **_k):
-            nonlocal spawn_attempts
-            spawn_attempts += 1
-            return FakeProc()
-
-        monkeypatch.setattr(engine_mod.subprocess, "Popen", fake_popen)
-
-        def boom_job(_proc):
-            raise RuntimeError("unexpected job object bug")
-
-        monkeypatch.setattr(engine_mod, "attach_windows_job_object", boom_job)
+    spawn_attempts = _install_failing_spawn_stage(monkeypatch, fail_stage, killed, waited)
 
     engine = PobEngine()
     assert engine.compare_item("<xml/>", "item") is None
     assert engine.compare_item("<xml/>", "item") is None
-    assert spawn_attempts == 1
+    assert spawn_attempts == [1]
     assert engine.last_error_kind == "engine"
     why = engine.unavailable_reason()
     assert why is not None and why["code"] == "engine_paused"
@@ -954,131 +973,133 @@ def test_non_object_json_during_boot_raises_pob_engine_error_and_cleans_up(
     assert not created[0].exists()
 
 
+class _BlockedIter:
+    def __init__(self, started: object, release: object, lines: list[str]) -> None:
+        self._started = started
+        self._release = release
+        self._lines = lines
+
+    def __iter__(self):
+        self._started.set()
+        self._release.wait(timeout=5.0)
+        yield from self._lines
+
+    def close(self) -> None:
+        pass
+
+
+class _StaleTestProc:
+    def __init__(self, stdout: object, stderr: object) -> None:
+        import io
+
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stdin = io.StringIO()
+        self.alive = True
+        self.pid = 12345
+
+    def poll(self) -> int | None:
+        return None if self.alive else 1
+
+    def terminate(self) -> None:
+        self.alive = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.alive = False
+        return 1
+
+    def kill(self) -> None:
+        self.alive = False
+
+
+class _Proc1Stdout:
+    def __init__(self) -> None:
+        self._items = iter(['{"ok": true, "ready": true}\n', '{"ok": true, "audit": "fresh"}\n'])
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> str:
+        return next(self._items)
+
+    def close(self) -> None:
+        pass
+
+
+def _patch_stale_worker_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_popen: object,
+    tracking_thread: object,
+) -> None:
+    from app.security.pob_sandbox import SandboxSpawnSpec
+
+    monkeypatch.setattr("app.pob_engine.find_pob2_install", lambda: tmp_path)
+    monkeypatch.setattr("app.pob_engine.find_luajit_library", lambda _install: None)
+    monkeypatch.setattr("app.pob_engine.build_linux_fs_args", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "app.pob_engine.sandbox_spawn_spec",
+        lambda exe, args: SandboxSpawnSpec(cmd=[exe, *args], env={}, creationflags=0, preexec_fn=None),
+    )
+    monkeypatch.setattr("app.pob_engine.attach_windows_job_object", lambda _proc: None)
+    monkeypatch.setattr("app.pob_engine.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("app.pob_engine.threading.Thread", tracking_thread)
+
+
 def test_stale_reader_and_stderr_threads_do_not_poison_restarted_worker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import io
     import threading
-    from collections.abc import Callable, Iterable, Mapping
 
     from app.pob_engine import PobEngine
-    from app.security.pob_sandbox import SandboxSpawnSpec
 
     release_proc0 = threading.Event()
-    proc0_stdout_started = threading.Event()
-    proc0_stderr_started = threading.Event()
+    stdout_started = threading.Event()
+    stderr_started = threading.Event()
     created_threads: list[threading.Thread] = []
     real_thread = threading.Thread
 
-    def _tracking_thread(
-        *,
-        target: Callable[..., object] | None = None,
-        args: Iterable[object] = (),
-        kwargs: Mapping[str, object] | None = None,
-        daemon: bool | None = None,
-    ) -> threading.Thread:
-        t = real_thread(target=target, args=args, kwargs=kwargs, daemon=daemon)
+    def _tracking_thread(**kwargs: object) -> threading.Thread:
+        t = real_thread(**kwargs)
         created_threads.append(t)
         return t
 
-    class _BlockedIter:
-        def __init__(self, started: threading.Event, lines: list[str]) -> None:
-            self._started = started
-            self._lines = lines
-
-        def __iter__(self):
-            self._started.set()
-            release_proc0.wait(timeout=5.0)
-            yield from self._lines
-
-        def close(self) -> None:
-            pass
-
-    class _FakeProc:
-        def __init__(self, stdout: object, stderr: object) -> None:
-            self.stdout = stdout
-            self.stderr = stderr
-            self.stdin = io.StringIO()
-            self.alive = True
-            self.pid = 12345
-
-        def poll(self) -> int | None:
-            return None if self.alive else 1
-
-        def terminate(self) -> None:
-            self.alive = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            self.alive = False
-            return 1
-
-        def kill(self) -> None:
-            self.alive = False
-
-    class _Proc1Stdout:
-        def __init__(self) -> None:
-            self._items = iter(['{"ok": true, "ready": true}\n', '{"ok": true, "audit": "fresh"}\n'])
-
-        def __iter__(self):
-            return self
-
-        def __next__(self) -> str:
-            return next(self._items)
-
-        def close(self) -> None:
-            pass
-
     procs = [
-        _FakeProc(
-            stdout=_BlockedIter(proc0_stdout_started, ['{"ok": true, "ready": true}\n']),
-            stderr=_BlockedIter(proc0_stderr_started, ["stale stderr from proc0\n"]),
+        _StaleTestProc(
+            stdout=_BlockedIter(stdout_started, release_proc0, ['{"ok": true, "ready": true}\n']),
+            stderr=_BlockedIter(stderr_started, release_proc0, ["stale stderr from proc0\n"]),
         ),
-        _FakeProc(
-            stdout=_Proc1Stdout(),
-            stderr=io.StringIO(""),
-        ),
+        _StaleTestProc(stdout=_Proc1Stdout(), stderr=io.StringIO("")),
     ]
     spawn_idx = 1
 
-    def _fake_popen(*_a: object, **_k: object) -> _FakeProc:
+    def _fake_popen(*_a: object, **_k: object) -> _StaleTestProc:
         nonlocal spawn_idx
         proc = procs[spawn_idx]
         spawn_idx += 1
         return proc
 
-    monkeypatch.setattr("app.pob_engine.find_pob2_install", lambda: tmp_path)
-    monkeypatch.setattr("app.pob_engine.find_luajit_library", lambda _install: None)
-    monkeypatch.setattr("app.pob_engine.build_linux_fs_args", lambda *_a, **_k: [])
-    monkeypatch.setattr("app.pob_engine.sandbox_spawn_spec", lambda exe, args: SandboxSpawnSpec(cmd=[exe, *args], env={}, creationflags=0, preexec_fn=None))
-    monkeypatch.setattr("app.pob_engine.attach_windows_job_object", lambda _proc: None)
-    monkeypatch.setattr("app.pob_engine.subprocess.Popen", _fake_popen)
-    monkeypatch.setattr("app.pob_engine.threading.Thread", _tracking_thread)
-
+    _patch_stale_worker_env(monkeypatch, tmp_path, _fake_popen, _tracking_thread)
     eng = PobEngine()
-    proc0 = procs[0]
-    line_q0 = eng._lines
+    proc0, line_q0 = procs[0], eng._lines
     eng._proc = proc0
     t_out = real_thread(target=eng._reader, args=(proc0, line_q0), daemon=True)
     t_err = real_thread(target=eng._stderr_reader, args=(proc0, eng._stderr_tail), daemon=True)
     t_out.start()
     t_err.start()
-    assert proc0_stdout_started.wait(timeout=2.0)
-    assert proc0_stderr_started.wait(timeout=2.0)
+    assert stdout_started.wait(timeout=2.0) and stderr_started.wait(timeout=2.0)
 
     proc0.alive = False
     eng._ensure_started()
-    assert eng._proc is procs[1]
-    assert eng._lines is not line_q0
+    assert eng._proc is procs[1] and eng._lines is not line_q0
 
     release_proc0.set()
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
-    assert not t_out.is_alive()
-    assert not t_err.is_alive()
-
+    assert not t_out.is_alive() and not t_err.is_alive()
     assert "stale stderr from proc0" not in list(eng._stderr_tail)
-    reply = eng._read_json(timeout=2.0)
-    assert reply == {"ok": True, "audit": "fresh"}
+    assert eng._read_json(timeout=2.0) == {"ok": True, "audit": "fresh"}
     eng.shutdown()
     for t in created_threads:
         t.join(timeout=2.0)
@@ -1541,9 +1562,9 @@ def test_normalize_optional_dict_list_guards_invalid_and_length():
     assert pob_engine_mod._normalize_optional_dict_list([{"a": 1}, "skipped", None], 3) == [{"a": 1}, None, None]
 
 
-def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
-    import time
-
+def _stub_engine_item_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[pob_engine_mod.PobEngine, list[tuple[str, dict[str, object]]], list[dict[str, object] | None]]:
     engine = pob_engine_mod.PobEngine()
     monkeypatch.setattr(engine, "available", lambda: True)
     calls: list[tuple[str, dict[str, object]]] = []
@@ -1554,8 +1575,12 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
         return responses.pop(0) if responses else None
 
     monkeypatch.setattr(engine, "_run_item_op", fake_run)
+    return engine, calls, responses
 
-    # try_supports: unavailable/None result, bad length, happy path
+
+def test_pob_engine_new_v1_10_supports_runes_and_trade_weights(monkeypatch):
+    engine, calls, responses = _stub_engine_item_op(monkeypatch)
+
     assert engine.try_supports("", 1, [], 1.0) is None
     responses.append(None)
     assert engine.try_supports("<b/>", 1, [[{}]], 1.0) is None
@@ -1564,7 +1589,6 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
     responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 2}, "skip"]})
     assert engine.try_supports("<b/>", 1, [[{}], [{}]], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 2}, None]}
 
-    # support_conditions and rune_slots
     assert engine.support_conditions("", 1) is None
     responses.append({"ok": True, "supports": [{"index": 1}]})
     assert engine.support_conditions("<b/>", 1) == [{"index": 1}]
@@ -1572,7 +1596,6 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
     responses.append({"ok": True, "slots": []})
     assert engine.rune_slots("<b/>") == {"ok": True, "slots": []}
 
-    # try_runes
     assert engine.try_runes("<b/>", [], 1.0) is None
     responses.append(None)
     assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) is None
@@ -1581,7 +1604,6 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
     responses.append({"ok": True, "base": {"DPS": 1}, "results": [{"DPS": 5}]})
     assert engine.try_runes("<b/>", [{"Weapon 1": ["Iron Rune"]}], 1.0) == {"base": {"DPS": 1}, "results": [{"DPS": 5}]}
 
-    # trade_weights with and without max_level
     assert engine.trade_weights("", "Ring 1", []) is None
     responses.append({"ok": True, "mods": []})
     assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}]) == {"ok": True, "mods": []}
@@ -1590,7 +1612,12 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
     assert engine.trade_weights("<b/>", "Ring 1", [{"stat": "Life"}], max_level=80) == {"ok": True, "mods": []}
     assert calls[-1][1]["params"]["max_level"] == 80
 
-    # tree_state, try_tree, apply_tree, pick_damage_skill, dps_without_barrage
+
+def test_pob_engine_new_v1_10_tree_barrage_and_item_mods(monkeypatch):
+    import time
+
+    engine, _calls, responses = _stub_engine_item_op(monkeypatch)
+
     assert engine.tree_state("", 3) is None
     responses.append({"ok": True, "nodes": []})
     assert engine.tree_state("<b/>", 3) == {"ok": True, "nodes": []}
@@ -1612,7 +1639,6 @@ def test_pob_engine_new_v1_10_methods_and_guards(monkeypatch):
     responses.append({"ok": True, "dps": "bad"})
     assert engine.dps_without_barrage(barrage_xml) is None
 
-    # item_mods: empty, backed off, success, error cleanup
     assert engine.item_mods("") is None
     engine._disabled_until = time.monotonic() + 60
     assert engine.item_mods("Rarity: RARE") is None

@@ -213,12 +213,12 @@ def _merge_single_option(
         options[key] = {**old_option, "name": node["name"], "stats": node["stats"]}
 
 
+def _string_list(raw: object) -> list[str]:
+    return [str(s) for s in raw] if isinstance(raw, list) else []
+
+
 def _merge_one_node_from_previous(node: dict[str, object], old: Mapping[str, object]) -> None:
-    old_stats_raw = old.get("stats")
-    old_stats = [str(s) for s in old_stats_raw] if isinstance(old_stats_raw, list) else []
-    cur_stats_raw = node.get("stats")
-    cur_stats = [str(s) for s in cur_stats_raw] if isinstance(cur_stats_raw, list) else []
-    node["stats"] = _regroup(cur_stats, old_stats)
+    node["stats"] = _regroup(_string_list(node.get("stats")), _string_list(old.get("stats")))
 
     raw_old_opts = old.get("options")
     if not isinstance(raw_old_opts, dict) or not raw_old_opts:

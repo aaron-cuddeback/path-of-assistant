@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import TypeGuard
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "sessions.db"
 CLI_USAGE_WINDOW_S = 7 * 24 * 3600
@@ -24,13 +24,13 @@ def _is_obj_list(val: object) -> TypeGuard[list[object]]:
     return isinstance(val, list)
 
 
-def _as_str_dict(val: object) -> dict[str, Any] | None:
+def _as_str_dict(val: object) -> dict[str, object] | None:
     if not _is_obj_dict(val):
         return None
     return {str(k): v for k, v in val.items()}
 
 
-def default_character_memory() -> dict[str, Any]:
+def default_character_memory() -> dict[str, object]:
     return {
         "class_name": "",
         "ascendancy": "",
@@ -55,7 +55,7 @@ def _title_from_text(text: str, limit: int = TITLE_MAX_CHARS) -> str:
     return head.rstrip(" ,;:.-") + "…"
 
 
-def _load_build(raw: str) -> dict[str, Any] | None:
+def _load_build(raw: str) -> dict[str, object] | None:
     """A stored build. Older imports could store Infinity (immune builds), which no response can carry."""
     try:
         parsed: object = json.loads(raw, parse_constant=lambda _: None)
@@ -64,7 +64,7 @@ def _load_build(raw: str) -> dict[str, Any] | None:
     return _as_str_dict(parsed)
 
 
-def _parse_json_dict_or_empty(raw: str) -> dict[str, Any]:
+def _parse_json_dict_or_empty(raw: str) -> dict[str, object]:
     try:
         parsed: object = json.loads(raw)
     except (ValueError, TypeError):
@@ -72,7 +72,7 @@ def _parse_json_dict_or_empty(raw: str) -> dict[str, Any]:
     return _as_str_dict(parsed) or {}
 
 
-def _parse_json_list(raw: str) -> list[Any]:
+def _parse_json_list(raw: str) -> list[object]:
     try:
         parsed: object = json.loads(raw)
     except (ValueError, TypeError):
@@ -80,7 +80,7 @@ def _parse_json_list(raw: str) -> list[Any]:
     return list(parsed) if _is_obj_list(parsed) else []
 
 
-def _parse_optional_json_dict(raw: str) -> dict[str, Any] | None:
+def _parse_optional_json_dict(raw: str) -> dict[str, object] | None:
     if not raw:
         return None
     try:
@@ -97,7 +97,7 @@ def _row_str(row: sqlite3.Row, col: str, fallback: str = "") -> str:
     return str(val) if isinstance(val, str) and val else fallback
 
 
-def _merge_passive_nodes(mem: dict[str, Any], passive_nodes: Sequence[str] | None) -> bool:
+def _merge_passive_nodes(mem: dict[str, object], passive_nodes: Sequence[str] | None) -> bool:
     if not passive_nodes:
         return False
     raw_existing: object = mem.get("passive_nodes")
@@ -113,12 +113,12 @@ def _merge_passive_nodes(mem: dict[str, Any], passive_nodes: Sequence[str] | Non
     return changed
 
 
-def _item_key_label(item: Mapping[str, Any]) -> str:
+def _item_key_label(item: Mapping[str, object]) -> str:
     raw_name: object = item.get("name") or item.get("base_type") or "Item"
     return str(raw_name).strip() or "Item"
 
 
-def _compact_parsed_item(item: Mapping[str, Any], label: str) -> dict[str, Any]:
+def _compact_parsed_item(item: Mapping[str, object], label: str) -> dict[str, object]:
     raw_mods: object = item.get("mods")
     mods = list(raw_mods)[:8] if _is_obj_list(raw_mods) else []
     return {
@@ -133,7 +133,7 @@ def _compact_parsed_item(item: Mapping[str, Any], label: str) -> dict[str, Any]:
     }
 
 
-def _existing_equipped_items(mem: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def _existing_equipped_items(mem: dict[str, object]) -> tuple[list[dict[str, object]], dict[str, int]]:
     raw_existing: object = mem.get("equipped_items")
     raw_list = raw_existing if _is_obj_list(raw_existing) else []
     existing_items = [d for entry in raw_list if (d := _as_str_dict(entry)) is not None]
@@ -145,8 +145,8 @@ def _existing_equipped_items(mem: dict[str, Any]) -> tuple[list[dict[str, Any]],
 
 
 def _merge_equipped_items(
-    mem: dict[str, Any],
-    parsed_items: Sequence[Mapping[str, Any]] | None,
+    mem: dict[str, object],
+    parsed_items: Sequence[Mapping[str, object]] | None,
 ) -> bool:
     if not parsed_items:
         return False
@@ -259,7 +259,7 @@ class SessionStore:
             conn.execute("DELETE FROM cli_requests WHERE created_at < ?", (now - CLI_USAGE_WINDOW_S,))
             conn.execute("INSERT INTO cli_requests VALUES (?, ?, ?)", (now, provider, model))
 
-    def cli_request_counts(self) -> list[dict[str, Any]]:
+    def cli_request_counts(self) -> list[dict[str, object]]:
         """Answered requests per CLI and model, today (local time) and in the last 7 days."""
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with self._connect() as conn:
@@ -280,13 +280,13 @@ class SessionStore:
         row: sqlite3.Row,
         *,
         include_build: bool = False,
-        messages: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
+        messages: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
         parsed_mem = _parse_json_dict_or_empty(str(row["character_memory"]))
-        merged_mem: dict[str, Any] = {**default_character_memory(), **parsed_mem}
+        merged_mem: dict[str, object] = {**default_character_memory(), **parsed_mem}
         raw_build = _row_str(row, "loaded_build_json")
 
-        out: dict[str, Any] = {
+        out: dict[str, object] = {
             "id": str(row["id"]),
             "title": str(row["title"]),
             "env_key": _row_str(row, "env_key", "general"),
@@ -304,12 +304,12 @@ class SessionStore:
             out["messages"] = messages
         return out
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self) -> list[dict[str, object]]:
         with self._connect() as conn:
             rows: list[sqlite3.Row] = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC").fetchall()
         return [self._row_to_session(r, include_build=False) for r in rows]
 
-    def get_latest_build_for_env(self, env_key: str) -> dict[str, Any] | None:
+    def get_latest_build_for_env(self, env_key: str) -> dict[str, object] | None:
         if not env_key or env_key == "general":
             return None
         with self._connect() as conn:
@@ -324,8 +324,8 @@ class SessionStore:
     def _resolve_initial_build(
         self,
         env_key: str,
-        loaded_build: Mapping[str, Any] | None,
-    ) -> Mapping[str, Any] | None:
+        loaded_build: Mapping[str, object] | None,
+    ) -> Mapping[str, object] | None:
         if loaded_build is not None:
             return loaded_build
         if env_key and env_key != "general":
@@ -336,14 +336,14 @@ class SessionStore:
         self,
         title: str = "New Build Session",
         *,
-        character_memory: Mapping[str, Any] | None = None,
+        character_memory: Mapping[str, object] | None = None,
         env_key: str = "general",
         env_title: str = "General",
-        loaded_build: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        loaded_build: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         now = time.time()
         sid = str(uuid.uuid4())
-        mem: dict[str, Any] = {**default_character_memory(), **(dict(character_memory) if character_memory else {})}
+        mem: dict[str, object] = {**default_character_memory(), **(dict(character_memory) if character_memory else {})}
         resolved_build = self._resolve_initial_build(env_key, loaded_build)
         build_json = json.dumps(dict(resolved_build), ensure_ascii=False) if resolved_build else ""
 
@@ -375,7 +375,7 @@ class SessionStore:
         session_id: str,
         include_messages: bool = True,
         include_build: bool = True,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         with self._connect() as conn:
             row: sqlite3.Row | None = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if row is None:
@@ -385,12 +385,12 @@ class SessionStore:
 
     @staticmethod
     def _resolve_updated_memory_and_build(
-        existing: Mapping[str, Any],
-        character_memory: Mapping[str, Any] | None,
-        loaded_build: Mapping[str, Any] | None,
-    ) -> tuple[dict[str, Any], str]:
+        existing: Mapping[str, object],
+        character_memory: Mapping[str, object] | None,
+        loaded_build: Mapping[str, object] | None,
+    ) -> tuple[dict[str, object], str]:
         existing_mem = _as_str_dict(existing.get("character_memory")) or default_character_memory()
-        new_mem: dict[str, Any] = (
+        new_mem: dict[str, object] = (
             {**default_character_memory(), **dict(character_memory)}
             if character_memory is not None
             else existing_mem
@@ -402,14 +402,14 @@ class SessionStore:
     @classmethod
     def _merged_update_values(
         cls,
-        existing: Mapping[str, Any],
+        existing: Mapping[str, object],
         title: str | None,
         *,
-        character_memory: Mapping[str, Any] | None,
+        character_memory: Mapping[str, object] | None,
         env_key: str | None,
         env_title: str | None,
-        loaded_build: Mapping[str, Any] | None,
-    ) -> tuple[str, dict[str, Any], str, str, str]:
+        loaded_build: Mapping[str, object] | None,
+    ) -> tuple[str, dict[str, object], str, str, str]:
         clean_title = title.strip() if title is not None else ""
         new_title = clean_title or str(existing["title"])
         new_mem, build_json = cls._resolve_updated_memory_and_build(existing, character_memory, loaded_build)
@@ -422,11 +422,11 @@ class SessionStore:
         session_id: str,
         title: str | None = None,
         *,
-        character_memory: Mapping[str, Any] | None = None,
+        character_memory: Mapping[str, object] | None = None,
         env_key: str | None = None,
         env_title: str | None = None,
-        loaded_build: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+        loaded_build: Mapping[str, object] | None = None,
+    ) -> dict[str, object] | None:
         existing = self.get_session(session_id, include_messages=False, include_build=True)
         if existing is None:
             return None
@@ -474,19 +474,19 @@ class SessionStore:
         return cur.rowcount > 0
 
     @staticmethod
-    def _guide_owner(session: Mapping[str, Any]) -> str:
+    def _guide_owner(session: Mapping[str, object]) -> str:
         """Every chat of a build environment shares its guide; General chats have nothing in common."""
         env = str(session.get("env_key") or "general")
         return f"session:{session['id']}" if env == "general" else f"env:{env}"
 
-    def get_guide(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
+    def get_guide(self, session: Mapping[str, object]) -> dict[str, object] | None:
         with self._connect() as conn:
             row: sqlite3.Row | None = conn.execute(
                 "SELECT guide_json FROM build_guides WHERE owner = ?", (self._guide_owner(session),)
             ).fetchone()
         return _parse_optional_json_dict(str(row["guide_json"])) if row is not None else None
 
-    def set_guide(self, session: Mapping[str, Any], guide: Mapping[str, Any] | None) -> None:
+    def set_guide(self, session: Mapping[str, object], guide: Mapping[str, object] | None) -> None:
         owner = self._guide_owner(session)
         with self._connect() as conn:
             if guide is None:
@@ -497,12 +497,12 @@ class SessionStore:
                     (owner, json.dumps(dict(guide), ensure_ascii=False)),
                 )
 
-    def get_item_ratings(self, key: str) -> dict[str, Any] | None:
+    def get_item_ratings(self, key: str) -> dict[str, object] | None:
         with self._connect() as conn:
             row: sqlite3.Row | None = conn.execute("SELECT ratings_json FROM item_ratings WHERE key = ?", (key,)).fetchone()
         return _parse_optional_json_dict(str(row["ratings_json"])) if row is not None else None
 
-    def save_item_ratings(self, key: str, ratings: Mapping[str, Any]) -> None:
+    def save_item_ratings(self, key: str, ratings: Mapping[str, object]) -> None:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO item_ratings VALUES (?, ?)",
@@ -514,7 +514,7 @@ class SessionStore:
                 (MAX_SAVED_RATINGS,),
             )
 
-    def get_squire_gear(self, session: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    def get_squire_gear(self, session: Mapping[str, object]) -> dict[str, dict[str, object]]:
         with self._connect() as conn:
             row: sqlite3.Row | None = conn.execute(
                 "SELECT gear_json FROM squire_inventories WHERE owner = ?", (self._guide_owner(session),)
@@ -524,7 +524,7 @@ class SessionStore:
         raw_dict = _parse_json_dict_or_empty(str(row["gear_json"]))
         return {k: sub for k, v in raw_dict.items() if (sub := _as_str_dict(v)) is not None}
 
-    def set_squire_gear(self, session: Mapping[str, Any], gear: Mapping[str, Any] | None) -> None:
+    def set_squire_gear(self, session: Mapping[str, object], gear: Mapping[str, object] | None) -> None:
         owner = self._guide_owner(session)
         with self._connect() as conn:
             if not gear:
@@ -551,7 +551,7 @@ class SessionStore:
     def clear_agy_state(self, session_id: str) -> None:
         self.set_agy_state(session_id, "", "")
 
-    def get_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def get_messages(self, session_id: str) -> list[dict[str, object]]:
         with self._connect() as conn:
             rows: list[sqlite3.Row] = conn.execute(
                 "SELECT id, role, content, sources_json, comparisons_json, statuses_json, passive_plan_json, created_at FROM messages WHERE session_id = ? ORDER BY created_at ASC",
@@ -576,11 +576,12 @@ class SessionStore:
         session_id: str,
         role: str,
         content: str,
+        *,
         sources: Sequence[Mapping[str, str]] | None = None,
-        comparisons: Sequence[Mapping[str, Any]] | None = None,
+        comparisons: Sequence[Mapping[str, object]] | None = None,
         statuses: Sequence[str] | None = None,
-        passive_plan: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        passive_plan: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         now = time.time()
         mid = str(uuid.uuid4())
         sources_list = [dict(s) for s in sources] if sources else []
@@ -611,7 +612,7 @@ class SessionStore:
         }
 
     @staticmethod
-    def _set_if_blank(mem: dict[str, Any], key: str, value: str | None) -> bool:
+    def _set_if_blank(mem: dict[str, object], key: str, value: str | None) -> bool:
         if not value or mem.get(key):
             return False
         mem[key] = value
@@ -624,9 +625,9 @@ class SessionStore:
         class_name: str | None = None,
         ascendancy: str | None = None,
         passive_nodes: Sequence[str] | None = None,
-        parsed_items: Sequence[Mapping[str, Any]] | None = None,
+        parsed_items: Sequence[Mapping[str, object]] | None = None,
         user_text_for_title: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         session = self.get_session(session_id, include_messages=False, include_build=False)
         if session is None:
             return None
