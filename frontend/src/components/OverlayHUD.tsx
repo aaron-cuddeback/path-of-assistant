@@ -1,8 +1,5 @@
 "use client";
 
-import { connectOverlayEvents } from "@/lib/sse";
-
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Clipboard,
@@ -26,40 +23,14 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import {
-  AttachedBuildElement,
-  ClientLogState,
-  MobalyticsBuild,
-  OverlayComparisonResult,
-  OverlayPreferences,
-  OverlayStateResponse,
-  askAboutComparison,
-  clearOverlayComparison,
-  compareOverlayItem,
-  comparisonElement,
-  createSession,
-  equipOverlayItem,
-  getOverlayEventsUrl,
-  getOverlayState,
-  stopChatTurn,
-  streamChat,
-  syncLocalPoB2Build,
-  undoOverlayLocalChanges,
-  updateOverlayConfig,
-} from "@/lib/api";
-import { DrawerHotkey, hotkeyFromEvent } from "@/lib/hotkey";
+import { DrawerHotkey } from "@/lib/hotkey";
 import { SUPPORT_URL } from "@/lib/settings";
 import ComparisonCard from "./ComparisonCard";
-import { useI18n, useLocalizedGameTexts } from "@/lib/i18n";
-import { errorText, serverText, translate } from "@/lib/translate";
-import { useKeptScroll } from "@/lib/useKeptScroll";
 import MarkdownRenderer from "./MarkdownRenderer";
 import { ClientLogPathInputRow, OpacityRangeInput } from "./OverlaySettingsPanel";
 import { fmtCompact, pickDefined, swallowBridge, useOverlayFullViewModel } from "./_OverlayHUDController";
 
-
 type OverlayMode = "mini" | "compare" | "drawer";
-type DrawerTab = "compare" | "chat" | "build";
 
 interface OverlayChatMsg {
   id: string;
@@ -103,359 +74,48 @@ function getBridge(): PyWebViewBridge | null {
   return window.pywebview?.api ?? null;
 }
 
-
 type HudView = ReturnType<typeof useOverlayFullViewModel>;
-
-export function useOverlayRawStateRefs() {
-  const [isNative, setIsNative] = useState(false);
-  const [drawerKey, setDrawerKey] = useState<string>('"');
-  const [isCapturingKey, setIsCapturingKey] = useState(false);
-  const [mode, setModeState] = useState<OverlayMode>("mini");
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>("compare");
-
-  const [state, setState] = useState<OverlayStateResponse | null>(null);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>("");
-  const [clientLog, setClientLog] = useState<ClientLogState | null>(null);
-  const [prefs, setPrefs] = useState<OverlayPreferences>({
-    auto_compare_clipboard: true,
-    auto_hide_outside_poe2: false,
-    opacity: 0.94,
-    click_through: false,
-  });
-
-  // Comparison state
-  const [comparison, setComparison] = useState<OverlayComparisonResult | null>(null);
-  const [comparisonRaw, setComparisonRaw] = useState<string>("");
-  const [manualPaste, setManualPaste] = useState<string>("");
-  const [compareError, setCompareError] = useState<string>("");
-  const [isComparing, setIsComparing] = useState<boolean>(false);
-  // The background translation of the shown item never reported back (see the pending effect below)
-  const [pendingTimedOut, setPendingTimedOut] = useState<boolean>(false);
-  // Counts fresh comparisons, so copying the same item again restarts the pending wait
-  const [compareSeq, setCompareSeq] = useState<number>(0);
-
-  // "Equipped": the compared item goes into the session build as a local change
-  const [isEquipping, setIsEquipping] = useState<boolean>(false);
-  const [equipError, setEquipError] = useState<string>("");
-  const [isUndoingLocal, setIsUndoingLocal] = useState<boolean>(false);
-  const [localChangesError, setLocalChangesError] = useState<string>("");
-  const [showLocalChanges, setShowLocalChanges] = useState<boolean>(false);
-  const [confirmRefreshPoB, setConfirmRefreshPoB] = useState<boolean>(false);
-  const selectedSessionIdRef = useRef<string>("");
-
-  // Sync & settings state
-  const [isRefreshingPoB, setIsRefreshingPoB] = useState(false);
-  const [statusNotice, setStatusNotice] = useState<string>("");
-  const [customLogPath, setCustomLogPath] = useState<string>("");
-
-  // Quick AI Chat state
-  const [messages, setMessages] = useState<OverlayChatMsg[]>([]);
-  const [chatInput, setChatInput] = useState<string>("");
-  const [isStreaming, setIsStreaming] = useState<boolean>(false);
-  const [attachCompared, setAttachCompared] = useState<boolean>(true);
-  const [isStartingChat, setIsStartingChat] = useState<boolean>(false);
-  // The last session made by "New chat", so pressing it again before writing does not make another
-  const freshSessionIdRef = useRef<string>("");
-  const abortRef = useRef<AbortController | null>(null);
-  const turnIdRef = useRef<string | null>(null);
-  const { attach: chatScrollRef, follow: followChat } = useKeptScroll(messages);
-  const isDraggingOpacityRef = useRef<boolean>(false);
-  const opacitySaveTimerRef = useRef<number | null>(null);
-
-  return { isNative, setIsNative, mode, setModeState, drawerTab, setDrawerTab, drawerKey, setDrawerKey, isCapturingKey, setIsCapturingKey, state, setState, selectedSessionId, setSelectedSessionId, clientLog, setClientLog, prefs, setPrefs, comparison, setComparison, comparisonRaw, setComparisonRaw, manualPaste, setManualPaste, compareError, setCompareError, isComparing, setIsComparing, pendingTimedOut, setPendingTimedOut, compareSeq, setCompareSeq, isEquipping, setIsEquipping, equipError, setEquipError, isUndoingLocal, setIsUndoingLocal, localChangesError, setLocalChangesError, showLocalChanges, setShowLocalChanges, confirmRefreshPoB, setConfirmRefreshPoB, selectedSessionIdRef, isRefreshingPoB, setIsRefreshingPoB, statusNotice, setStatusNotice, customLogPath, setCustomLogPath, messages, setMessages, chatInput, setChatInput, isStreaming, setIsStreaming, attachCompared, setAttachCompared, isStartingChat, setIsStartingChat, freshSessionIdRef, abortRef, turnIdRef, chatScrollRef, followChat, isDraggingOpacityRef, opacitySaveTimerRef };
-}
-
-export function useOverlayModeAndNotice(s: ReturnType<typeof useOverlayRawStateRefs>) {
-  const { setModeState, setStatusNotice } = s;
-  const setMode = useCallback((next: OverlayMode) => {
-    setModeState(next);
-    const bridge = getBridge();
-    if (bridge?.set_mode) {
-      bridge.set_mode(next).catch(() => null);
-    }
-  }, []);
-
-  const flashNotice = useCallback((msg: string) => {
-    setStatusNotice(msg);
-    window.setTimeout(() => {
-      setStatusNotice((prev) => (prev === msg ? "" : prev));
-    }, 3200);
-  }, []);
-  return { setMode, flashNotice };
-}
-
-export function useOverlayBootSync(s: ReturnType<typeof useOverlayRawStateRefs>, loadState: () => void) {
-  const { selectedSessionId, selectedSessionIdRef, setIsNative, setModeState } = s;
-  useEffect(() => {
-    selectedSessionIdRef.current = selectedSessionId;
-  }, [selectedSessionId]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const nativeFlag = params.get("native") === "1" || Boolean(window.pywebview?.api);
-    setIsNative(nativeFlag);
-    if (!nativeFlag) {
-      // When previewed in a regular browser tab, open the full drawer immediately
-      setModeState("drawer");
-    }
-    loadState();
-  }, [loadState]);
-}
-
-export function useOverlayHotkeyInitAndPause(
-  s: ReturnType<typeof useOverlayRawStateRefs>,
-  flashNotice: (m: string) => void
-) {
-  const { isNative, setDrawerKey, setIsCapturingKey } = s;
-  useEffect(() => {
-    if (!isNative) return;
-    const load = () => {
-      getBridge()
-        ?.get_hotkey?.()
-        .then((res) => res?.hotkey?.label ? setDrawerKey(res.hotkey.label) : undefined)
-        .catch(() => null);
-    };
-    load();
-    window.addEventListener("pywebviewready", load);
-    return () => window.removeEventListener("pywebviewready", load);
-  }, [isNative]);
-
-  const startKeyCapture = useCallback(() => {
-    setIsCapturingKey(true);
-    getBridge()?.pause_hotkey?.(true).catch(() => null);
-  }, []);
-
-  const stopKeyCapture = useCallback(() => {
-    setIsCapturingKey(false);
-    getBridge()?.pause_hotkey?.(false).catch(() => null);
-  }, []);
-
-  const applyHotkeyResult = useCallback(
-    (res: HotkeyResult | undefined) => {
-      if (!res) return;
-      if (res.hotkey?.label) setDrawerKey(res.hotkey.label);
-      flashNotice(res.ok
-          ? translate("overlay.key_set", { key: res.hotkey.label })
-          : errorText("err.key", res.reason));
-    },
-    [flashNotice]
-  );
-
-  const resetDrawerKey = useCallback(() => {
-    getBridge()
-      ?.reset_hotkey?.()
-      .then(applyHotkeyResult)
-      .catch(() => null);
-  }, [applyHotkeyResult]);
-  return { startKeyCapture, stopKeyCapture, applyHotkeyResult, resetDrawerKey };
-}
-
-export function useOverlayClearComparison(s: ReturnType<typeof useOverlayRawStateRefs>) {
-  const { setComparison, setComparisonRaw, setManualPaste, setCompareError, setEquipError } = s;
-  const handleClearComparison = useCallback(async () => {
-    setComparison(null);
-    setComparisonRaw("");
-    setManualPaste("");
-    setCompareError("");
-    setEquipError("");
-    await clearOverlayComparison().catch(() => null);
-  }, []);
-  return handleClearComparison;
-}
-
-export function useOverlayPoBRefresh(
-  s: ReturnType<typeof useOverlayRawStateRefs>,
-  loadState: (sid?: string | null) => Promise<void>,
-  flashNotice: (m: string) => void
-) {
-  const { state, selectedSessionId, setConfirmRefreshPoB, setIsRefreshingPoB } = s;
-  const localChanges = useMemo(() => state?.build?.local_changes ?? [], [state?.build?.local_changes]);
-
-  const runRefreshPoB = useCallback(async () => {
-    setConfirmRefreshPoB(false);
-    setIsRefreshingPoB(true);
-    try {
-      const res = await syncLocalPoB2Build(selectedSessionId ? selectedSessionId : undefined);
-      await loadState((res.session?.id ? res.session.id : selectedSessionId));
-      flashNotice(
-        res.replaced_local_changes
-          ? translate("overlay.synced_replaced", { n: res.replaced_local_changes })
-          : translate("overlay.synced")
-      );
-    } catch (err) {
-      flashNotice(errorText("err.refresh", err));
-    } finally {
-      setIsRefreshingPoB(false);
-    }
-  }, [flashNotice, loadState, selectedSessionId]);
-  return { localChanges, runRefreshPoB };
-}
-
-export function useOverlayRefreshTrigger(
-  localChanges: OverlayLocalChange[],
-  setConfirmRefreshPoB: (v: boolean) => void,
-  runRefreshPoB: () => Promise<void>
-) {
-  const handleRefreshPoB = useCallback(() => {
-    if (localChanges.length > 0) {
-      setConfirmRefreshPoB(true);
-      return;
-    }
-    void runRefreshPoB();
-  }, [localChanges.length, runRefreshPoB]);
-  return handleRefreshPoB;
-}
-
-export function useOverlayUndoAndSession(
-  s: ReturnType<typeof useOverlayRawStateRefs>,
-  loadState: (sid?: string | null) => Promise<void>,
-  flashNotice: (m: string) => void,
-  handleManualCompare: (raw: string) => Promise<void>
-) {
-  const { state, isUndoingLocal, setIsUndoingLocal, setLocalChangesError, setShowLocalChanges, setSelectedSessionId, comparisonRaw } = s;
-  const handleUndoLocalChanges = useCallback(async () => {
-    const sessionId = state?.active_session?.id;
-    if (!sessionId || isUndoingLocal) return;
-    setIsUndoingLocal(true);
-    setLocalChangesError("");
-    try {
-      const res = await undoOverlayLocalChanges(sessionId);
-      await loadState(sessionId);
-      setShowLocalChanges(false);
-      flashNotice(serverText(res.message));
-    } catch (err) {
-      setLocalChangesError(errorText("err.undo", err));
-    } finally {
-      setIsUndoingLocal(false);
-    }
-  }, [flashNotice, isUndoingLocal, loadState, state?.active_session?.id]);
-
-  const handleSessionChange = useCallback(
-    async (newId: string) => {
-      setSelectedSessionId(newId);
-      await loadState(newId);
-      if (comparisonRaw) {
-        void handleManualCompare(comparisonRaw);
-      }
-    },
-    [comparisonRaw, handleManualCompare, loadState]
-  );
-  return { handleUndoLocalChanges, handleSessionChange };
-}
-
-export function useOverlayOpacitySlider(s: ReturnType<typeof useOverlayRawStateRefs>) {
-  const { isDraggingOpacityRef, setPrefs, opacitySaveTimerRef } = s;
-  const handleOpacityChange = useCallback((nextOpacity: number) => {
-    const clamped = Math.max(0.35, Math.min(1, nextOpacity));
-    isDraggingOpacityRef.current = true;
-    // Update slider thumb immediately (zero lag!)
-    setPrefs((prev) => ({ ...prev, opacity: clamped }));
-    const bridge = getBridge();
-    if (bridge?.set_opacity) {
-      bridge.set_opacity(clamped).catch(() => null);
-    }
-    if (opacitySaveTimerRef.current) {
-      window.clearTimeout(opacitySaveTimerRef.current);
-    }
-    opacitySaveTimerRef.current = window.setTimeout(() => {
-      isDraggingOpacityRef.current = false;
-      updateOverlayConfig({ opacity: clamped }).catch(() => null);
-    }, 180);
-  }, []);
-  return handleOpacityChange;
-}
-
-export function buildOverlayChatPayload(state: { build?: OverlayBuildSummary | null } | null): Record<string, unknown> | null {
-    if (!state?.build) return null;
-    const buildPayload: MobalyticsBuild = {
-      url: state.build.url,
-      title: state.build.title,
-      author: "",
-      tags: [],
-      guide_notes: state.build.guide_notes ?? "",
-      pob_stats: state.build.pob_stats,
-      pob_config: state.build.pob_config,
-      variants: [
-        {
-          id: "active",
-          title: state.build.title,
-          items: state.build.items,
-          swap_items: state.build.swap_items,
-          skills: state.build.skills,
-          passives: {
-            total_selected: state.build.keystones.length + state.build.notables.length,
-            selected_ids: [],
-            keystones: state.build.keystones,
-            notables: state.build.notables,
-          },
-        },
-      ],
-    };
-    return { ...buildPayload };
-}
-
-export function useOverlayAskAndStats(
-  s: ReturnType<typeof useOverlayRawStateRefs>,
-  localChanges: OverlayLocalChange[],
-  setMode: (m: OverlayMode) => void,
-  sendOverlayPrompt: (q: string, inc?: boolean) => void
-) {
-  const { t, ts } = useI18n();
-  const { comparison, setDrawerTab, state } = s;
-  const askAIAboutComparedItem = useCallback(() => {
-    if (!comparison) return;
-    setDrawerTab("chat");
-    setMode("drawer");
-    sendOverlayPrompt(askAboutComparison(comparison).prompt, true);
-  }, [comparison, sendOverlayPrompt, setMode]);
-
-  const pobOff = state?.build?.pob_stats?.offence;
-  const pobDef = state?.build?.pob_stats?.defence;
-  const pobRes = state?.build?.pob_stats?.resistances;
-
-  const { locName } = useLocalizedGameTexts(
-    [
-      comparison?.candidate.name,
-      comparison?.candidate.base_type,
-      ...localChanges.flatMap((c) => [c.item, c.replaced]),
-      ...(state?.build?.keystones ?? []).map((k) => k.name),
-    ].filter((name): name is string => Boolean(name)),
-    []
-  );
-  const itemWas = (name: string) => t("local.was", { name: locName(name) });
-  return { t, ts, askAIAboutComparedItem, pobOff, pobDef, pobRes, locName, itemWas };
-}
 
 const RES_NAMES: Record<string, string> = { F: "Fire", C: "Cold", L: "Lightning" };
 
-const resTone = (label: string, val: number, color: string) =>
-  label !== "Ch" && val < 75 ? "border border-rose-500/50 bg-rose-500/20 text-rose-200" : "border border-[#2e1b1d] bg-[#140b0c] " + color;
+export default function OverlayHUD() {
+  const v = useOverlayFullViewModel();
+  if (v.mode === "mini") return renderMiniHud(v);
+  if (v.mode === "compare") return renderComparePopup(v);
+  return renderDrawerHud(v);
+}
 
-function renderResBadge(ts: HudView["ts"], label: string, val: number | null | undefined, color: string) {
-  if (typeof val !== "number") return null;
+  const renderResBadge = (ts: HudView["ts"], label: string, val: number | null | undefined, color: string) => {
+    if (val === null || val === undefined) return null;
+    const low = label !== "Ch" && val < 75;
     return (
       <span
-        className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold ${resTone(label, val, color)}`}
+        className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
+          low
+            ? "border border-rose-500/50 bg-rose-500/20 text-rose-200"
+            : "border border-[#2e1b1d] bg-[#140b0c] " + color
+        }`}
         title={`${ts(`${RES_NAMES[label] ?? "Chaos"} res`)}: ${val}%`}
       >
         <span className="opacity-70">{label}</span>
         <span>{val}%</span>
       </span>
     );
-}
+  };
 
-const fmtChangeSummary = (c: HudView["localChanges"][number], v: HudView) =>
-  `${v.ts(c.slot_label)}: ${v.locName(c.item)}${c.replaced ? ` (${v.itemWas(c.replaced)})` : ""}`;
-
-function LocalUndoAndHeader(v: HudView) {
-  const { localChanges, setShowLocalChanges, isUndoingLocal, handleUndoLocalChanges, t } = v;
-  const summary = localChanges.map((c) => fmtChangeSummary(c, v)).join("\n");
-  return (
+  // Items equipped from the overlay or the chat since the last PoB2 import, with the undo control
+  const renderLocalChanges = (v: HudView) => {
+    const { localChanges, ts, locName, itemWas, showLocalChanges, setShowLocalChanges, isUndoingLocal, handleUndoLocalChanges, localChangesError, t } = v;
+    if (localChanges.length === 0) return null;
+    const summary = localChanges
+      .map((c) => `${ts(c.slot_label)}: ${locName(c.item)}${c.replaced ? ` (${itemWas(c.replaced)})` : ""}`)
+      .join("\n");
+    return (
+      <div className="border-b border-[#4a3720] bg-[#17100a] px-3 py-1.5 text-[11px]" data-local-changes={localChanges.length}>
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setShowLocalChanges((v) => !v)}
+            onClick={() => setShowLocalChanges((prev) => !prev)}
             title={summary}
             className="shrink-0 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-200 transition hover:border-amber-400"
           >
@@ -475,10 +135,6 @@ function LocalUndoAndHeader(v: HudView) {
             {t("local.undo_all")}
           </button>
         </div>
-  );
-}
-
-const LocalChangesList = ({ showLocalChanges, localChanges, ts, locName, itemWas }: HudView) => (<>
         {showLocalChanges && (
           <ul className="mt-1.5 space-y-0.5 text-[10.5px] text-[#d6c9bf]">
             {localChanges.map((c, i) => (
@@ -489,21 +145,27 @@ const LocalChangesList = ({ showLocalChanges, localChanges, ts, locName, itemWas
             ))}
           </ul>
         )}
-</>);
-
-function renderLocalChanges(v: HudView) {
-  const { localChanges, localChangesError } = v;
-    if (localChanges.length === 0) return null;
-    return (
-      <div className="border-b border-[#4a3720] bg-[#17100a] px-3 py-1.5 text-[11px]" data-local-changes={localChanges.length}>
-        {LocalUndoAndHeader(v)}
-        {LocalChangesList(v)}
         {localChangesError && <div className="mt-1 text-[10.5px] text-rose-300">{localChangesError}</div>}
       </div>
     );
-}
+  };
 
-const MiniLeftZone = ({ clientLog }: HudView) => (<>
+  // =========================================================================
+  // RENDER MODE 1: ULTRA-COMPACT MINI FLOATING HUD PILL (340 x 38)
+  // =========================================================================
+  function renderMiniHud(v: HudView) {
+    const { prefs, clientLog, pobOff, t } = v;
+    return (
+      <div
+        className={`flex h-screen w-screen items-center justify-between gap-1.5 overflow-hidden border px-2 select-none ${
+          prefs.click_through
+            ? "border-[#dfba78]/35 bg-[#0b0607]/85"
+            : "border-[#543427] bg-[#0b0607]/95"
+        }`}
+      >
+        {/* Draggable handle + Zone / DPS */}
+        <div className="pywebview-drag-region flex min-w-0 flex-1 cursor-grab items-center gap-1.5 active:cursor-grabbing">
+          <GripVertical className="h-3 w-3 shrink-0 text-[#8a7066]" />
           {clientLog?.zone ? (
             <span className="flex min-w-0 items-center gap-1 truncate text-[11px] font-medium text-[#f2e8dc]">
               <MapPin className="h-2.5 w-2.5 shrink-0 text-[#dfba78]" />
@@ -519,9 +181,6 @@ const MiniLeftZone = ({ clientLog }: HudView) => (<>
               PoA HUD
             </span>
           )}
-</>);
-
-const MiniDpsSpan = ({ pobOff, t }: HudView) => (<>
           {pobOff?.dps ? (
             <span className="shrink-0 font-mono text-[10.5px] font-semibold text-[#f3cf88]">
               · {fmtCompact(pobOff.dps)}
@@ -532,9 +191,16 @@ const MiniDpsSpan = ({ pobOff, t }: HudView) => (<>
               ) : null}
             </span>
           ) : null}
-</>);
+        </div>
 
-const MiniControls = ({ prefs, drawerKey, handleClipboardButton, setMode, updatePref, isNative, t }: HudView) => (
+        {/* Compact Controls */}
+        {MiniControls(v)}
+      </div>
+    );
+  }
+
+  function MiniControls({ prefs, drawerKey, handleClipboardButton, setMode, updatePref, isNative, t }: HudView) {
+    return (
         <div className="flex shrink-0 items-center gap-1">
           {prefs.click_through ? (
             <span
@@ -584,31 +250,14 @@ const MiniControls = ({ prefs, drawerKey, handleClipboardButton, setMode, update
             </>
           )}
         </div>
-);
-
-function renderMiniHud(v: HudView) {
-  const { prefs } = v;
-    return (
-      <div
-        className={`flex h-screen w-screen items-center justify-between gap-1.5 overflow-hidden border px-2 select-none ${
-          prefs.click_through
-            ? "border-[#dfba78]/35 bg-[#0b0607]/85"
-            : "border-[#543427] bg-[#0b0607]/95"
-        }`}
-      >
-        {/* Draggable handle + Zone / DPS */}
-        <div className="pywebview-drag-region flex min-w-0 flex-1 cursor-grab items-center gap-1.5 active:cursor-grabbing">
-          <GripVertical className="h-3 w-3 shrink-0 text-[#8a7066]" />
-          {MiniLeftZone(v)}
-          {MiniDpsSpan(v)}
-        </div>
-        {MiniControls(v)}
-      </div>
     );
-}
+  }
 
-function renderComparisonCard(v: HudView) {
-  const { comparison, comparisonRaw, pendingTimedOut, isEquipping, equipError, handleClipboardButton, handleManualCompare, handleClearComparison, handleEquipped, askAIAboutComparedItem, t } = v;
+  // =========================================================================
+  // SHARED COMPARISON CARD COMPONENT (used in both Compare Popup & Drawer)
+  // =========================================================================
+  const renderComparisonCard = (v: HudView) => {
+    const { comparison, comparisonRaw, pendingTimedOut, isEquipping, equipError, handleClipboardButton, handleManualCompare, handleClearComparison, handleEquipped, askAIAboutComparedItem, t } = v;
     if (!comparison) {
       return (
         <div className="rounded-lg border border-dashed border-[#3b2224] bg-[#100809]/80 p-4 text-center">
@@ -644,10 +293,13 @@ function renderComparisonCard(v: HudView) {
         onAskAI={askAIAboutComparedItem}
       />
     );
-}
+  };
 
-function renderComparePopup(v: HudView) {
-  const { setDrawerTab, setMode, drawerKey, isNative, t } = v;
+  // =========================================================================
+  // RENDER MODE 2: INSTANT ITEM COMPARE POPUP
+  // =========================================================================
+  function renderComparePopup(v: HudView) {
+    const { setDrawerTab, setMode, drawerKey, isNative, t } = v;
     return (
       <div className="flex h-screen w-screen flex-col overflow-hidden rounded-xl border border-[#5c392a] bg-[#0b0607]/95 text-[#efe6da] shadow-2xl backdrop-blur-md">
         <div className="flex items-center justify-between border-b border-[#2e1a1c] bg-[#12090a] px-3 py-2">
@@ -690,17 +342,47 @@ function renderComparePopup(v: HudView) {
             )}
           </div>
         </div>
+
         {renderLocalChanges(v)}
         <div className="flex-1 overflow-y-auto p-3">{renderComparisonCard(v)}</div>
+
         <div className="flex items-center justify-between border-t border-[#241416] bg-[#0e0708] px-3 py-1.5 font-mono text-[10px] text-[#7f6d68]">
           <span>Esc: {t("overlay.mini_hud")} · {drawerKey}: {t("overlay.drawer")} · Ctrl+C: {t("overlay.auto_compare_short")}</span>
           <span>{t("overlay.tos_safe")}</span>
         </div>
       </div>
     );
-}
+  }
 
-const DrawerHeader = ({ clientLog, setMode, isNative, t }: HudView) => (
+  // =========================================================================
+  // RENDER MODE 3: FULL OVERLAY DRAWER (Alt+A)
+  // =========================================================================
+  function renderDrawerHud(v: HudView) {
+    const { isNative, drawerTab } = v;
+    return (
+    <div
+      className={`flex flex-col overflow-hidden bg-[#0b0607]/95 text-[#efe6da] backdrop-blur-md ${
+        isNative
+          ? "h-screen w-screen rounded-xl border border-[#5c392a] shadow-2xl"
+          : "mx-auto my-4 h-[min(760px,calc(100vh-32px))] w-[min(490px,calc(100vw-24px))] rounded-xl border border-[#5c392a] shadow-2xl"
+      }`}
+    >
+      {/* Header */}
+      {DrawerHeader(v)}
+      {/* Live PoB2 Stat Strip */}
+      {DrawerStatStrip(v)}
+      {renderLocalChanges(v)}
+      {/* Navigation Tabs */}
+      {DrawerTabsAndNotice(v)}
+      {drawerTab === "compare" ? CompareTab(v) : drawerTab === "chat" ? ChatTab(v) : BuildTab(v)}
+      {/* Footer */}
+      {DrawerFooter(v)}
+    </div>
+    );
+  }
+
+  function DrawerHeader({ clientLog, setMode, isNative, t }: HudView) {
+    return (
       <div className="flex items-center justify-between gap-2 border-b border-[#2e1a1c] bg-[#12090a] px-3 py-2">
         <div className="pywebview-drag-region flex min-w-0 flex-1 cursor-grab items-center gap-2 active:cursor-grabbing">
           <GripVertical className="h-3.5 w-3.5 shrink-0 text-[#7d6862]" />
@@ -739,9 +421,13 @@ const DrawerHeader = ({ clientLog, setMode, isNative, t }: HudView) => (
           )}
         </div>
       </div>
-);
+    );
+  }
 
-const DrawerOffence = ({ pobOff, t }: HudView) => (<>
+  function DrawerStatStrip({ pobOff, pobDef, pobRes, t, ts }: HudView) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#241416] bg-[#0f0809] px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
           {pobOff?.dps ? (
             <span className="font-semibold text-[#f3cf88]">
               DPS {fmtCompact(pobOff.dps)}
@@ -754,14 +440,6 @@ const DrawerOffence = ({ pobOff, t }: HudView) => (<>
           ) : (
             <span className="text-[#8a7671]">{t("overlay.no_build")}</span>
           )}
-</>);
-
-const DrawerStatStrip = (v: HudView) => {
-  const { pobDef, pobRes, ts } = v;
-  return (
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#241416] bg-[#0f0809] px-3 py-1.5">
-        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-          {DrawerOffence(v)}
           {pobDef?.life ? (
             <span className="text-[#ef8a8a]">{ts("Life")} {fmtCompact(pobDef.life)}</span>
           ) : null}
@@ -779,10 +457,12 @@ const DrawerStatStrip = (v: HudView) => {
           {renderResBadge(ts, "Ch", pobRes?.chaos, "text-[#d8b4fe]")}
         </div>
       </div>
-  );
-};
+    );
+  }
 
-const DrawerTabsAndNotice = ({ drawerTab, setDrawerTab, statusNotice, t }: HudView) => (<>
+  function DrawerTabsAndNotice({ drawerTab, setDrawerTab, statusNotice, t }: HudView) {
+    return (
+      <>
       <div className="grid grid-cols-3 border-b border-[#2a1719] bg-[#110809] text-xs font-medium">
         {(
           [
@@ -817,12 +497,17 @@ const DrawerTabsAndNotice = ({ drawerTab, setDrawerTab, statusNotice, t }: HudVi
           <span>{statusNotice}</span>
         </div>
       )}
-</>);
+      </>
+    );
+  }
 
-const CompareTabTop = (v: HudView) => {
-  const { compareError, manualPaste, setManualPaste, handleClipboardButton, t } = v;
-  return (<>
+  // TAB 1: ITEM COMPARE
+  function CompareTab(v: HudView) {
+    const { compareError, manualPaste, setManualPaste, handleClipboardButton, handleManualCompare, isComparing, t } = v;
+    return (
+        <div className="flex-1 space-y-3 overflow-y-auto p-3">
           {renderComparisonCard(v)}
+
           {compareError && (
             <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200">
               {compareError}
@@ -854,17 +539,6 @@ const CompareTabTop = (v: HudView) => {
                 </button>
               </div>
             </div>
-          </div>
-  </>);
-};
-
-const CompareTab = (v: HudView) => {
-  const { manualPaste, setManualPaste, handleManualCompare, isComparing, t } = v;
-  const canSub = !isComparing && Boolean(manualPaste.trim());
-  return (
-        <div className="flex-1 space-y-3 overflow-y-auto p-3">
-          {CompareTabTop(v)}
-          <div className="rounded-lg border border-[#2c191b] bg-[#100809] p-2.5">
             <textarea
               value={manualPaste}
               onChange={(e) => setManualPaste(e.target.value)}
@@ -879,7 +553,7 @@ const CompareTab = (v: HudView) => {
             />
             <button
               type="button"
-              disabled={!canSub}
+              disabled={isComparing || !manualPaste.trim()}
               onClick={() => handleManualCompare(manualPaste)}
               className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded border border-[#4c2d23] bg-[#1a0e10] py-1.5 text-xs font-medium text-[#dfba78] transition hover:border-[#dfba78] disabled:opacity-50"
             >
@@ -892,18 +566,21 @@ const CompareTab = (v: HudView) => {
             </button>
           </div>
         </div>
-  );
-};
+    );
+  }
 
-function ChatTabHeader({ state, isStreaming, isStartingChat, handleNewChat, t }: HudView) {
-  const heading = state?.active_session?.env_title ? state.active_session.env_title : t("overlay.no_build");
-  const busy = isStreaming || isStartingChat;
-  return (
+  // TAB 2: QUICK AI CHAT
+  function ChatTab(v: HudView) {
+    const { state, isStreaming, isStartingChat, handleNewChat, t } = v;
+    return (
+        <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center justify-between gap-2 border-b border-[#241416] px-3 py-1.5">
-            <span className="min-w-0 truncate text-[11px] text-[#9b8984]">{heading}</span>
+            <span className="min-w-0 truncate text-[11px] text-[#9b8984]">
+              {state?.active_session?.env_title || t("overlay.no_build")}
+            </span>
             <button
               type="button"
-              disabled={busy}
+              disabled={isStreaming || isStartingChat}
               onClick={handleNewChat}
               title={t("overlay.new_chat_tip")}
               className="inline-flex shrink-0 items-center gap-1 rounded border border-[#543427] bg-[#1a0e10] px-2 py-1 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78] disabled:opacity-50"
@@ -916,16 +593,31 @@ function ChatTabHeader({ state, isStreaming, isStartingChat, handleNewChat, t }:
               {t("nav.new_chat")}
             </button>
           </div>
-  );
-}
+          {ChatMessagesFeed(v)}
+          {ChatInputFooter(v)}
+        </div>
+    );
+  }
 
-function ChatAssistantBody({ m, t }: { m: OverlayChatMsg; t: HudView["t"] }) {
-  if (m.error) return <span className="text-rose-300">{m.error}</span>;
-  if (m.content) return <div className="prose prose-invert max-w-none text-xs leading-relaxed"><MarkdownRenderer content={m.content} /></div>;
-  return <span className="inline-flex items-center gap-1.5 text-[#a69590]"><Loader2 className="h-3 w-3 animate-spin text-[#dfba78]" />{t("overlay.thinking")}</span>;
-}
+  function ChatAssistantBody({ m, t }: { m: OverlayChatMsg; t: HudView["t"] }) {
+    if (m.error) return <span className="text-rose-300">{m.error}</span>;
+    if (m.content) {
+      return (
+        <div className="prose prose-invert max-w-none text-xs leading-relaxed">
+          <MarkdownRenderer content={m.content} />
+        </div>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 text-[#a69590]">
+        <Loader2 className="h-3 w-3 animate-spin text-[#dfba78]" />
+        {t("overlay.thinking")}
+      </span>
+    );
+  }
 
-const ChatMessagesFeed = ({ chatScrollRef, messages, sendOverlayPrompt, t }: HudView) => (
+  function ChatMessagesFeed({ chatScrollRef, messages, sendOverlayPrompt, t }: HudView) {
+    return (
           <div ref={chatScrollRef} className="flex-1 space-y-2.5 overflow-y-auto p-3">
             {messages.length === 0 ? (
               <div className="space-y-2.5 pt-2">
@@ -964,12 +656,13 @@ const ChatMessagesFeed = ({ chatScrollRef, messages, sendOverlayPrompt, t }: Hud
               ))
             )}
           </div>
-);
+    );
+  }
 
-function ChatAttachBox({ comparison, attachCompared, setAttachCompared, locName, t }: HudView) {
-  if (!comparison) return null;
-  const cand = pickDefined(comparison.candidate.name, comparison.candidate.base_type ?? "");
-  return (
+  function ChatInputFooter({ comparison, attachCompared, setAttachCompared, locName, chatInput, setChatInput, sendOverlayPrompt, isStreaming, stopStream, t }: HudView) {
+    return (
+          <div className="border-t border-[#2a1719] bg-[#100809] p-2.5">
+            {comparison && (
               <label className="mb-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-[#b9a59e]">
                 <input
                   type="checkbox"
@@ -980,21 +673,11 @@ function ChatAttachBox({ comparison, attachCompared, setAttachCompared, locName,
                 <span className="truncate">
                   {t("overlay.attach")}{" "}
                   <strong className="text-[#dfba78]">
-                    {locName(cand)}
+                    {locName(pickDefined(comparison.candidate.name, comparison.candidate.base_type ?? ""))}
                   </strong>
                 </span>
               </label>
-  );
-}
-
-const ChatTab = (v: HudView) => {
-  const { chatInput, setChatInput, sendOverlayPrompt, isStreaming, stopStream, t } = v;
-  return (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {ChatTabHeader(v)}
-          {ChatMessagesFeed(v)}
-          <div className="border-t border-[#2a1719] bg-[#100809] p-2.5">
-            {ChatAttachBox(v)}
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1030,11 +713,29 @@ const ChatTab = (v: HudView) => {
               )}
             </form>
           </div>
-        </div>
-  );
-};
+    );
+  }
 
-const BuildCardHeaderAndConfirm = ({ isRefreshingPoB, handleRefreshPoB, confirmRefreshPoB, localChanges, runRefreshPoB, setConfirmRefreshPoB, t }: HudView) => (<>
+  // TAB 3: BUILD, CLIENT.TXT LOG & OVERLAY HUD SETTINGS
+  function BuildTab(v: HudView) {
+    return (
+        <div className="flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+          {/* Active Build Session + 1-click PoB2 Sync */}
+          {BuildActiveCard(v)}
+
+          {/* Client.txt Live Tracker */}
+          {ClientLogCard(v)}
+
+          {/* Overlay Behavior & Hotkeys */}
+          {ControlsCard(v)}
+        </div>
+    );
+  }
+
+  function BuildActiveCard(v: HudView) {
+    const { isRefreshingPoB, handleRefreshPoB, confirmRefreshPoB, localChanges, runRefreshPoB, setConfirmRefreshPoB, state, selectedSessionId, handleSessionChange, t } = v;
+    return (
+          <div className="rounded-lg border border-[#382123] bg-[#110809] p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
               <span className="font-serif text-xs font-semibold text-[#dfba78]">
                 {t("overlay.active_build")}
@@ -1071,37 +772,36 @@ const BuildCardHeaderAndConfirm = ({ isRefreshingPoB, handleRefreshPoB, confirmR
                 </div>
               </div>
             )}
-</>);
 
-const sessionOptionLabel = (s: OverlayStateResponse["sessions"][number], t: HudView["t"]) =>
-  s.env_key === "general" ? t("nav.general") : (s.env_title ? s.env_title : s.title);
-
-function BuildSessionSelect({ state, selectedSessionId, handleSessionChange, t }: HudView) {
-  const sessions = state?.sessions ?? [];
-  if (sessions.length === 0) {
-    return (
-              <p className="text-[11px] text-[#9b8984]">
-                {t("overlay.no_sessions", { sync: t("nav.sync_pob") })}
-              </p>
-    );
-  }
-  return (
+            {state?.sessions && state.sessions.length > 0 ? (
               <select
                 value={selectedSessionId}
                 onChange={(e) => handleSessionChange(e.target.value)}
                 className="w-full rounded border border-[#362022] bg-[#090506] px-2 py-1.5 text-xs text-[#efe6da] focus:border-[#dfba78] focus:outline-none"
               >
-                {sessions.map((s) => <option key={s.id} value={s.id}>{sessionOptionLabel(s, t)}</option>)}
+                {state.sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.env_key === "general" ? t("nav.general") : s.env_title || s.title}
+                  </option>
+                ))}
               </select>
-  );
-}
+            ) : (
+              <p className="text-[11px] text-[#9b8984]">
+                {t("overlay.no_sessions", { sync: t("nav.sync_pob") })}
+              </p>
+            )}
 
-function BuildKeystonesRow({ state, locName }: HudView) {
-  const ks = state?.build?.keystones;
-  if (!ks || ks.length === 0) return null;
-  return (
+            {BuildKeystonesRow(v)}
+          </div>
+    );
+  }
+
+  function BuildKeystonesRow({ state, locName }: HudView) {
+    return (
+      <>
+            {state?.build?.keystones && state.build.keystones.length > 0 && (
               <div className="mt-2.5 flex flex-wrap gap-1">
-                {ks.map((k) => (
+                {state.build.keystones.map((k) => (
                   <span
                     key={k.name}
                     className="rounded border border-[#5c3d24] bg-[#1c130d] px-1.5 py-0.5 text-[10.5px] text-[#ecc681]"
@@ -1110,10 +810,30 @@ function BuildKeystonesRow({ state, locName }: HudView) {
                   </span>
                 ))}
               </div>
-  );
-}
+            )}
+      </>
+    );
+  }
 
-const ClientLogZone = ({ clientLog, t }: HudView) => (<>
+  function ClientLogCard({ clientLog, customLogPath, setCustomLogPath, updatePref, t }: HudView) {
+    return (
+          <div className="rounded-lg border border-[#382123] bg-[#110809] p-3">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 font-serif text-xs font-semibold text-[#dfba78]">
+                <MapPin className="h-3.5 w-3.5" />
+                {t("overlay.log_title")}
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                  clientLog?.found
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-zinc-700/30 text-zinc-400"
+                }`}
+              >
+                {t(clientLog?.found ? "overlay.connected" : "overlay.not_found")}
+              </span>
+            </div>
+
             {clientLog?.zone ? (
               <div className="mb-2 space-y-1 text-[11.5px]">
                 <div className="flex items-center justify-between">
@@ -1137,29 +857,7 @@ const ClientLogZone = ({ clientLog, t }: HudView) => (<>
                 {t("overlay.log_readonly")}
               </p>
             )}
-</>);
 
-function ClientLogCard(v: HudView) {
-  const { clientLog, customLogPath, setCustomLogPath, updatePref, t } = v;
-  const found = Boolean(clientLog?.found);
-  return (
-          <div className="rounded-lg border border-[#382123] bg-[#110809] p-3">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="flex items-center gap-1.5 font-serif text-xs font-semibold text-[#dfba78]">
-                <MapPin className="h-3.5 w-3.5" />
-                {t("overlay.log_title")}
-              </span>
-              <span
-                className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
-                  found
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-zinc-700/30 text-zinc-400"
-                }`}
-              >
-                {t(found ? "overlay.connected" : "overlay.not_found")}
-              </span>
-            </div>
-            {ClientLogZone(v)}
             <ClientLogPathInputRow
               value={customLogPath}
               onChange={setCustomLogPath}
@@ -1167,77 +865,12 @@ function ClientLogCard(v: HudView) {
               buttonClassName="shrink-0 rounded border border-[#4c2d23] bg-[#1a0e10] px-2 py-1 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78]"
             />
           </div>
-  );
-}
+    );
+  }
 
-function HotkeyResetButton({ drawerKey, isCapturingKey, resetDrawerKey, t }: HudView) {
-  if (drawerKey === '"' || isCapturingKey) return null;
-  return (
-                    <button
-                      type="button"
-                      onClick={resetDrawerKey}
-                      title={`${t("common.reset")} (")`}
-                      className="rounded border border-[#382123] px-1.5 py-1 text-[10.5px] text-[#8f7a74] hover:border-[#dfba78] hover:text-[#dfba78]"
-                    >
-                      {t("common.reset")}
-                    </button>
-  );
-}
-
-function NativeHotkeyCapture(v: HudView) {
-  const { isCapturingKey, stopKeyCapture, startKeyCapture, drawerKey, t } = v;
-  return (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[#d6c9bf]">{t("overlay.drawer_key")}</span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={isCapturingKey ? stopKeyCapture : startKeyCapture}
-                    title={t("overlay.key_tip")}
-                    className={`min-w-[84px] rounded border px-2 py-1 font-mono text-[11px] font-semibold transition ${
-                      isCapturingKey
-                        ? "animate-pulse border-[#dfba78] bg-[#2a1a12] text-[#fff7ef]"
-                        : "border-[#4c2d23] bg-[#1a0e10] text-[#dfba78] hover:border-[#dfba78]"
-                    }`}
-                  >
-                    {isCapturingKey ? t("overlay.press_key") : drawerKey}
-                  </button>
-                  {HotkeyResetButton(v)}
-                </div>
-              </div>
-  );
-}
-
-const NativeQuitRow = ({ isNative, updatePref, prefs, t }: HudView) => (<>
-            {isNative && (
-              <div className="flex gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => updatePref({ click_through: true })}
-                  className="flex flex-1 items-center justify-center gap-1 rounded border border-[#4c2d23] bg-[#190e10] py-1.5 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78]"
-                >
-                  <Lock className="h-3 w-3" />
-                  {t("overlay.lock_mini")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => swallowBridge(getBridge()?.close_overlay?.())}
-                  className="flex items-center justify-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-                >
-                  {prefs.auto_hide_outside_poe2 ? (
-                    <EyeOff className="h-3 w-3" />
-                  ) : (
-                    <Eye className="h-3 w-3" />
-                  )}
-                  {t("overlay.quit")}
-                </button>
-              </div>
-            )}
-</>);
-
-const ControlsCard = (v: HudView) => {
-  const { prefs, updatePref, handleOpacityChange, isNative, drawerKey, t } = v;
-  return (
+  function ControlsCard(v: HudView) {
+    const { prefs, updatePref, handleOpacityChange, isNative, isCapturingKey, stopKeyCapture, startKeyCapture, drawerKey, resetDrawerKey, t } = v;
+    return (
           <div className="space-y-2.5 rounded-lg border border-[#382123] bg-[#110809] p-3">
             <div className="font-serif text-xs font-semibold text-[#dfba78]">
               {t("overlay.controls")}
@@ -1272,7 +905,37 @@ const ControlsCard = (v: HudView) => {
               </div>
               <OpacityRangeInput opacity={prefs.opacity} onChange={handleOpacityChange} />
             </div>
-            {isNative && NativeHotkeyCapture(v)}
+
+            {isNative && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#d6c9bf]">{t("overlay.drawer_key")}</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={isCapturingKey ? stopKeyCapture : startKeyCapture}
+                    title={t("overlay.key_tip")}
+                    className={`min-w-[84px] rounded border px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                      isCapturingKey
+                        ? "animate-pulse border-[#dfba78] bg-[#2a1a12] text-[#fff7ef]"
+                        : "border-[#4c2d23] bg-[#1a0e10] text-[#dfba78] hover:border-[#dfba78]"
+                    }`}
+                  >
+                    {isCapturingKey ? t("overlay.press_key") : drawerKey}
+                  </button>
+                  {drawerKey !== '"' && !isCapturingKey && (
+                    <button
+                      type="button"
+                      onClick={resetDrawerKey}
+                      title={`${t("common.reset")} (")`}
+                      className="rounded border border-[#382123] px-1.5 py-1 text-[10.5px] text-[#8f7a74] hover:border-[#dfba78] hover:text-[#dfba78]"
+                    >
+                      {t("common.reset")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-1.5 pt-1 font-mono text-[10.5px] text-[#b29e98]">
               <div className="rounded border border-[#291719] bg-[#0b0607] px-2 py-1">
                 <strong className="text-[#dfba78]">{drawerKey}</strong> {t("overlay.toggle_drawer")}
@@ -1287,24 +950,42 @@ const ControlsCard = (v: HudView) => {
                 <strong className="text-[#dfba78]">×</strong> {t("overlay.quit")}
               </div>
             </div>
+
             {NativeQuitRow(v)}
           </div>
-  );
-};
+    );
+  }
 
-const BuildTab = (v: HudView) => (
-        <div className="flex-1 space-y-3 overflow-y-auto p-3 text-xs">
-          <div className="rounded-lg border border-[#382123] bg-[#110809] p-3">
-            {BuildCardHeaderAndConfirm(v)}
-            {BuildSessionSelect(v)}
-            {BuildKeystonesRow(v)}
-          </div>
-          {ClientLogCard(v)}
-          {ControlsCard(v)}
-        </div>
-);
+  function NativeQuitRow({ isNative, updatePref, prefs, t }: HudView) {
+    if (!isNative) return null;
+    return (
+              <div className="flex gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => updatePref({ click_through: true })}
+                  className="flex flex-1 items-center justify-center gap-1 rounded border border-[#4c2d23] bg-[#190e10] py-1.5 text-[11px] font-medium text-[#dfba78] hover:border-[#dfba78]"
+                >
+                  <Lock className="h-3 w-3" />
+                  {t("overlay.lock_mini")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => swallowBridge(getBridge()?.close_overlay?.())}
+                  className="flex items-center justify-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                >
+                  {prefs.auto_hide_outside_poe2 ? (
+                    <EyeOff className="h-3 w-3" />
+                  ) : (
+                    <Eye className="h-3 w-3" />
+                  )}
+                  {t("overlay.quit")}
+                </button>
+              </div>
+    );
+  }
 
-const DrawerFooter = ({ drawerKey, t }: HudView) => (
+  function DrawerFooter({ drawerKey, t }: HudView) {
+    return (
       <div className="flex items-center justify-between gap-2 border-t border-[#2e1a1c] bg-[#100809] px-3 py-2">
         <span className="truncate font-mono text-[10px] text-[#8a7671]">
           {drawerKey} {t("overlay.drawer")} · Ctrl+C {t("overlay.tab_compare")} · Esc {t("overlay.mini_hud")}
@@ -1326,32 +1007,5 @@ const DrawerFooter = ({ drawerKey, t }: HudView) => (
           <span>{t("common.support")}</span>
         </button>
       </div>
-);
-
-function renderActiveTab(v: HudView) {
-  if (v.drawerTab === "compare") return CompareTab(v);
-  return v.drawerTab === "chat" ? ChatTab(v) : BuildTab(v);
-}
-
-export default function OverlayHUD() {
-  const v = useOverlayFullViewModel();
-  if (v.mode === "mini") return renderMiniHud(v);
-  if (v.mode === "compare") return renderComparePopup(v);
-  const { isNative } = v;
-  return (
-    <div
-      className={`flex flex-col overflow-hidden bg-[#0b0607]/95 text-[#efe6da] backdrop-blur-md ${
-        isNative
-          ? "h-screen w-screen rounded-xl border border-[#5c392a] shadow-2xl"
-          : "mx-auto my-4 h-[min(760px,calc(100vh-32px))] w-[min(490px,calc(100vw-24px))] rounded-xl border border-[#5c392a] shadow-2xl"
-      }`}
-    >
-      {DrawerHeader(v)}
-      {DrawerStatStrip(v)}
-      {renderLocalChanges(v)}
-      {DrawerTabsAndNotice(v)}
-      {renderActiveTab(v)}
-      {DrawerFooter(v)}
-    </div>
-  );
-}
+    );
+  }

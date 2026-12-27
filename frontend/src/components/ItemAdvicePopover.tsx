@@ -280,6 +280,30 @@ interface ItemAdvicePopoverProps {
   onClose: () => void;
 }
 
+function useItemUpgradeSuggestion(
+  slot: string,
+  sessionId: string | null,
+  calculated: boolean,
+  inactiveSet?: boolean
+) {
+  const [asked, setAsked] = useState(false);
+  const [upgrade, setUpgrade] = useState<ItemUpgrade | null | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+
+  const suggest = async () => {
+    setAsked(true);
+    setError(null);
+    if (!calculated || inactiveSet || !sessionId) return;
+    try {
+      setUpgrade(await findItemUpgrade(sessionId, slot));
+    } catch (err) {
+      setError(errorText("err.advice", err));
+    }
+  };
+
+  return { asked, upgrade, error, suggest };
+}
+
 /** Opens beside a clicked item. Advice is only looked up, and shown, when the player asks for it. */
 export default function ItemAdvicePopover(props: ItemAdvicePopoverProps) {
   const { item, box, board, sessionId, guide, swapGuide, inactiveSet, onClose } = props;
@@ -289,21 +313,13 @@ export default function ItemAdvicePopover(props: ItemAdvicePopoverProps) {
   const top = usePopoverPosition(box, ref);
   usePopoverDismiss(ref, onClose);
 
-  const [asked, setAsked] = useState(false);
-  const [upgrade, setUpgrade] = useState<ItemUpgrade | null | undefined>(undefined);
-  const [error, setError] = useState<string | null>(null);
   const calculated = CALCULATED_SLOTS.has(item.slot);
-
-  const suggest = async () => {
-    setAsked(true);
-    setError(null);
-    if (!calculated || inactiveSet || !sessionId) return;
-    try {
-      setUpgrade(await findItemUpgrade(sessionId, item.slot));
-    } catch (err) {
-      setError(errorText("err.advice", err));
-    }
-  };
+  const { asked, upgrade, error, suggest } = useItemUpgradeSuggestion(
+    item.slot,
+    sessionId,
+    calculated,
+    inactiveSet
+  );
 
   return (
     <div

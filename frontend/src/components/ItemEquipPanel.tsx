@@ -47,6 +47,49 @@ function isOverlayComparisonPayload(
   return isRecord(payload);
 }
 
+function acceptIfMatchingComparison(opts: {
+  raw?: string;
+  next?: OverlayComparisonResult | null;
+  rawText: string;
+  sessionId?: string | null;
+  onComparisonChange: (comparison: OverlayComparisonResult) => void;
+}): void {
+  const { raw, next, rawText, sessionId, onComparisonChange } = opts;
+  if (!isFinishedComparison(next)) return;
+  if (raw === rawText && next.session_id === sessionId) {
+    onComparisonChange(next);
+  }
+}
+
+function handleOverlayComparisonEvent(
+  rawData: string,
+  opts: {
+    rawText: string;
+    sessionId?: string | null;
+    onComparisonChange: (comparison: OverlayComparisonResult) => void;
+  }
+): void {
+  const msg = parseJsonRecord(rawData);
+  if (!msg) return;
+  if (msg.type === "connected") {
+    void fetchOverlayStateOrNull(opts.sessionId).then((s) => {
+      if (s) {
+        acceptIfMatchingComparison({
+          raw: s.latest_comparison_raw,
+          next: s.latest_comparison,
+          ...opts,
+        });
+      }
+    });
+  } else if (msg.type === "item_compared" && isOverlayComparisonPayload(msg.payload)) {
+    acceptIfMatchingComparison({
+      raw: msg.payload.raw_text,
+      next: msg.payload.comparison,
+      ...opts,
+    });
+  }
+}
+
 function usePendingComparisonSync(params: {
   pending: boolean;
   rawText: string;
@@ -60,22 +103,8 @@ function usePendingComparisonSync(params: {
   useEffect(() => {
     if (!pending) return;
     setTimedOut(false);
-    const accept = (raw?: string, next?: OverlayComparisonResult | null) => {
-      if (!isFinishedComparison(next)) return;
-      if (raw === rawText && next.session_id === sessionId) {
-        onComparisonChange(next);
-      }
-    };
     const es = connectOverlayEvents(getOverlayEventsUrl(), (rawData) => {
-      const msg = parseJsonRecord(rawData);
-      if (!msg) return;
-      if (msg.type === "connected") {
-        void fetchOverlayStateOrNull(sessionId).then((s) => {
-          if (s) accept(s.latest_comparison_raw, s.latest_comparison);
-        });
-      } else if (msg.type === "item_compared" && isOverlayComparisonPayload(msg.payload)) {
-        accept(msg.payload.raw_text, msg.payload.comparison);
-      }
+      handleOverlayComparisonEvent(rawData, { rawText, sessionId, onComparisonChange });
     });
     const giveUp = window.setTimeout(() => setTimedOut(true), (timeoutS + 10) * 1000);
     return () => {

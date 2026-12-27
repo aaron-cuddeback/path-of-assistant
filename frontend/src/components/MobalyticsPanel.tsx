@@ -78,7 +78,7 @@ export function useBuildGuide(
   return [guide, setGuide];
 }
 
-export interface ModalDialogFrameProps {
+interface ModalDialogFrameProps {
   panelClassName: string;
   icon: ReactNode;
   title: ReactNode;

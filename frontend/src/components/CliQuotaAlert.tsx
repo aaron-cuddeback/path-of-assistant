@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import {
   type CliQuota,
@@ -104,6 +104,46 @@ async function fetchQuotasOrNull(ids: string[]): Promise<CliQuota[] | null> {
   }
 }
 
+async function syncQuotaLimits(opts: {
+  ids: string[];
+  cli: Awaited<ReturnType<typeof getAppSettings>>["cli"];
+  lastQuota: MutableRefObject<QuotaSnapshot>;
+  isCancelled: () => boolean;
+  setLow: (low: LowLimit[]) => void;
+}): Promise<boolean> {
+  const { ids, cli, lastQuota, isCancelled, setLow } = opts;
+  const key = JSON.stringify(ids.map((id) => [id, cli.models?.[id] ?? ""]));
+  if (isSnapshotFresh(lastQuota.current, key, Date.now())) return false;
+  const quotas = await fetchQuotasOrNull(ids);
+  if (!quotas || isCancelled()) return false;
+  const snapshot = buildNextSnapshot(quotas, key, lastQuota.current);
+  lastQuota.current = snapshot;
+  setLow(snapshot.low);
+  return true;
+}
+
+async function refreshQuotaAlert(opts: {
+  lastQuota: MutableRefObject<QuotaSnapshot>;
+  isCancelled: () => boolean;
+  setLabels: (labels: Record<string, string>) => void;
+  setUsage: (usage: CliUsage) => void;
+  setLow: (low: LowLimit[]) => void;
+  scheduleWake: (cooldowns: CliUsage["cooldowns"], loadedAt: number) => void;
+}): Promise<void> {
+  const { lastQuota, isCancelled, setLabels, setUsage, setLow, scheduleWake } = opts;
+  const bundle = await fetchUsageBundle();
+  if (!bundle || isCancelled()) return;
+  const { cli, current } = bundle;
+  const ids = [cli.provider, cli.fallback].filter(Boolean);
+  const cooldowns = current.cooldowns.filter((c) => ids.includes(c.provider));
+  setLabels(Object.fromEntries(cli.options.map((o) => [o.id, o.label])));
+  setUsage({ ...current, cooldowns });
+  scheduleWake(cooldowns, current.loaded_at);
+  if (await syncQuotaLimits({ ids, cli, lastQuota, isCancelled, setLow })) {
+    scheduleWake(cooldowns, current.loaded_at);
+  }
+}
+
 function useQuotaAlertState(busy: boolean) {
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [usage, setUsage] = useState<CliUsage | null>(null);
@@ -114,6 +154,7 @@ function useQuotaAlertState(busy: boolean) {
     if (busy) return;
     let cancelled = false;
     let expiry: ReturnType<typeof setTimeout> | undefined;
+    const isCancelled = () => cancelled;
 
     const scheduleWake = (cooldowns: CliUsage["cooldowns"], loadedAt: number) => {
       clearTimeout(expiry);
@@ -121,26 +162,8 @@ function useQuotaAlertState(busy: boolean) {
       if (delay !== null) expiry = setTimeout(() => void refresh(), delay);
     };
 
-    const refresh = async () => {
-      const bundle = await fetchUsageBundle();
-      if (!bundle || cancelled) return;
-      const { cli, current } = bundle;
-      const ids = [cli.provider, cli.fallback].filter(Boolean);
-      const cooldowns = current.cooldowns.filter((c) => ids.includes(c.provider));
-      setLabels(Object.fromEntries(cli.options.map((o) => [o.id, o.label])));
-      setUsage({ ...current, cooldowns });
-      scheduleWake(cooldowns, current.loaded_at);
-
-      const key = JSON.stringify(ids.map((id) => [id, cli.models?.[id] ?? ""]));
-      if (isSnapshotFresh(lastQuota.current, key, Date.now())) return;
-      const quotas = await fetchQuotasOrNull(ids);
-      if (!quotas || cancelled) return;
-
-      const snapshot = buildNextSnapshot(quotas, key, lastQuota.current);
-      lastQuota.current = snapshot;
-      setLow(snapshot.low);
-      scheduleWake(cooldowns, current.loaded_at);
-    };
+    const refresh = () =>
+      refreshQuotaAlert({ lastQuota, isCancelled, setLabels, setUsage, setLow, scheduleWake });
 
     void refresh();
     return () => {

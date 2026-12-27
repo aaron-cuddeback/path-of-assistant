@@ -306,11 +306,8 @@ function useOverlayKeyController(
   return { capturing, setCapturing, sendKey };
 }
 
-/** The overlay's "Build & HUD" settings: the Client.txt tracker and the overlay window itself. */
-export default function OverlaySettingsPanel() {
-  const state = useOverlayPolledState();
-  const { setPrefs, setClientLog, setNotice, opacityTimer, refresh } = state;
-  const { capturing, setCapturing, sendKey } = useOverlayKeyController(refresh, setNotice);
+function useOverlayActions(state: ReturnType<typeof useOverlayPolledState>) {
+  const { setPrefs, setClientLog, setNotice, opacityTimer } = state;
 
   const save = useCallback(
     async (patch: Partial<OverlayPreferences> & { client_txt_path?: string }) => {
@@ -346,6 +343,15 @@ export default function OverlaySettingsPanel() {
       setNotice(errorText("err.overlay_response", err));
     }
   };
+
+  return { save, changeOpacity, toggleOverlay };
+}
+
+/** The overlay's "Build & HUD" settings: the Client.txt tracker and the overlay window itself. */
+export default function OverlaySettingsPanel() {
+  const state = useOverlayPolledState();
+  const { capturing, setCapturing, sendKey } = useOverlayKeyController(state.refresh, state.setNotice);
+  const { save, changeOpacity, toggleOverlay } = useOverlayActions(state);
 
   return (
     <>

@@ -719,6 +719,13 @@ function startPulseRafLoop(
   pulseAnimRef.current = requestAnimationFrame(tick);
 }
 
+function cancelPulseAnimation(pulseAnimRef: MutableRefObject<number | null>): void {
+  if (pulseAnimRef.current != null) {
+    cancelAnimationFrame(pulseAnimRef.current);
+    pulseAnimRef.current = null;
+  }
+}
+
 function usePulseLoop(
   highlightedNode: PassiveNodeHighlight | null | undefined,
   layout: TreeLayoutData | null,
@@ -727,12 +734,7 @@ function usePulseLoop(
 ): void {
   const pulseAnimRef = useRef<number | null>(null);
   useEffect(() => {
-    const cancelPulse = () => {
-      if (pulseAnimRef.current != null) {
-        cancelAnimationFrame(pulseAnimRef.current);
-        pulseAnimRef.current = null;
-      }
-    };
+    const cancelPulse = () => cancelPulseAnimation(pulseAnimRef);
     if (!highlightedNode || !layout) {
       cancelPulse();
       draw();
@@ -1080,6 +1082,45 @@ function nextHoverStateForHit(
   return prev ? null : prev;
 }
 
+function handleCanvasWheelZoom(
+  e: WheelEvent,
+  opts: {
+    canvasRef: RefObject<HTMLCanvasElement | null>;
+    camera: ReturnType<typeof useCameraControls>;
+    dragRef: MutableRefObject<{ active: boolean; lastX: number; lastY: number; moved: boolean }>;
+    draw: () => void;
+    updateHover: (clientX: number, clientY: number) => void;
+  }
+): void {
+  e.preventDefault();
+  const canvas = opts.canvasRef.current;
+  if (!canvas || e.deltaY === 0) return;
+  opts.camera.stopCameraAnimation();
+  opts.camera.savedCamRef.current = null;
+  opts.camera.camRef.current = zoomCameraAroundPointer(canvas, opts.camera.camRef.current, e);
+  opts.draw();
+  if (!opts.dragRef.current.active) opts.updateHover(e.clientX, e.clientY);
+}
+
+function handleCanvasMouseUp(
+  e: React.MouseEvent,
+  opts: {
+    canvasRef: RefObject<HTMLCanvasElement | null>;
+    layout: TreeLayoutData | null;
+    camera: ReturnType<typeof useCameraControls>;
+    dragRef: MutableRefObject<{ active: boolean; lastX: number; lastY: number; moved: boolean }>;
+    highlightedNode?: PassiveNodeHighlight | null;
+    onClearHighlight?: () => void;
+    onSelectElement: (el: AttachedBuildElement) => void;
+  }
+): void {
+  const wasMoved = opts.dragRef.current.moved;
+  opts.dragRef.current.active = false;
+  if (wasMoved) return;
+  const hit = findNearestNodeAtPoint(opts.canvasRef.current, opts.layout, opts.camera.camRef.current, e);
+  handleTreeNodeClick(hit?.node, Boolean(opts.highlightedNode?.pinned), opts.onSelectElement, opts.onClearHighlight);
+}
+
 export function useCanvasPointerHandlers(opts: {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   layout: TreeLayoutData | null;
@@ -1099,14 +1140,7 @@ export function useCanvasPointerHandlers(opts: {
   };
 
   useNonPassiveWheelListener(canvasRef, (e: WheelEvent) => {
-    e.preventDefault();
-    const canvas = canvasRef.current;
-    if (!canvas || e.deltaY === 0) return;
-    camera.stopCameraAnimation();
-    camera.savedCamRef.current = null;
-    camera.camRef.current = zoomCameraAroundPointer(canvas, camera.camRef.current, e);
-    draw();
-    if (!dragRef.current.active) updateHover(e.clientX, e.clientY);
+    handleCanvasWheelZoom(e, { canvasRef, camera, dragRef, draw, updateHover });
   });
 
   const onMouseDown = (e: React.MouseEvent) => {
@@ -1122,11 +1156,15 @@ export function useCanvasPointerHandlers(opts: {
   };
 
   const onMouseUp = (e: React.MouseEvent) => {
-    const wasMoved = dragRef.current.moved;
-    dragRef.current.active = false;
-    if (wasMoved) return;
-    const hit = findNearestNodeAtPoint(canvasRef.current, layout, camera.camRef.current, e);
-    handleTreeNodeClick(hit?.node, Boolean(highlightedNode?.pinned), onSelectElement, onClearHighlight);
+    handleCanvasMouseUp(e, {
+      canvasRef,
+      layout,
+      camera,
+      dragRef,
+      highlightedNode,
+      onClearHighlight,
+      onSelectElement,
+    });
   };
 
   return {

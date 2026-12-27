@@ -5,21 +5,14 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import {
   type AttachedBuildElement,
   type ClientLogState,
-  type MobalyticsBuild,
-  type OverlayBuildSummary,
   type OverlayComparisonResult,
-  type OverlayLocalChange,
   type OverlayPreferences,
   type OverlayStateResponse,
-  type StreamEvent,
   askAboutComparison,
-  clearOverlayComparison,
   compareOverlayItem,
-  comparisonElement,
   createSession,
   equipOverlayItem,
   getOverlayEventsUrl,
-  getOverlayState,
   stopChatTurn,
   streamChat,
   syncLocalPoB2Build,
@@ -32,137 +25,57 @@ import { errorText, serverText, translate } from "@/lib/translate";
 import { useKeptScroll } from "@/lib/useKeptScroll";
 import { isRecord, parseJsonRecord } from "./MobalyticsPanel";
 import { useHotkeyCaptureListener } from "./OverlaySettingsPanel";
+import {
+  DEFAULT_PREFS,
+  NAV_TAB_BY_COMMAND,
+  type DrawerTab,
+  type HotkeyResult,
+  type OverlayChatMsg,
+  type OverlayMode,
+  type PyWebViewBridge,
+  applyHotkeyResultIfPresent,
+  applyStreamEventToMessage,
+  buildChatContextPayload,
+  canEquipReadyPayload,
+  chooseInitialLogPath,
+  clearComparisonSafe,
+  collectAttachedComparison,
+  collectOverlayNamesToLocalize,
+  createOverlayChatSessionSpec,
+  detectNativeOverlayFlag,
+  fetchOverlayStateSafe,
+  fmtCompact,
+  formatLogStatusKey,
+  formatSyncPoBNotice,
+  getBridge,
+  isClientLogPayload,
+  isDrawerHotkey,
+  isFreshUnusedSession,
+  isItemComparedPayload,
+  isMissingSessionError,
+  isOverlayMode,
+  isOverlayPreferencePayload,
+  mergePreferencePatch,
+  nonEmptyOrNull,
+  nonEmptyOrUndefined,
+  pickDefined,
+  readBrowserClipboardSafe,
+  resolvePendingTimeoutSeconds,
+  shouldCollapseToMiniOnKey,
+  swallowBridge,
+  updateMessageById,
+} from "./_OverlayHUDHelpers";
 
-export type OverlayMode = "mini" | "compare" | "drawer";
-export type DrawerTab = "compare" | "chat" | "build";
-
-export interface OverlayChatMsg {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  isStreaming?: boolean;
-  error?: string;
-}
-
-interface HotkeyResult {
-  ok: boolean;
-  reason?: string;
-  hotkey: DrawerHotkey;
-}
-
-export interface PyWebViewBridge {
-  set_mode?: (mode: OverlayMode) => Promise<unknown>;
-  set_opacity?: (opacity: number) => Promise<unknown>;
-  set_click_through?: (enabled: boolean) => Promise<unknown>;
-  set_auto_compare?: (enabled: boolean) => Promise<unknown>;
-  set_auto_hide?: (enabled: boolean) => Promise<unknown>;
-  compare_clipboard_now?: () => Promise<{ ok: boolean; reason?: string }>;
-  open_support_url?: () => Promise<unknown>;
-  get_hotkey?: () => Promise<HotkeyResult>;
-  set_hotkey?: (vk: number, mods: number, label: string) => Promise<HotkeyResult>;
-  reset_hotkey?: () => Promise<HotkeyResult>;
-
-  }
-}
-
-const DEFAULT_PREFS: OverlayPreferences = {
-  auto_compare_clipboard: true,
-  auto_hide_outside_poe2: false,
-  opacity: 0.94,
-  click_through: false,
+export {
+  type DrawerTab,
+  type OverlayChatMsg,
+  type OverlayMode,
+  type PyWebViewBridge,
+  fmtCompact,
+  getBridge,
+  pickDefined,
+  swallowBridge,
 };
-
-export function getBridge(): PyWebViewBridge | null {
-  if (typeof window === "undefined") return null;
-  return window.pywebview?.api ?? null;
-}
-
-export function swallowBridge(promise: Promise<unknown> | undefined): void {
-  if (promise) void promise.catch(() => null);
-}
-
-export function pickDefined<T>(next: T | undefined, fallback: T): T {
-  return next === undefined ? fallback : next;
-}
-
-function formatNumberMagnitude(val: number): string {
-  const abs = Math.abs(val);
-  if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-  if (abs >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
-  return Math.round(val).toLocaleString();
-}
-
-export function fmtCompact(val: number | null | undefined): string {
-  if (typeof val !== "number" || Number.isNaN(val)) return "—";
-  return formatNumberMagnitude(val);
-}
-
-function isOverlayMode(val: unknown): val is OverlayMode {
-  return val === "mini" || val === "compare" || val === "drawer";
-}
-
-function hasHotkeyNumbers(rec: Record<string, unknown>): boolean {
-  return typeof rec.vk === "number" && typeof rec.mods === "number";
-}
-
-function isDrawerHotkey(val: unknown): val is DrawerHotkey {
-  if (!isRecord(val)) return false;
-  return hasHotkeyNumbers(val) && typeof val.label === "string";
-}
-
-async function fetchOverlayStateSafe(sessionId?: string | null): Promise<OverlayStateResponse | null> {
-  try {
-    return await getOverlayState(sessionId);
-  } catch {
-    return null;
-  }
-}
-
-async function clearComparisonSafe(): Promise<boolean> {
-  try {
-    await clearOverlayComparison();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function readBrowserClipboardSafe(): Promise<string | null> {
-  try {
-    return await navigator.clipboard.readText();
-  } catch {
-    return null;
-  }
-}
-
-function buildChatContextPayload(build: OverlayBuildSummary | null | undefined): Record<string, unknown> | null {
-  if (!build) return null;
-  const buildPayload: MobalyticsBuild = {
-    url: build.url,
-    title: build.title,
-    author: "",
-    tags: [],
-    guide_notes: build.guide_notes ?? "",
-    pob_stats: build.pob_stats,
-    pob_config: build.pob_config,
-    variants: [
-      {
-        id: "active",
-        title: build.title,
-        items: build.items,
-        swap_items: build.swap_items,
-        skills: build.skills,
-        passives: {
-          total_selected: build.keystones.length + build.notables.length,
-          selected_ids: [],
-          keystones: build.keystones,
-          notables: build.notables,
-        },
-      },
-    ],
-  };
-  return { ...buildPayload };
-}
 
 function useStatusNotice() {
   const [statusNotice, setStatusNotice] = useState("");
@@ -213,11 +126,6 @@ function submitCapturedHotkeyToBridge(
     .catch(() => stopKeyCapture());
 }
 
-function formatHotkeyResultMessage(res: HotkeyResult): string {
-  if (res.ok) return translate("overlay.key_set", { key: res.hotkey.label });
-  return errorText("err.key", res.reason);
-}
-
 function useNativeHotkeyBridge(isNative: boolean, flashNotice: (msg: string) => void) {
   const [drawerKey, setDrawerKey] = useState('"');
   const [isCapturingKey, setIsCapturingKey] = useState(false);
@@ -234,11 +142,7 @@ function useNativeHotkeyBridge(isNative: boolean, flashNotice: (msg: string) => 
   }, []);
 
   const applyHotkeyResult = useCallback(
-    (res: HotkeyResult | undefined) => {
-      if (!res) return;
-      if (res.hotkey?.label) setDrawerKey(res.hotkey.label);
-      flashNotice(formatHotkeyResultMessage(res));
-    },
+    (res: HotkeyResult | undefined) => applyHotkeyResultIfPresent(res, setDrawerKey, flashNotice),
     [flashNotice]
   );
 
@@ -314,15 +218,6 @@ function useWindowPrefsApplier(
   );
 }
 
-function mergePreferencePatch(prev: OverlayPreferences, patch: Partial<OverlayPreferences>): OverlayPreferences {
-  return {
-    auto_compare_clipboard: pickDefined(patch.auto_compare_clipboard, prev.auto_compare_clipboard),
-    auto_hide_outside_poe2: pickDefined(patch.auto_hide_outside_poe2, prev.auto_hide_outside_poe2),
-    opacity: pickDefined(patch.opacity, prev.opacity),
-    click_through: pickDefined(patch.click_through, prev.click_through),
-  };
-}
-
 function forwardPatchToBridge(patch: Partial<OverlayPreferences>): void {
   const bridge = getBridge();
   if (!bridge) return;
@@ -348,11 +243,6 @@ interface CommandHandlers {
   applyHotkeyResult: (res: HotkeyResult | undefined) => void;
   resetDrawerKey: () => void;
 }
-
-const NAV_TAB_BY_COMMAND: Record<string, DrawerTab> = {
-  open_compare: "compare",
-  open_chat: "chat",
-};
 
 function handleDrawerTabOrCollapseCommand(cmd: string, h: CommandHandlers): boolean {
   const tab = NAV_TAB_BY_COMMAND[cmd];
@@ -406,11 +296,6 @@ function handleSystemCommand(cmd: string, payload: Record<string, unknown> | und
   else if (cmd === "quit") swallowBridge(getBridge()?.close_overlay?.());
 }
 
-function resolvePendingTimeoutSeconds(comparison: OverlayComparisonResult | null): number {
-  if (!comparison?.character_pending) return 0;
-  return comparison.character_pending_timeout_s ?? 195;
-}
-
 function usePendingTimeoutTracker(
   comparison: OverlayComparisonResult | null,
   comparisonRaw: string,
@@ -436,14 +321,6 @@ function usePendingTimeoutTracker(
   return pendingTimedOut;
 }
 
-function shouldCollapseToMiniOnKey(
-  key: string,
-  ctx: { isNative: boolean; mode: OverlayMode; isCapturingKey: boolean }
-): boolean {
-  if (key !== "Escape" || !ctx.isNative) return false;
-  return ctx.mode !== "mini" && !ctx.isCapturingKey;
-}
-
 function useEscapeToMini(
   isNative: boolean,
   mode: OverlayMode,
@@ -457,21 +334,6 @@ function useEscapeToMini(
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isNative, mode, isCapturingKey, setMode]);
-}
-
-function applyStreamEventToMessage(msg: OverlayChatMsg, ev: StreamEvent): OverlayChatMsg {
-  if (ev.type === "token") return { ...msg, content: msg.content + ev.text };
-  if (ev.type === "error") return { ...msg, error: errorText("err.chat", ev.message), isStreaming: false };
-  if (ev.type === "done") return { ...msg, isStreaming: false };
-  return msg;
-}
-
-function updateMessageById(
-  messages: OverlayChatMsg[],
-  targetId: string,
-  updater: (msg: OverlayChatMsg) => OverlayChatMsg
-): OverlayChatMsg[] {
-  return messages.map((m) => (m.id === targetId ? updater(m) : m));
 }
 
 function recordStreamException(
@@ -521,18 +383,6 @@ async function executeOverlayChatStream(opts: {
   }
 }
 
-function collectAttachedComparison(
-  includeCompared: boolean,
-  comparison: OverlayComparisonResult | null
-): AttachedBuildElement[] | undefined {
-  if (!includeCompared || !comparison) return undefined;
-  return [comparisonElement(comparison)];
-}
-
-function nonEmptyOrUndefined(val: string | null | undefined): string | undefined {
-  return val ? val : undefined;
-}
-
 function useOverlayChatController(opts: {
   selectedSessionId: string;
   comparison: OverlayComparisonResult | null;
@@ -573,30 +423,6 @@ function useOverlayChatController(opts: {
   return { messages, setMessages, chatInput, setChatInput, isStreaming, attachCompared, setAttachCompared, chatScrollRef, sendOverlayPrompt, stopStream };
 }
 
-
-function detectNativeOverlayFlag(): boolean {
-  if (typeof window === "undefined") return false;
-  const params = new URLSearchParams(window.location.search);
-  return params.get("native") === "1" || Boolean(window.pywebview?.api);
-}
-
-function isOverlayPreferencePayload(val: unknown): val is OverlayPreferences {
-  return isRecord(val) && typeof val.opacity === "number";
-}
-
-function isClientLogPayload(val: unknown): val is ClientLogState {
-  return isRecord(val) && typeof val.found === "boolean";
-}
-
-interface ItemComparedPayload {
-  comparison: OverlayComparisonResult;
-  raw_text?: string;
-  update?: boolean;
-}
-
-function isItemComparedPayload(val: unknown): val is ItemComparedPayload {
-  return isRecord(val) && isRecord(val.comparison);
-}
 
 interface SseDispatchDeps {
   resyncComparison: () => Promise<void>;
@@ -678,10 +504,6 @@ function useOverlayEventSubscription(deps: SseDispatchDeps): void {
   }, []);
 }
 
-function isMissingSessionError(err: unknown): boolean {
-  return err instanceof Error && /session does not exist/i.test(err.message);
-}
-
 async function executeManualCompareRequest(opts: {
   cleaned: string;
   sessionId: string | null;
@@ -761,10 +583,6 @@ async function runResyncComparisonIfMatching(
     if (prevRaw && prevRaw === raw) setComparison(latest);
     return prevRaw;
   });
-}
-
-function nonEmptyOrNull(val: string | null | undefined): string | null {
-  return val ? val : null;
 }
 
 function useManualAndClipboardCompare(
@@ -849,27 +667,6 @@ function useOverlayComparisonController(opts: {
   const handleClearComparison = useCallback(async () => { clearLocalComparison(); await clearComparisonSafe(); }, [clearLocalComparison]);
 
   return { ...data, ...manual, applyFreshComparison, applyBackgroundComparisonUpdate, resyncComparison, handleClearComparison };
-}
-
-function hasMatchedSessionSlot(
-  cmp: OverlayComparisonResult | null
-): cmp is OverlayComparisonResult & { matched_slot: string; session_id: string } {
-  if (!cmp) return false;
-  return Boolean(cmp.matched_slot && cmp.session_id);
-}
-
-function canEquipReadyPayload(
-  cmp: OverlayComparisonResult | null,
-  raw: string,
-  busy: boolean
-): cmp is OverlayComparisonResult & { matched_slot: string; session_id: string } {
-  if (busy || !raw) return false;
-  return hasMatchedSessionSlot(cmp);
-}
-
-function formatSyncPoBNotice(replacedCount: number | undefined): string {
-  if (replacedCount) return translate("overlay.synced_replaced", { n: replacedCount });
-  return translate("overlay.synced");
 }
 
 async function executePoBSync(
@@ -996,13 +793,6 @@ function useBuildAndEquipActions(opts: {
   return { isRefreshingPoB, confirmRefreshPoB, setConfirmRefreshPoB, isUndoingLocal, localChangesError, showLocalChanges, setShowLocalChanges, runRefreshPoB, handleRefreshPoB, handleEquipped, handleUndoLocalChanges };
 }
 
-function createOverlayChatSessionSpec(current: OverlayStateResponse["active_session"] | undefined) {
-  const envKey = current?.env_key ? current.env_key : "general";
-  const envTitle = current?.env_title ? current.env_title : "General";
-  const title = envKey === "general" ? "New Build Session" : `${current?.env_title} — New Chat`;
-  return { title, envKey, envTitle };
-}
-
 async function executeStartNewOverlayChat(opts: {
   currentSession: OverlayStateResponse["active_session"] | undefined;
   setBusy: (v: boolean) => void;
@@ -1020,11 +810,6 @@ async function executeStartNewOverlayChat(opts: {
   } finally {
     opts.setBusy(false);
   }
-}
-
-function isFreshUnusedSession(msgCount: number, freshId: string, selectedId: string): boolean {
-  if (msgCount > 0 || !freshId) return false;
-  return freshId === selectedId;
 }
 
 function useNewOverlayChatAction(opts: {
@@ -1061,10 +846,6 @@ function useNewOverlayChatAction(opts: {
   }, []);
 
   return { isStartingChat, handleNewChat };
-}
-
-function formatLogStatusKey(found: boolean): "overlay.log_connected" | "overlay.log_missing" {
-  return found ? "overlay.log_connected" : "overlay.log_missing";
 }
 
 async function persistOverlayConfigPatch(
@@ -1121,11 +902,6 @@ function useOverlayPreferenceUpdater(opts: {
   return { handleOpacityChange, updatePref };
 }
 
-function chooseInitialLogPath(prev: string, serverLogPath: string): string {
-  if (prev) return prev;
-  return serverLogPath ? serverLogPath : "";
-}
-
 function applyLoadedOverlayState(
   data: OverlayStateResponse,
   setters: {
@@ -1147,20 +923,6 @@ function applyLoadedOverlayState(
     setters.setComparison(data.latest_comparison);
     setters.setComparisonRaw(pickDefined(data.latest_comparison_raw, ""));
   }
-}
-
-
-function collectOverlayNamesToLocalize(
-  comparison: OverlayComparisonResult | null,
-  localChanges: OverlayLocalChange[],
-  build: OverlayBuildSummary | null | undefined
-): string[] {
-  return [
-    comparison?.candidate.name,
-    comparison?.candidate.base_type,
-    ...localChanges.flatMap((c) => [c.item, c.replaced]),
-    ...(build?.keystones ?? []).map((k) => k.name),
-  ].filter((name): name is string => Boolean(name));
 }
 
 function useOverlayInitialBootstrap(

@@ -466,44 +466,63 @@ async function runGuardedSquireTask<T>(
   }
 }
 
+async function runEquipSquire(
+  sessionId: string | null,
+  squire: ReturnType<typeof useSquireController>
+): Promise<void> {
+  const trimmed = squire.squireRawText.trim();
+  if (!trimmed) return;
+  const slotOverride = squire.squirePasteSlot ? squire.squirePasteSlot : undefined;
+  const res = await runGuardedSquireTask(sessionId, squire, (sid) => setSquireItem(sid, trimmed, slotOverride));
+  if (!res) return;
+  squire.applySquireState(res);
+  squire.setSelectedSquire(res.item);
+  squire.setSquireRawText("");
+  squire.setSquirePasteSlot(null);
+}
+
+async function runRemoveSquire(
+  sessionId: string | null,
+  squire: ReturnType<typeof useSquireController>,
+  slot: string
+): Promise<void> {
+  const state = await runGuardedSquireTask(sessionId, squire, (sid) => deleteSquireItem(sid, slot));
+  if (!state) return;
+  squire.applySquireState(state);
+  if (squire.selectedSquire?.slot === slot) squire.setSelectedSquire(null);
+}
+
+async function runResetSquire(
+  sessionId: string | null,
+  squire: ReturnType<typeof useSquireController>
+): Promise<void> {
+  const state = await runGuardedSquireTask(sessionId, squire, (sid) => resetSquireGear(sid));
+  if (!state) return;
+  squire.applySquireState(state);
+  squire.setSelectedSquire(null);
+}
+
+async function runSaveSquireSkills(
+  sessionId: string | null,
+  squire: ReturnType<typeof useSquireController>,
+  next: SquireSkill[]
+): Promise<boolean> {
+  const state = await runGuardedSquireTask(sessionId, squire, (sid) => setSquireSkills(sid, next));
+  if (!state) return false;
+  squire.applySquireState(state);
+  return true;
+}
+
 export function useSquireMutations(
   sessionId: string | null,
   squire: ReturnType<typeof useSquireController>
 ) {
-  const handleEquipSquire = async () => {
-    const trimmed = squire.squireRawText.trim();
-    if (!trimmed) return;
-    const slotOverride = squire.squirePasteSlot ? squire.squirePasteSlot : undefined;
-    const res = await runGuardedSquireTask(sessionId, squire, (sid) => setSquireItem(sid, trimmed, slotOverride));
-    if (!res) return;
-    squire.applySquireState(res);
-    squire.setSelectedSquire(res.item);
-    squire.setSquireRawText("");
-    squire.setSquirePasteSlot(null);
+  return {
+    handleEquipSquire: () => runEquipSquire(sessionId, squire),
+    handleRemoveSquire: (slot: string) => runRemoveSquire(sessionId, squire, slot),
+    handleResetSquire: () => runResetSquire(sessionId, squire),
+    handleSaveSkills: (next: SquireSkill[]) => runSaveSquireSkills(sessionId, squire, next),
   };
-
-  const handleRemoveSquire = async (slot: string) => {
-    const state = await runGuardedSquireTask(sessionId, squire, (sid) => deleteSquireItem(sid, slot));
-    if (!state) return;
-    squire.applySquireState(state);
-    if (squire.selectedSquire?.slot === slot) squire.setSelectedSquire(null);
-  };
-
-  const handleResetSquire = async () => {
-    const state = await runGuardedSquireTask(sessionId, squire, (sid) => resetSquireGear(sid));
-    if (!state) return;
-    squire.applySquireState(state);
-    squire.setSelectedSquire(null);
-  };
-
-  const handleSaveSkills = async (next: SquireSkill[]): Promise<boolean> => {
-    const state = await runGuardedSquireTask(sessionId, squire, (sid) => setSquireSkills(sid, next));
-    if (!state) return false;
-    squire.applySquireState(state);
-    return true;
-  };
-
-  return { handleEquipSquire, handleRemoveSquire, handleResetSquire, handleSaveSkills };
 }
 
 function ActiveBuildGuideChip({
@@ -756,6 +775,38 @@ function canAddSquireGem(busy: boolean, name: string, sessionId: string | null):
   return Boolean(name.trim());
 }
 
+function parseGemKind(value: string): "skill" | "support" {
+  return value === "support" ? "support" : "skill";
+}
+
+function GemNumberInput({
+  min,
+  max,
+  value,
+  title,
+  fallback,
+  onChange,
+}: {
+  min: number;
+  max: number;
+  value: number;
+  title: string;
+  fallback: number;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={value}
+      onChange={(e) => onChange(clampIntInput(e.target.value, min, max, fallback))}
+      title={title}
+      className="w-10 rounded border border-[#3a2618] bg-[#070506] px-1 py-1 font-mono text-[10px] text-[#f3e9dc] focus:border-[#dfba78] focus:outline-none"
+    />
+  );
+}
+
 function AddSquireGemForm({
   sessionId,
   busy,
@@ -787,7 +838,7 @@ function AddSquireGemForm({
     <div className="flex items-center gap-1">
       <select
         value={kind}
-        onChange={(e) => setKind(e.target.value === "support" ? "support" : "skill")}
+        onChange={(e) => setKind(parseGemKind(e.target.value))}
         className="rounded border border-[#3a2618] bg-[#070506] px-1 py-1 text-[10px] text-[#f3e9dc] focus:border-[#dfba78] focus:outline-none"
       >
         <option value="skill">{t("equip.squire_kind_skill")}</option>
@@ -803,24 +854,8 @@ function AddSquireGemForm({
         placeholder={t("equip.squire_skill_placeholder")}
         className="min-w-0 flex-1 rounded border border-[#3a2618] bg-[#070506] px-1.5 py-1 text-[10px] text-[#f3e9dc] placeholder:text-[#695552] focus:border-[#dfba78] focus:outline-none"
       />
-      <input
-        type="number"
-        min={1}
-        max={40}
-        value={level}
-        onChange={(e) => setLevel(clampIntInput(e.target.value, 1, 40, 20))}
-        title="Level"
-        className="w-10 rounded border border-[#3a2618] bg-[#070506] px-1 py-1 font-mono text-[10px] text-[#f3e9dc] focus:border-[#dfba78] focus:outline-none"
-      />
-      <input
-        type="number"
-        min={0}
-        max={30}
-        value={quality}
-        onChange={(e) => setQuality(clampIntInput(e.target.value, 0, 30, 0))}
-        title="Quality %"
-        className="w-10 rounded border border-[#3a2618] bg-[#070506] px-1 py-1 font-mono text-[10px] text-[#f3e9dc] focus:border-[#dfba78] focus:outline-none"
-      />
+      <GemNumberInput min={1} max={40} value={level} fallback={20} title="Level" onChange={setLevel} />
+      <GemNumberInput min={0} max={30} value={quality} fallback={0} title="Quality %" onChange={setQuality} />
       <button
         type="button"
         disabled={!canAddSquireGem(busy, name, sessionId)}
