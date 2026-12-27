@@ -20,17 +20,10 @@ from app._agent_build_format import (
     flatten_loaded_build,
     format_character_memory,
     format_compact_build,
-    format_gear_line,
     format_passive_tree,
     format_pob_calculated_stats,
-    format_pob_details,
-    format_skills,
-    gem_label,
-    item_rune_summary,
     main_skill_note,
     main_tree_node_ids,
-    skill_name,
-    split_item_mods,
 )
 from app._agent_text import (
     ENGLISH_ITEM_TEXT_NOTE as _ENGLISH_ITEM_TEXT_NOTE,
@@ -332,9 +325,7 @@ def _format_character_memory(mem: dict[str, Any] | None, max_chars: int = 5200) 
     return format_character_memory(mem, max_chars=max_chars)
 
 
-def _main_skill_note(loaded_build: dict[str, Any]) -> list[str]:
-    """Which skill every DPS number of this build is about, and that the app chose it when it did."""
-    return main_skill_note(loaded_build)
+_main_skill_note = main_skill_note
 
 
 def _format_pob_calculated_stats(
@@ -347,20 +338,6 @@ def _format_pob_calculated_stats(
 def _flatten_loaded_build(loaded_build: dict[str, Any]) -> dict[str, Any]:
     """Accept both build shapes a client can send (flattened or variants[n])."""
     return flatten_loaded_build(loaded_build)
-
-
-def _gem_label(gem: dict[str, Any], fallback: str) -> str:
-    """'Lightning Arrow (Lv 7, 12% quality)'. Level 1 with no quality adds nothing, so it is left out."""
-    return gem_label(gem, fallback)
-
-
-def _skill_name(raw: object) -> str:
-    """A skill's display name; builds stored before naming granted skills hold ids like 'ManaDrainPlayer'."""
-    return skill_name(raw)
-
-
-def _format_skills(skills: list[dict[str, Any]]) -> list[str]:
-    return format_skills(skills)
 
 
 def _main_tree_node_ids(selected_ids: list[Any] | None) -> list[str]:
@@ -433,22 +410,7 @@ def _passive_plan_block(
     )
 
 
-def _format_passive_tree(
-    passives: dict[str, Any],
-    class_name: str | None = None,
-    ascendancy: str | None = None,
-) -> list[str]:
-    """Every allocated passive: named nodes with their stats, small nodes counted and summed."""
-    return format_passive_tree(passives, class_name=class_name, ascendancy=ascendancy)
-
-
-def _split_item_mods(item: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
-    """An item's own mods, the names of its runes and what the runes grant."""
-    return split_item_mods(item)
-
-
-def _format_gear_line(item: dict[str, Any], mod_limit: int, rune_mod_limit: int) -> str:
-    return format_gear_line(item, mod_limit, rune_mod_limit)
+_format_passive_tree = format_passive_tree
 
 
 @functools.lru_cache(maxsize=8)
@@ -496,11 +458,6 @@ def _snapshot_variant(path_value: object) -> dict[str, Any] | None:
 def _fill_from_snapshot(build: dict[str, Any]) -> dict[str, Any]:
     """Runes, gem levels, attribute choices, jewels and minion DPS for older stored builds."""
     return fill_from_snapshot(build, snapshot_loader=_snapshot_variant)
-
-
-def _format_pob_details(loaded_build: dict[str, Any]) -> str:
-    """All further PoB2 data of a build that has its XML snapshot (see ``app.pob_details``)."""
-    return format_pob_details(loaded_build, snapshot_path_fn=_snapshot_path)
 
 
 def _format_compact_build(loaded_build: dict[str, Any] | None, max_chars: int = 30000) -> str:
@@ -882,10 +839,6 @@ def _extract_attached_pasted_items(
 def _pasted_item_texts(user_text: str, attached_elements: list[dict[str, Any]] | None) -> list[str]:
     """Raw text of every item pasted into the message or attached from the paste card."""
     return pasted_item_texts(user_text, attached_elements)
-
-
-def _item_rune_summary(item: dict[str, Any]) -> dict[str, Any] | None:
-    return item_rune_summary(item)
 
 
 def _swap_for_prompt(comparison: dict[str, Any]) -> dict[str, Any]:
