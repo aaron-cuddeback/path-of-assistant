@@ -50,6 +50,7 @@ from app.item_parser import (
     parse_poe2_items,
     split_typed_text,
 )
+from app.item_translate import translate_item_offline as translate_item_offline
 from app.passive_respec import MAX_POINTS, take_chat_result
 from app.passive_tree import get_passive_tree
 from app.sessions import session_store
