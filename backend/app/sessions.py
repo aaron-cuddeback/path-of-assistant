@@ -335,7 +335,6 @@ class SessionStore:
     def create_session(
         self,
         title: str = "New Build Session",
-        *,
         character_memory: Mapping[str, object] | None = None,
         env_key: str = "general",
         env_title: str = "General",
@@ -421,7 +420,6 @@ class SessionStore:
         self,
         session_id: str,
         title: str | None = None,
-        *,
         character_memory: Mapping[str, object] | None = None,
         env_key: str | None = None,
         env_title: str | None = None,
