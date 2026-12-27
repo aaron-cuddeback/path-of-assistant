@@ -10,9 +10,9 @@ from pathlib import Path
 PY_SUP_RE = re.compile(r"#[ \t]*(?:(?:ruff|flake8):[ \t]*)?noqa\b|#[ \t]*(?:type|pyright):[ \t]*ignore\b")
 PY_ANY_RE = re.compile(r"(?::[ \t]*Any\b|->[ \t]*Any\b|\bcast[ \t]*\()")
 TCB_EXTRA_ANY_RE = re.compile(r"(?:\bcast[ \t]+as\b|=[ \t]*Any\b)")
-TS_SUP_RE = re.compile(r"@ts-ignore|@ts-expect-error|eslint-disable")
-TS_CAST_RE = re.compile(r"\bas any\b|\bas unknown as\b")
-TS_NN_RE = re.compile(r"[A-Za-z0-9_\)\]][!][.\[]")
+TS_SUP_RE = re.compile(r"(?m)^[^\n]*(?:@ts-ignore|@ts-expect-error|eslint-disable)")
+TS_CAST_RE = re.compile(r"(?m)^[^\n]*(?:\bas any\b|\bas unknown as\b)")
+TS_NN_RE = re.compile(r"(?m)^[^\n]*[A-Za-z0-9_\)\]][!][.\[]")
 
 TCB_PYTHON_FILES: tuple[str, ...] = (
     "backend/app/ai/__init__.py",
@@ -83,21 +83,19 @@ def _scan_python_text(rel: str, text: str, tcb_py_set: frozenset[str], counts: C
         counts[f"escape|{rel}|py_any_or_cast"] += any_hits
 
 
-def _scan_ts_line(rel: str, line: str, counts: Counter[str]) -> None:
-    if TS_SUP_RE.search(line):
-        counts[f"escape|{rel}|ts_suppression"] += 1
-    if TS_CAST_RE.search(line):
-        counts[f"escape|{rel}|ts_unsafe_cast"] += 1
-    cleaned = line.replace("!==", "").replace("!=", "")
-    if TS_NN_RE.search(cleaned):
-        counts[f"escape|{rel}|ts_non_null"] += 1
+def _record_ts_hits(key: str, rx: re.Pattern[str], text: str, counts: Counter[str]) -> None:
+    hits = len(rx.findall(text))
+    if hits:
+        counts[key] += hits
 
 
 def _scan_ts_text(rel: str, text: str, counts: Counter[str]) -> None:
-    if not any(tok in text for tok in ("@ts-", "eslint-disable", "as ", "!")):
-        return
-    for line in text.splitlines():
-        _scan_ts_line(rel, line, counts)
+    if "@ts-" in text or "eslint-disable" in text:
+        _record_ts_hits(f"escape|{rel}|ts_suppression", TS_SUP_RE, text, counts)
+    if " as " in text:
+        _record_ts_hits(f"escape|{rel}|ts_unsafe_cast", TS_CAST_RE, text, counts)
+    if "!." in text or "![" in text:
+        _record_ts_hits(f"escape|{rel}|ts_non_null", TS_NN_RE, text.replace("!==", "").replace("!=", ""), counts)
 
 
 def _is_preloaded_py_target(rel: str, tcb_all_set: frozenset[str]) -> bool:

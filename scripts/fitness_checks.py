@@ -355,8 +355,28 @@ class _ExecAliases:
         return bool(self.importlib_mods or self.import_module_funcs or "__import__" in text)
 
     def prune_unused_os(self, text: str) -> None:
-        if self.os_mods and "getattr" not in text and _OS_EXEC_NAME_RE.search(text) is None:
+        if self.os_mods and not _os_aliases_may_exec(self.os_mods, text):
             self.os_mods.clear()
+
+
+_OS_EXEC_ALT = "|".join(sorted(OS_EXEC_FUNCS))
+
+
+def _os_aliases_may_exec(os_mods: set[str], text: str) -> bool:
+    mods = "|".join(re.escape(m) for m in sorted(os_mods))
+    pat = rf"\b(?:{mods})\b\s*(?:\.\s*(?:__getattribute__|{_OS_EXEC_ALT})\b|[,\)\]\}}])|=\s*(?:{mods})\b"
+    return re.search(pat, text) is not None
+
+
+_OS_FROM_OR_AS_RE = re.compile(r"\bfrom\s+(?:os|posix|nt)\s+import\b|\bimport\s+[^\n]*\b(?:os|posix|nt)\s+as\b")
+
+
+def _may_use_os_exec(text: str) -> bool:
+    if _OS_EXEC_PREFILTER_RE.search(text) is None:
+        return False
+    if _OS_FROM_OR_AS_RE.search(text) is not None or _DYN_DISPATCH_RE.search(text) is not None:
+        return True
+    return _os_aliases_may_exec({"os", "posix", "nt"}, text)
 
 
 def _should_scan_exec_ast(text: str) -> bool:
@@ -364,7 +384,7 @@ def _should_scan_exec_ast(text: str) -> bool:
         return False
     if _SUBPROC_PREFILTER_RE.search(text) is not None:
         return True
-    if _OS_MOD_HINT_RE.search(text) is not None and _OS_EXEC_PREFILTER_RE.search(text) is not None:
+    if _OS_MOD_HINT_RE.search(text) is not None and _may_use_os_exec(text):
         return True
     if _DYN_DISPATCH_RE.search(text) is None:
         return False
@@ -576,11 +596,13 @@ def _collect_value_refs(
     seen: set[tuple[int, int]],
     hits: list[tuple[int, str]],
 ) -> None:
+    if isinstance(expr, ast.Constant):
+        return
     kind = _exec_ref_kind(expr, aliases)
     if kind is not None:
         _record_exec_hit(expr, kind, seen, hits)
         return
-    if isinstance(expr, ast.Call):
+    if isinstance(expr, (ast.Call, ast.Name)):
         return
     for child in ast.iter_child_nodes(expr):
         if isinstance(child, ast.expr):
@@ -656,10 +678,34 @@ def _gather_exec_hits(
     return sorted(hits)
 
 
+_NONTOP_IMPORT_RE = re.compile(r"(?m)(?:^[ \t]+|;[ \t]*)(?:import|from)\b")
+
+
+def _collect_top_aliases(tree: ast.Module) -> _ExecAliases:
+    aliases = _ExecAliases()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            _record_exec_import(stmt, aliases)
+        elif isinstance(stmt, ast.ImportFrom):
+            _record_exec_import_from(stmt, aliases)
+    return aliases
+
+
+def _top_imports_lack_exec(tree: ast.Module, text: str) -> bool:
+    if _NONTOP_IMPORT_RE.search(text) is not None:
+        return False
+    aliases = _collect_top_aliases(tree)
+    aliases.prune_unused_os(text)
+    return not (aliases.has_exec() or aliases.has_dyn_import(text))
+
+
 def _count_exec_call_sites_text(filename: str, text: str) -> list[tuple[int, str]]:
     if not _should_scan_exec_ast(text):
         return []
-    aliases, calls, value_roots = _collect_ast_exec_inputs(_parse_py(text, filename))
+    tree = _parse_py(text, filename)
+    if _top_imports_lack_exec(tree, text):
+        return []
+    aliases, calls, value_roots = _collect_ast_exec_inputs(tree)
     aliases.prune_unused_os(text)
     flags = (aliases.has_exec(), aliases.has_dyn_import(text))
     return _gather_exec_hits(calls, value_roots, aliases, flags) if any(flags) else []
@@ -1687,13 +1733,21 @@ def _iter_pytest_args_from_line(line: str) -> list[list[str]]:
     return found
 
 
+def _fast_safe_yaml_load(yaml_mod: object, safe_load: Callable[..., object], text: str) -> object:
+    c_loader = getattr(yaml_mod, "CSafeLoader", None)
+    load_fn = getattr(yaml_mod, "load", None)
+    if c_loader is not None and callable(load_fn):
+        return load_fn(text, Loader=c_loader)
+    return safe_load(text)
+
+
 def _load_workflow_mapping(text: str, rel: str, target_root: Path) -> tuple[dict[object, object] | None, str | None]:
     yaml_mod, yaml_err_cls = _load_pyyaml(target_root)
     safe_load = getattr(yaml_mod, "safe_load", None)
     if not callable(safe_load):
         return None, "PyYAML unavailable or shadowed"
     try:
-        raw_doc: object = safe_load(text)
+        raw_doc = _fast_safe_yaml_load(yaml_mod, safe_load, text)
     except yaml_err_cls as exc:
         return None, f"invalid workflow YAML in {rel}: {exc}"
     if not _is_obj_dict(raw_doc):
@@ -2427,7 +2481,9 @@ def _is_test_py_file(rel: str, p: Path) -> bool:
 def _build_f12_non_test_re(mods: set[str]) -> re.Pattern[bytes]:
     parts = b"|".join(re.escape(m.encode("utf-8")) for m in sorted(mods))
     return re.compile(
-        rb"(?m)^[ \t]*(?:from\s+\.|from\s+[\w.]+\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:" + parts + rb")\b)"
+        rb"(?m)^[ \t]*(?:from\s+\.+\s+import\s*\(|from\s+(?:\.+|(?:backend\.)?app)[\w.]*\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:"
+        + parts
+        + rb")\b)"
     )
 
 
@@ -2737,14 +2793,20 @@ def _expr_nesting_depth(root_expr: ast.AST, base_depth: int) -> int:
     return best
 
 
-def _push_if_nesting(stmt: ast.If, depth: int, stack: list[tuple[ast.stmt, int]]) -> int:
+def _push_if_nesting(
+    stmt: ast.If,
+    depth: int,
+    stack: list[tuple[ast.stmt, int]],
+    *,
+    has_ternary: bool,
+) -> int:
     next_depth = depth + 1
     stack.extend((child, next_depth) for child in stmt.body)
     if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
         stack.append((stmt.orelse[0], depth))
     else:
         stack.extend((child, next_depth) for child in stmt.orelse)
-    return max(next_depth, _expr_nesting_depth(stmt.test, depth))
+    return max(next_depth, _expr_nesting_depth(stmt.test, depth)) if has_ternary else next_depth
 
 
 def _push_try_or_match_nesting(
@@ -2775,24 +2837,30 @@ def _push_loop_or_with_nesting(
     return next_depth
 
 
-def _push_stmt_nesting(stmt: ast.stmt, depth: int, stack: list[tuple[ast.stmt, int]]) -> int:
+def _push_stmt_nesting(
+    stmt: ast.stmt,
+    depth: int,
+    stack: list[tuple[ast.stmt, int]],
+    *,
+    has_ternary: bool,
+) -> int:
     if isinstance(stmt, ast.If):
-        return _push_if_nesting(stmt, depth, stack)
+        return _push_if_nesting(stmt, depth, stack, has_ternary=has_ternary)
     if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
         return _push_loop_or_with_nesting(stmt, depth, stack)
     if isinstance(stmt, (ast.Try, ast.TryStar, ast.Match)):
         return _push_try_or_match_nesting(stmt, depth, stack)
-    return max((_expr_nesting_depth(child, depth) for child in ast.iter_child_nodes(stmt)), default=depth)
+    return _expr_nesting_depth(stmt, depth) if has_ternary else depth
 
 
-def _measure_fn_nesting(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+def _measure_fn_nesting(fn: ast.FunctionDef | ast.AsyncFunctionDef, *, has_ternary: bool = True) -> int:
     best = 0
     stack: list[tuple[ast.stmt, int]] = [(stmt, 0) for stmt in fn.body]
     while stack:
         stmt, depth = stack.pop()
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        best = max(best, _push_stmt_nesting(stmt, depth, stack))
+        best = max(best, _push_stmt_nesting(stmt, depth, stack, has_ternary=has_ternary))
     return best
 
 
@@ -2857,12 +2925,6 @@ def _check_fn_signature_ceiling(rel: str, fn: ast.FunctionDef | ast.AsyncFunctio
     )
 
 
-def _fn_body_bounds(fn: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> tuple[int, int, int]:
-    end_ln = min(len(lines), fn.end_lineno or fn.lineno)
-    fn_src = "\n".join(lines[fn.lineno - 1 : end_ln])
-    return end_ln - fn.lineno + 1, len(_F13_BRANCH_KW_RE.findall(fn_src)), len(_F13_NEST_KW_RE.findall(fn_src))
-
-
 def _check_fn_ccn_violation(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef, ccn: int) -> str | None:
     if ccn <= F13_MAX_CCN:
         return None
@@ -2875,11 +2937,11 @@ def _check_fn_ccn_violation(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef
 def _check_fn_nesting_violation(
     rel: str,
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    nest_ub: int,
+    fn_src: str,
 ) -> str | None:
-    if nest_ub <= F13_MAX_NESTING:
+    if len(_F13_NEST_KW_RE.findall(fn_src)) <= F13_MAX_NESTING:
         return None
-    nesting = _measure_fn_nesting(fn)
+    nesting = _measure_fn_nesting(fn, has_ternary=" else " in fn_src)
     if nesting <= F13_MAX_NESTING:
         return None
     return (
@@ -2906,10 +2968,11 @@ def _check_fn_nloc_violation(
     )
 
 
-def _needs_ccn_walk(span: int, branch_ub: int) -> bool:
-    if branch_ub >= F13_MAX_CCN:
-        return True
-    return span > F13_MAX_NLOC and branch_ub >= F13_NLOC_CCN_FLOOR - 1
+def _fn_ccn_if_needed(fn: ast.FunctionDef | ast.AsyncFunctionDef, fn_src: str, span: int) -> int:
+    b_ub = len(_F13_BRANCH_KW_RE.findall(fn_src))
+    if b_ub >= F13_MAX_CCN or (span > F13_MAX_NLOC and b_ub >= F13_NLOC_CCN_FLOOR - 1):
+        return _measure_fn_ccn(fn)
+    return 1
 
 
 def _collect_fn_shape_violations(
@@ -2917,11 +2980,13 @@ def _collect_fn_shape_violations(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     lines: list[str],
 ) -> list[str]:
-    span, branch_ub, nest_ub = _fn_body_bounds(fn, lines)
-    ccn = _measure_fn_ccn(fn) if _needs_ccn_walk(span, branch_ub) else 1
+    end_ln = min(len(lines), fn.end_lineno or fn.lineno)
+    span = end_ln - fn.lineno + 1
+    fn_src = "\n".join(lines[fn.lineno - 1 : end_ln])
+    ccn = _fn_ccn_if_needed(fn, fn_src, span)
     checks = (
         _check_fn_ccn_violation(rel, fn, ccn),
-        _check_fn_nesting_violation(rel, fn, nest_ub),
+        _check_fn_nesting_violation(rel, fn, fn_src),
         _check_fn_nloc_violation(rel, fn, lines, (span, ccn)),
         _check_fn_signature_ceiling(rel, fn),
     )
@@ -2968,6 +3033,7 @@ def _def_param_comma_bound(chunk: str) -> int:
 
 _F13_METHOD_DECL_RE = re.compile(r"(?m)^    (?=(?:async\s+)?def\s+|class\s+|@[A-Za-z_])")
 _F13_TRIPLE_STR_RE = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'')
+_F13_INLINE_SUITE_RE = re.compile(r"\b(?:if|for|while|with|try|match)\b[^:\n]*:[ \t]*[^#\s]")
 _F13_TOP_LINE_RE = re.compile(
     r"^(?:(?:async\s+)?def\s+|class\s+|[A-Za-z_]\w*\s*[:=]|@[A-Za-z_]|if\s+__name__\b)"
 )
@@ -2977,10 +3043,22 @@ def _blank_triple_quotes(match: re.Match[str]) -> str:
     return "\n" * match.group(0).count("\n")
 
 
+def _distinct_code_indents(stripped: str) -> int:
+    return len({len(ln) - len(ln.lstrip()) for ln in stripped.splitlines() if _is_counted_code_line(ln)})
+
+
+def _chunk_may_exceed_nesting(stripped: str) -> bool:
+    if len(_F13_NEST_KW_RE.findall(stripped)) <= F13_MAX_NESTING:
+        return False
+    if " else " in stripped or _F13_INLINE_SUITE_RE.search(stripped) is not None:
+        return True
+    return _distinct_code_indents(stripped) > F13_MAX_NESTING + 1
+
+
 def _body_chunk_exceeds_bounds(stripped: str) -> bool:
     if stripped.count("def ") > 1 or stripped.count("\n") > F13_MAX_NLOC:
         return True
-    return len(_F13_BRANCH_KW_RE.findall(stripped)) >= F13_MAX_CCN or len(_F13_NEST_KW_RE.findall(stripped)) > F13_MAX_NESTING
+    return len(_F13_BRANCH_KW_RE.findall(stripped)) >= F13_MAX_CCN or _chunk_may_exceed_nesting(stripped)
 
 
 def _def_chunk_needs_ast(stripped: str, *, check_sig: bool) -> bool:
@@ -3041,6 +3119,9 @@ def _mask_triple_strings(src: str, lines: list[str]) -> list[str]:
 
 def _check_f13_file(rel: str, src: str, filename: str) -> list[str]:
     lines = src.splitlines()
+    cached = _AST_CACHE.get((filename, src))
+    if cached is not None:
+        return _scan_f13_tree(rel, cached, lines)
     is_test = rel.startswith(("tests/", "backend/tests/"))
     masked_lines = _mask_triple_strings(src, lines)
     cand_spans = [
