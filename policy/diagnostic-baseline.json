@@ -1,19 +1,11 @@
 {
   "totals": {
-    "escape": 19,
+    "escape": 3,
     "ruff": 1
   },
   "counts": {
     "escape|frontend/src/components/ChatInterface.tsx|ts_non_null": 2,
     "escape|frontend/src/components/ChatInterface.tsx|ts_suppression": 1,
-    "escape|frontend/src/components/EquipmentPaperdoll.tsx|ts_unsafe_cast": 1,
-    "escape|frontend/src/components/MobalyticsPanel.tsx|ts_unsafe_cast": 4,
-    "escape|frontend/src/components/OverlayHUD.tsx|ts_unsafe_cast": 2,
-    "escape|frontend/src/components/PassiveTreeCanvas.tsx|ts_non_null": 4,
-    "escape|frontend/src/components/PassiveTreeCanvas.tsx|ts_suppression": 1,
-    "escape|frontend/src/components/SkillsGrid.tsx|ts_suppression": 1,
-    "escape|frontend/src/components/SkillsGrid.tsx|ts_unsafe_cast": 1,
-    "escape|frontend/src/lib/i18n.tsx|ts_suppression": 2,
     "ruff|backend/app/main.py|S603": 1
   }
 }
