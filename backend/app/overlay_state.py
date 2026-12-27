@@ -133,7 +133,6 @@ class OverlayHub:
         self,
         raw_text: str,
         comparison: Mapping[str, Any],
-        *,
         source: str = "manual",
         update: bool = False,
         meta: Mapping[str, Any] | None = None,
