@@ -14,6 +14,11 @@ export const LIB_FILES = [
   "src/lib/hotkey.ts",
   "src/lib/translate.ts",
   "src/lib/useKeptScroll.ts",
+  "src/lib/chatScroll.ts",
+  "src/lib/chatAttachments.ts",
+  "src/lib/chatDropPaste.ts",
+  "src/lib/chatDismissal.ts",
+  "src/lib/chatWorkbenchReducer.ts",
 ];
 
 export const SUPPORT_LIB_FILES = [

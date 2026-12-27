@@ -27,6 +27,11 @@ const TEST_TARGETS = {
   "src/lib/hotkey.ts": ["tests/hotkey.test.js"],
   "src/lib/translate.ts": ["tests/translate.test.js", "tests/api.test.js", "tests/settings.test.js"],
   "src/lib/useKeptScroll.ts": ["tests/useKeptScroll.test.js"],
+  "src/lib/chatScroll.ts": ["tests/chatScroll.test.js"],
+  "src/lib/chatAttachments.ts": ["tests/chatAttachments.test.js"],
+  "src/lib/chatDropPaste.ts": ["tests/chatDropPaste.test.js"],
+  "src/lib/chatDismissal.ts": ["tests/chatDismissal.test.js"],
+  "src/lib/chatWorkbenchReducer.ts": ["tests/chatWorkbenchReducer.test.js"],
 };
 
 const CORE_FILES = ["src/lib/auth.ts", "src/lib/sse.ts"];
@@ -37,10 +42,18 @@ const EXTENDED_LIB_FILES = [
   "src/lib/translate.ts",
   "src/lib/useKeptScroll.ts",
 ];
+const CHAT_CORE_FILES = [
+  "src/lib/chatScroll.ts",
+  "src/lib/chatAttachments.ts",
+  "src/lib/chatDropPaste.ts",
+  "src/lib/chatDismissal.ts",
+  "src/lib/chatWorkbenchReducer.ts",
+];
 
 const CORE_THRESHOLD_PCT = 85;
 const API_THRESHOLD_PCT = 80;
 const EXTENDED_THRESHOLD_PCT = 80;
+const CHAT_CORE_THRESHOLD_PCT = 85;
 const MUTANT_TIMEOUT_MS = 5000;
 
 const BIN_SWAPS = {
@@ -515,6 +528,10 @@ function summarizeAndEnforceThresholds(results, startedAt, jsonOut) {
   const core = summarizeGroup(perFile, CORE_FILES, "core (auth+sse)", CORE_THRESHOLD_PCT);
   const api = summarizeGroup(perFile, ["src/lib/api.ts"], "api", API_THRESHOLD_PCT);
   const extended = summarizeGroup(perFile, EXTENDED_LIB_FILES, "extended-lib", EXTENDED_THRESHOLD_PCT);
+  const chatCores = summarizeGroup(perFile, CHAT_CORE_FILES, "chat-cores", CHAT_CORE_THRESHOLD_PCT);
+  const chatCoresPerFilePassed = CHAT_CORE_FILES.every(
+    (f) => perFile[f].killed * 100 >= perFile[f].total * CHAT_CORE_THRESHOLD_PCT
+  );
   const elapsedS = Number(((Date.now() - startedAt) / 1000).toFixed(2));
   console.log(`elapsed: ${elapsedS}s`);
 
@@ -526,15 +543,18 @@ function summarizeAndEnforceThresholds(results, startedAt, jsonOut) {
       core_pct: CORE_THRESHOLD_PCT,
       api_pct: API_THRESHOLD_PCT,
       extended_pct: EXTENDED_THRESHOLD_PCT,
+      chat_cores_pct: CHAT_CORE_THRESHOLD_PCT,
     },
     core,
     api_passed: api.passed,
     extended_lib: extended,
+    chat_cores: chatCores,
+    chat_cores_per_file_passed: chatCoresPerFilePassed,
     per_file: perFile,
     results,
   });
 
-  const allPassed = core.passed && api.passed && extended.passed;
+  const allPassed = core.passed && api.passed && extended.passed && chatCores.passed && chatCoresPerFilePassed;
   if (!allPassed) {
     console.error("MUTATION_GATE_FAILED");
     process.exit(1);
