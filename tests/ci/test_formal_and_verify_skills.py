@@ -133,8 +133,8 @@ def _class_method_symbols(cls_node: ast.ClassDef) -> set[str]:
     }
 
 
-def _module_symbols(py_path: Path) -> set[str]:
-    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+def _module_symbols_from_text(source: str, filename: str) -> set[str]:
+    tree = ast.parse(source, filename=filename)
     symbols: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -212,11 +212,16 @@ def test_formal_view_mjs_and_statechart_md() -> None:
     _assert_statechart_md(states)
 
 
+def _read_modeled_source(rel_path: str) -> tuple[str, str]:
+    full_path = REPO / rel_path
+    assert full_path.is_file(), f"missing modeled file {rel_path}"
+    return rel_path, full_path.read_text(encoding="utf-8")
+
+
 def _assert_coverage_symbols_exist(by_file: dict[str, list[str]]) -> None:
+    sources = dict(map(_read_modeled_source, by_file))
     for rel_path, symbols in by_file.items():
-        full_path = REPO / rel_path
-        assert full_path.is_file(), f"missing modeled file {rel_path}"
-        defined = _module_symbols(full_path)
+        defined = _module_symbols_from_text(sources[rel_path], str(REPO / rel_path))
         missing = [sym for sym in symbols if sym not in defined]
         assert not missing, f"coverage map symbols missing from {rel_path}: {missing}"
 

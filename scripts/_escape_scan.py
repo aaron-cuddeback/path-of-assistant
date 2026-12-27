@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import functools
 import os
 import re
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
-PY_SUP_RE = re.compile(r"#\s*(?:(?:ruff|flake8):\s*)?noqa\b|#\s*(?:type|pyright):\s*ignore\b")
-PY_ANY_RE = re.compile(r"(?::\s*Any\b|->\s*Any\b|\bcast\s*\()")
-TCB_EXTRA_ANY_RE = re.compile(r"(?:\bcast\s+as\b|=\s*Any\b)")
+PY_SUP_RE = re.compile(r"#[ \t]*(?:(?:ruff|flake8):[ \t]*)?noqa\b|#[ \t]*(?:type|pyright):[ \t]*ignore\b")
+PY_ANY_RE = re.compile(r"(?::[ \t]*Any\b|->[ \t]*Any\b|\bcast[ \t]*\()")
+TCB_EXTRA_ANY_RE = re.compile(r"(?:\bcast[ \t]+as\b|=[ \t]*Any\b)")
 TS_SUP_RE = re.compile(r"@ts-ignore|@ts-expect-error|eslint-disable")
 TS_CAST_RE = re.compile(r"\bas any\b|\bas unknown as\b")
 TS_NN_RE = re.compile(r"[A-Za-z0-9_\)\]][!][.\[]")
@@ -54,41 +56,83 @@ def _collect_python_targets(root: Path) -> list[Path]:
     return sorted(py_set)
 
 
-def _scan_python_file(root: Path, p: Path, tcb_py_set: frozenset[str], counts: Counter[str]) -> None:
-    text = p.read_text(encoding="utf-8", errors="ignore")
-    if not any(tok in text for tok in ("noqa", "ignore", "Any", "cast")):
+def _read_rel_text(root: Path, p: Path) -> tuple[str, str]:
+    return p.relative_to(root).as_posix(), p.read_text(encoding="utf-8", errors="ignore")
+
+
+def _has_py_escape_hint(text: str) -> bool:
+    for tok in ("noqa", "ignore", "Any", "cast"):
+        if tok in text:
+            return True
+    return False
+
+
+def _py_any_hit_count(rel: str, text: str, tcb_py_set: frozenset[str]) -> int:
+    extra = len(TCB_EXTRA_ANY_RE.findall(text)) if rel in tcb_py_set else 0
+    return len(PY_ANY_RE.findall(text)) + extra
+
+
+def _scan_python_text(rel: str, text: str, tcb_py_set: frozenset[str], counts: Counter[str]) -> None:
+    if not _has_py_escape_hint(text):
         return
-    rel = p.relative_to(root).as_posix()
-    in_tcb_py = rel in tcb_py_set
-    for line in text.splitlines():
-        sup_hits = len(PY_SUP_RE.findall(line))
-        if sup_hits:
-            counts[f"escape|{rel}|py_suppression"] += sup_hits
-        any_hits = len(PY_ANY_RE.findall(line)) + (len(TCB_EXTRA_ANY_RE.findall(line)) if in_tcb_py else 0)
-        if any_hits:
-            counts[f"escape|{rel}|py_any_or_cast"] += any_hits
+    sup_hits = len(PY_SUP_RE.findall(text))
+    if sup_hits:
+        counts[f"escape|{rel}|py_suppression"] += sup_hits
+    any_hits = _py_any_hit_count(rel, text, tcb_py_set)
+    if any_hits:
+        counts[f"escape|{rel}|py_any_or_cast"] += any_hits
 
 
-def _scan_ts_file(root: Path, p: Path, counts: Counter[str]) -> None:
-    text = p.read_text(encoding="utf-8", errors="ignore")
+def _scan_ts_line(rel: str, line: str, counts: Counter[str]) -> None:
+    if TS_SUP_RE.search(line):
+        counts[f"escape|{rel}|ts_suppression"] += 1
+    if TS_CAST_RE.search(line):
+        counts[f"escape|{rel}|ts_unsafe_cast"] += 1
+    cleaned = line.replace("!==", "").replace("!=", "")
+    if TS_NN_RE.search(cleaned):
+        counts[f"escape|{rel}|ts_non_null"] += 1
+
+
+def _scan_ts_text(rel: str, text: str, counts: Counter[str]) -> None:
     if not any(tok in text for tok in ("@ts-", "eslint-disable", "as ", "!")):
         return
-    rel = p.relative_to(root).as_posix()
     for line in text.splitlines():
-        if TS_SUP_RE.search(line):
-            counts[f"escape|{rel}|ts_suppression"] += 1
-        if TS_CAST_RE.search(line):
-            counts[f"escape|{rel}|ts_unsafe_cast"] += 1
-        cleaned = line.replace("!==", "").replace("!=", "")
-        if TS_NN_RE.search(cleaned):
-            counts[f"escape|{rel}|ts_non_null"] += 1
+        _scan_ts_line(rel, line, counts)
 
 
-def collect_escapes(root: Path) -> Counter[str]:
+def _is_preloaded_py_target(rel: str, tcb_all_set: frozenset[str]) -> bool:
+    return (rel.startswith("backend/") and rel.endswith(".py")) or rel in tcb_all_set
+
+
+def _is_preloaded_ts_target(rel: str) -> bool:
+    return rel.startswith("frontend/src/") and rel.endswith((".ts", ".tsx"))
+
+
+def _entries_from_preloaded(
+    preloaded: Mapping[str, str],
+    tcb_all_set: frozenset[str],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    py_entries: list[tuple[str, str]] = []
+    ts_entries: list[tuple[str, str]] = []
+    for rel in sorted(preloaded):
+        if _is_preloaded_py_target(rel, tcb_all_set):
+            py_entries.append((rel, preloaded[rel]))
+        elif _is_preloaded_ts_target(rel):
+            ts_entries.append((rel, preloaded[rel]))
+    return py_entries, ts_entries
+
+
+def collect_escapes(root: Path, preloaded: Mapping[str, str] | None = None) -> Counter[str]:
     counts: Counter[str] = Counter()
     tcb_py_set = frozenset(TCB_PYTHON_FILES)
-    for p in _collect_python_targets(root):
-        _scan_python_file(root, p, tcb_py_set, counts)
-    for p in sorted(_walk_suffixes(root / "frontend" / "src", (".ts", ".tsx"))):
-        _scan_ts_file(root, p, counts)
+    if preloaded is not None:
+        py_entries, ts_entries = _entries_from_preloaded(preloaded, frozenset(TCB_ALL_FILES))
+    else:
+        reader = functools.partial(_read_rel_text, root)
+        py_entries = list(map(reader, _collect_python_targets(root)))
+        ts_entries = list(map(reader, sorted(_walk_suffixes(root / "frontend" / "src", (".ts", ".tsx")))))
+    for rel, text in py_entries:
+        _scan_python_text(rel, text, tcb_py_set, counts)
+    for rel, text in ts_entries:
+        _scan_ts_text(rel, text, counts)
     return counts

@@ -21,13 +21,15 @@ from typing import TypeGuard
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = _SCRIPT_DIR.parent
+_EscapeCollector = Callable[..., Counter[str]]
+__all__ = ["RULES", "RepoSnapshot", "_count_exec_call_sites", "main"]
 
 
-def _is_escape_collector(obj: object) -> TypeGuard[Callable[[Path], Counter[str]]]:
+def _is_escape_collector(obj: object) -> TypeGuard[_EscapeCollector]:
     return callable(obj)
 
 
-def _load_collect_escapes() -> Callable[[Path], Counter[str]]:
+def _load_collect_escapes() -> _EscapeCollector:
     path = Path(__file__).resolve().with_name("_escape_scan.py")
     existing = sys.modules.get("_poa_escape_scan")
     existing_file = getattr(existing, "__file__", None)
@@ -124,9 +126,94 @@ DELETED_LEGACY_FILES: tuple[str, ...] = (
 )
 BIDI_CHARS_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 TEXT_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".mjs", ".lua", ".sh", ".ps1", ".yml", ".yaml", ".json", ".iss"})
+SNAPSHOT_SUFFIXES = TEXT_SUFFIXES | frozenset({".jsx", ".txt"})
 SKIP_DIRS = frozenset({".git", "node_modules", ".next", "out", ".venv", "__pycache__", ".quarantine", "dist"})
+_WALK_SKIP_DIRS = SKIP_DIRS | frozenset({".pytest_cache", ".ruff_cache", ".hypothesis"})
 
 _AST_CACHE: dict[tuple[str, str], ast.Module] = {}
+
+
+def _is_regular_snapshot_file(path: Path) -> bool:
+    return path.suffix.lower() in SNAPSHOT_SUFFIXES and not path.is_symlink() and path.is_file()
+
+
+def _is_snapshot_candidate(rel: str, fname: str, path: Path) -> bool:
+    if rel.startswith("backend/data/") and fname.endswith(".json"):
+        return False
+    return _is_regular_snapshot_file(path)
+
+
+def _append_dir_snapshot_entries(
+    root: Path,
+    dp: Path,
+    filenames: list[str],
+    entries: list[tuple[str, Path]],
+) -> None:
+    for fname in sorted(filenames):
+        p = dp / fname
+        rel = p.relative_to(root).as_posix()
+        if _is_snapshot_candidate(rel, fname, p):
+            entries.append((rel, p))
+
+
+def _list_snapshot_entries(root: Path) -> list[tuple[str, Path]]:
+    entries: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP_DIRS)
+        _append_dir_snapshot_entries(root, Path(dirpath), filenames, entries)
+    return entries
+
+
+def _read_snapshot_entry(item: tuple[str, Path]) -> tuple[str, bytes]:
+    return item[0], item[1].read_bytes()
+
+
+def _is_escape_scan_rel(rel: str, tcb_set: frozenset[str]) -> bool:
+    if rel in tcb_set:
+        return True
+    if rel.startswith("backend/"):
+        return rel.endswith(".py")
+    return rel.startswith("frontend/src/") and rel.endswith((".ts", ".tsx"))
+
+
+class RepoSnapshot:
+    def __init__(self, root: Path, raw_files: dict[str, bytes]) -> None:
+        self.root = root
+        self.raw_files = raw_files
+        self._texts: dict[str, str] = {}
+
+    @classmethod
+    def load(cls, root: Path) -> RepoSnapshot:
+        return cls(root, dict(map(_read_snapshot_entry, _list_snapshot_entries(root))))
+
+    def has_file(self, rel: str) -> bool:
+        return rel in self.raw_files
+
+    def text(self, rel: str) -> str:
+        cached = self._texts.get(rel)
+        if cached is not None:
+            return cached
+        raw = self.raw_files.get(rel)
+        if raw is None:
+            return ""
+        decoded = raw.decode("utf-8", errors="ignore")
+        self._texts[rel] = decoded
+        return decoded
+
+    def escape_texts(self, tcb_set: frozenset[str]) -> dict[str, str]:
+        return {rel: self.text(rel) for rel in self.raw_files if _is_escape_scan_rel(rel, tcb_set)}
+
+    def paths_under(self, prefix: str, suffixes: tuple[str, ...]) -> list[str]:
+        return [rel for rel in sorted(self.raw_files) if rel.startswith(prefix) and rel.endswith(suffixes)]
+
+
+_ACTIVE_SNAPSHOT: dict[Path, RepoSnapshot] = {}
+
+
+def _get_snapshot(root: Path) -> RepoSnapshot:
+    resolved = root.resolve()
+    active = _ACTIVE_SNAPSHOT.get(resolved)
+    return active if active is not None else RepoSnapshot.load(resolved)
 
 
 def _is_obj_tuple(val: object) -> TypeGuard[tuple[object, ...]]:
@@ -185,39 +272,39 @@ def _count_api_routes(main_tree: ast.AST) -> int:
     return sum(1 for node in ast.walk(main_tree) if _is_api_route_call(node))
 
 
-def _check_f01_middleware(guard_py: Path) -> str | None:
-    cors_line, local_line = _find_middleware_lines(_parse_py(_read(guard_py), str(guard_py)))
+def _check_f01_middleware(guard_src: str, guard_label: str) -> str | None:
+    cors_line, local_line = _find_middleware_lines(_parse_py(guard_src, guard_label))
     if cors_line == -1 or local_line == -1 or local_line < cors_line:
         return "LocalhostSecurityMiddleware must be registered after CORSMiddleware (outermost)"
     return None
 
 
 def _check_f01_routes_auth(root: Path) -> str | None:
-    main_py = root / "backend" / "app" / "main.py"
-    guard_py = root / "backend" / "app" / "security" / "http_guard.py"
-    if not main_py.is_file() or not guard_py.is_file():
+    snap = _get_snapshot(root)
+    main_rel = "backend/app/main.py"
+    guard_rel = "backend/app/security/http_guard.py"
+    if not snap.has_file(main_rel) or not snap.has_file(guard_rel):
         return "missing backend/app/main.py or backend/app/security/http_guard.py"
-    main_src = _read(main_py)
+    main_src = snap.text(main_rel)
     if "_same_site_request" in main_src:
         return "legacy _same_site_request still present in main.py"
     if "install_security_middleware(" not in main_src:
         return "main.py does not call install_security_middleware()"
-    mw_err = _check_f01_middleware(guard_py)
+    mw_err = _check_f01_middleware(snap.text(guard_rel), str(root / guard_rel))
     if mw_err:
         return mw_err
-    route_count = _count_api_routes(_parse_py(main_src, str(main_py)))
+    route_count = _count_api_routes(_parse_py(main_src, str(root / main_rel)))
     if route_count < 10:
         return f"unexpectedly few /api/ routes found via AST: {route_count}"
     return None
 
 
 def _check_f02_cors_strict(root: Path) -> str | None:
-    app_dir = root / "backend" / "app"
-    if not app_dir.is_dir():
+    if not (root / "backend" / "app").is_dir():
         return "missing backend/app"
-    for p in sorted(app_dir.rglob("*.py")):
-        src = _read(p)
-        rel = p.relative_to(root).as_posix()
+    snap = _get_snapshot(root)
+    for rel in snap.paths_under("backend/app/", (".py",)):
+        src = snap.text(rel)
         if "allow_origin_regex" in src:
             return f"banned allow_origin_regex found in {rel}"
         if re.search(r"allow_credentials\s*=\s*True", src):
@@ -382,21 +469,26 @@ def _is_asyncio_sub_expr(expr: ast.expr, aliases: _ExecAliases) -> bool:
     )
 
 
+_ALL_EXEC_ATTRS = SUBPROCESS_FUNCS | OS_EXEC_FUNCS | ASYNCIO_SUBPROCESS_FUNCS | PTY_EXEC_FUNCS
+
+
 def _exec_attr_ref_kind(expr: ast.Attribute, aliases: _ExecAliases) -> str | None:
+    attr = expr.attr
+    if attr not in _ALL_EXEC_ATTRS:
+        return None
     if isinstance(expr.value, ast.Name):
-        vid, attr = expr.value.id, expr.attr
-        table = (
+        vid = expr.value.id
+        for mod_set, func_set, prefix in (
             (aliases.sub_mods, SUBPROCESS_FUNCS, "subprocess"),
             (aliases.os_mods, OS_EXEC_FUNCS, "os"),
             (aliases.asyncio_mods, ASYNCIO_SUBPROCESS_FUNCS, "asyncio"),
             (aliases.asyncio_sub_mods, ASYNCIO_SUBPROCESS_FUNCS, "asyncio.subprocess"),
             (aliases.pty_mods, PTY_EXEC_FUNCS, "pty"),
-        )
-        for mod_set, func_set, prefix in table:
+        ):
             if vid in mod_set and attr in func_set:
                 return f"{prefix}.{attr}"
-    elif _is_asyncio_sub_expr(expr.value, aliases) and expr.attr in ASYNCIO_SUBPROCESS_FUNCS:
-        return f"asyncio.subprocess.{expr.attr}"
+    elif _is_asyncio_sub_expr(expr.value, aliases) and attr in ASYNCIO_SUBPROCESS_FUNCS:
+        return f"asyncio.subprocess.{attr}"
     return None
 
 
@@ -404,15 +496,17 @@ def _exec_ref_kind(expr: ast.expr, aliases: _ExecAliases) -> str | None:
     if isinstance(expr, ast.Attribute):
         return _exec_attr_ref_kind(expr, aliases)
     if isinstance(expr, ast.Name):
-        table = (
+        eid = expr.id
+        if eid not in _ALL_EXEC_ATTRS:
+            return None
+        for func_set, prefix in (
             (aliases.sub_funcs, "from_subprocess"),
             (aliases.os_funcs, "from_os"),
             (aliases.asyncio_funcs, "from_asyncio"),
             (aliases.pty_funcs, "from_pty"),
-        )
-        for func_set, prefix in table:
-            if expr.id in func_set:
-                return f"{prefix}:{expr.id}"
+        ):
+            if eid in func_set:
+                return f"{prefix}:{eid}"
     return None
 
 
@@ -546,15 +640,12 @@ def _scan_exec_call(
         _collect_value_refs(kw.value, aliases, seen, hits)
 
 
-def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
-    text = src if src is not None else _read(py_path)
-    if not _should_scan_exec_ast(text):
-        return []
-    aliases, calls, value_roots = _collect_ast_exec_inputs(_parse_py(text, str(py_path)))
-    aliases.prune_unused_os(text)
-    flags = (aliases.has_exec(), aliases.has_dyn_import(text))
-    if not any(flags):
-        return []
+def _gather_exec_hits(
+    calls: list[ast.Call],
+    value_roots: list[ast.expr],
+    aliases: _ExecAliases,
+    flags: tuple[bool, bool],
+) -> list[tuple[int, str]]:
     seen: set[tuple[int, int]] = set()
     hits: list[tuple[int, str]] = []
     for call in calls:
@@ -563,6 +654,20 @@ def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[
         for expr in value_roots:
             _collect_value_refs(expr, aliases, seen, hits)
     return sorted(hits)
+
+
+def _count_exec_call_sites_text(filename: str, text: str) -> list[tuple[int, str]]:
+    if not _should_scan_exec_ast(text):
+        return []
+    aliases, calls, value_roots = _collect_ast_exec_inputs(_parse_py(text, filename))
+    aliases.prune_unused_os(text)
+    flags = (aliases.has_exec(), aliases.has_dyn_import(text))
+    return _gather_exec_hits(calls, value_roots, aliases, flags) if any(flags) else []
+
+
+def _count_exec_call_sites(py_path: Path, src: str | None = None) -> list[tuple[int, str]]:
+    text = src if src is not None else _read(py_path)
+    return _count_exec_call_sites_text(str(py_path), text)
 
 
 def _scan_banned_tokens_in_file(src: str, rel: str) -> str | None:
@@ -597,23 +702,27 @@ def _scan_restricted_subprocess(root: Path, restricted: str, src: str | None = N
     return None
 
 
-def _collect_f03_targets(root: Path, app_sources: dict[str, str]) -> list[str]:
+def _collect_f03_targets(snap: RepoSnapshot, app_sources: dict[str, str]) -> list[str]:
     targets: set[str] = (
         set(TCB_PYTHON_FILES) | set(EXEC_CALL_CEILINGS.keys()) | set(EXTRA_F03_FILES) | set(app_sources.keys())
     )
-    scripts_dir = root / "backend" / "scripts"
-    if scripts_dir.is_dir():
-        for sp in sorted(scripts_dir.glob("*.py")):
-            targets.add(sp.relative_to(root).as_posix())
+    for rel in snap.paths_under("backend/scripts/", (".py",)):
+        if "/" not in rel[len("backend/scripts/") :]:
+            targets.add(rel)
     return sorted(targets)
 
 
-def _check_f03_exec_ceilings(root: Path, app_sources: dict[str, str]) -> str | None:
-    for rel in _collect_f03_targets(root, app_sources):
-        path = root / rel
-        if not path.is_file():
+def _check_f03_exec_ceilings(
+    root: Path,
+    app_sources: dict[str, str],
+    snap: RepoSnapshot | None = None,
+) -> str | None:
+    cur_snap = snap if snap is not None else _get_snapshot(root)
+    for rel in _collect_f03_targets(cur_snap, app_sources):
+        if not cur_snap.has_file(rel):
             continue
-        hits = _count_exec_call_sites(path, app_sources.get(rel))
+        src = app_sources[rel] if rel in app_sources else cur_snap.text(rel)
+        hits = _count_exec_call_sites_text(str(root / rel), src)
         limit = EXEC_CALL_CEILINGS.get(rel, 0)
         if len(hits) > limit:
             summary = ", ".join(f"{line}:{kind}" for line, kind in hits)
@@ -622,13 +731,12 @@ def _check_f03_exec_ceilings(root: Path, app_sources: dict[str, str]) -> str | N
 
 
 def _check_f03_no_banned_cli_or_env(root: Path) -> str | None:
-    app_dir = root / "backend" / "app"
-    if not app_dir.is_dir():
+    if not (root / "backend" / "app").is_dir():
         return "missing backend/app"
+    snap = _get_snapshot(root)
     app_sources: dict[str, str] = {}
-    for p in sorted(app_dir.rglob("*.py")):
-        src = _read(p)
-        rel = p.relative_to(root).as_posix()
+    for rel in snap.paths_under("backend/app/", (".py",)):
+        src = snap.text(rel)
         app_sources[rel] = src
         err = _scan_banned_tokens_in_file(src, rel)
         if err:
@@ -637,23 +745,22 @@ def _check_f03_no_banned_cli_or_env(root: Path) -> str | None:
         err = _scan_restricted_subprocess(root, restricted, app_sources.get(restricted))
         if err:
             return err
-    return _check_f03_exec_ceilings(root, app_sources)
+    return _check_f03_exec_ceilings(root, app_sources, snap)
 
 
-def _check_updater_guards(root: Path) -> str | None:
-    updater_py = root / "backend" / "app" / "updater.py"
-    if not updater_py.is_file():
+def _check_updater_guards(snap: RepoSnapshot) -> str | None:
+    updater_rel = "backend/app/updater.py"
+    if not snap.has_file(updater_rel):
         return "missing backend/app/updater.py"
-    if "def is_protected_path" not in _read(updater_py):
+    if "def is_protected_path" not in snap.text(updater_rel):
         return "updater.py must continue exporting is_protected_path"
-    guard_py = root / "backend" / "app" / "security" / "updater_guard.py"
-    for check_p in (updater_py, guard_py):
-        if not check_p.is_file():
+    for rel in (updater_rel, "backend/app/security/updater_guard.py"):
+        if not snap.has_file(rel):
             continue
-        c_src = _read(check_p)
+        c_src = snap.text(rel)
         for banned in ("httpx.", "zipfile.", "urllib.request"):
             if banned in c_src:
-                return f"{check_p.relative_to(root).as_posix()} still contains remote/zip primitive {banned!r}"
+                return f"{rel} still contains remote/zip primitive {banned!r}"
     return None
 
 
@@ -661,22 +768,19 @@ def _check_f04_tcb_and_updater(root: Path) -> str | None:
     for rel in DELETED_LEGACY_FILES:
         if (root / rel).exists():
             return f"deleted legacy file still exists: {rel}"
+    snap = _get_snapshot(root)
     for req_rel in ("backend/requirements.txt", "backend/requirements.lock.txt"):
-        rp = root / req_rel
-        if rp.is_file() and re.search(r"(?im)^anthropic(?:\b|==|>=|<=)", _read(rp)):
+        if snap.has_file(req_rel) and re.search(r"(?im)^anthropic(?:\b|==|>=|<=)", snap.text(req_rel)):
             return f"anthropic dependency still present in {req_rel}"
-    return _check_updater_guards(root)
+    return _check_updater_guards(snap)
 
 
 def _check_f05_frontend_sse_and_fonts(root: Path) -> str | None:
-    fe_src = root / "frontend" / "src"
-    if not fe_src.is_dir():
+    if not (root / "frontend" / "src").is_dir():
         return "missing frontend/src"
-    for p in sorted(fe_src.rglob("*")):
-        if p.suffix not in (".ts", ".tsx", ".js", ".jsx"):
-            continue
-        src = _read(p)
-        rel = p.relative_to(root).as_posix()
+    snap = _get_snapshot(root)
+    for rel in snap.paths_under("frontend/src/", (".ts", ".tsx", ".js", ".jsx")):
+        src = snap.text(rel)
         if "new EventSource(" in src:
             return f"raw EventSource found in {rel}"
         if "next/font/google" in src:
@@ -684,8 +788,7 @@ def _check_f05_frontend_sse_and_fonts(root: Path) -> str | None:
     return None
 
 
-def _check_jail_lua(jail_lua: Path) -> str | None:
-    jail_src = _read(jail_lua)
+def _check_jail_lua(jail_src: str) -> str | None:
     if 'find("%.%.", 1, true)' in jail_src:
         return 'capability_jail.lua uses regex pattern "%.%." with plain=true'
     required = (
@@ -702,30 +805,33 @@ def _check_jail_lua(jail_lua: Path) -> str | None:
     return None
 
 
-def _check_sandbox_clauses(worker_py: Path, sandbox_py: Path, init_py: Path) -> str | None:
-    worker_src = _read(worker_py)
+def _check_sandbox_clauses(worker_src: str, sandbox_src: str, init_src: str) -> str | None:
     if "CAPABILITY_JAIL_LUA" not in worker_src:
         return "worker.py does not load CAPABILITY_JAIL_LUA"
     if "verify_worker_sandbox_enforced" not in worker_src:
         return "worker.py does not call verify_worker_sandbox_enforced"
-    sandbox_src = _read(sandbox_py)
     for req in ("--mount", "--map-root-user", "CREATE_SUSPENDED", "IsProcessInJob", "apply_linux_fs_isolation"):
         if req not in sandbox_src:
             return f"pob_sandbox.py missing required OS sandbox clause: {req}"
-    if "pob_sandbox" not in _read(init_py):
+    if "pob_sandbox" not in init_src:
         return "pob_engine/__init__.py does not use pob_sandbox"
     return None
 
 
 def _check_f06_pob_sandbox_and_jail(root: Path) -> str | None:
-    sandbox_py = root / "backend" / "app" / "security" / "pob_sandbox.py"
-    jail_lua = root / "backend" / "app" / "pob_engine" / "capability_jail.lua"
-    worker_py = root / "backend" / "app" / "pob_engine" / "worker.py"
-    init_py = root / "backend" / "app" / "pob_engine" / "__init__.py"
-    for p in (sandbox_py, jail_lua, worker_py, init_py):
-        if not p.is_file():
-            return f"missing required sandbox file: {p.relative_to(root).as_posix()}"
-    return _check_jail_lua(jail_lua) or _check_sandbox_clauses(worker_py, sandbox_py, init_py)
+    snap = _get_snapshot(root)
+    sandbox_rel = "backend/app/security/pob_sandbox.py"
+    jail_rel = "backend/app/pob_engine/capability_jail.lua"
+    worker_rel = "backend/app/pob_engine/worker.py"
+    init_rel = "backend/app/pob_engine/__init__.py"
+    for rel in (sandbox_rel, jail_rel, worker_rel, init_rel):
+        if not snap.has_file(rel):
+            return f"missing required sandbox file: {rel}"
+    return _check_jail_lua(snap.text(jail_rel)) or _check_sandbox_clauses(
+        snap.text(worker_rel),
+        snap.text(sandbox_rel),
+        snap.text(init_rel),
+    )
 
 
 def _has_bidi_bytes(raw: bytes) -> bool:
@@ -734,25 +840,13 @@ def _has_bidi_bytes(raw: bytes) -> bool:
     return bool(BIDI_CHARS_RE.search(raw.decode("utf-8", errors="ignore")))
 
 
-def _scan_dir_bidi(dp: Path, filenames: list[str], root: Path) -> str | None:
-    for fname in sorted(filenames):
-        p = dp / fname
-        if p.suffix not in TEXT_SUFFIXES:
-            continue
-        rel = p.relative_to(root).as_posix()
-        if rel.startswith("backend/data/") and rel.endswith(".json"):
-            continue
-        if _has_bidi_bytes(p.read_bytes()):
-            return f"Trojan Source bidi control character found in {rel}"
-    return None
-
-
 def _check_f07_trojan_source_bidi(root: Path) -> str | None:
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        err = _scan_dir_bidi(Path(dirpath), filenames, root)
-        if err:
-            return err
+    snap = _get_snapshot(root)
+    for rel in sorted(snap.raw_files):
+        if Path(rel).suffix not in TEXT_SUFFIXES:
+            continue
+        if _has_bidi_bytes(snap.raw_files[rel]):
+            return f"Trojan Source bidi control character found in {rel}"
     return None
 
 
@@ -784,14 +878,41 @@ _F08_MUST_EXCLUDE = (
     "backend/pyproject.toml",
     ".gitattributes",
 )
+_F08_BANNED_SETUP_PATHS = (
+    ".quarantine",
+    ".agents/",
+    ".claude/",
+    "CLAUDE.md",
+    "AGENTS.md",
+)
 
 
-def _check_f08_workflow_calls(root: Path) -> str | None:
+def _check_one_setup_script(rel: str, text: str) -> str | None:
+    if "ariftahab/path-of-assistant" in text:
+        return (
+            f"{rel} references upstream 'ariftahab/path-of-assistant' "
+            "(use fork slug 'aaron-cuddeback/path-of-assistant')"
+        )
+    for banned in _F08_BANNED_SETUP_PATHS:
+        if banned in text:
+            return f"{rel} leaks quarantined/agent-config path {banned!r} (remove non-shipped path from setup script)"
+    return None
+
+
+def _check_f08_setup_scripts(snap: RepoSnapshot) -> str | None:
+    for rel in ("installer/setup.sh", "installer/setup.ps1"):
+        if snap.has_file(rel):
+            err = _check_one_setup_script(rel, snap.text(rel))
+            if err:
+                return err
+    return None
+
+
+def _check_f08_workflow_calls(snap: RepoSnapshot) -> str | None:
     for wf_rel in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
-        wf_path = root / wf_rel
-        if not wf_path.is_file():
+        if not snap.has_file(wf_rel):
             continue
-        wf_text = _read(wf_path)
+        wf_text = snap.text(wf_rel)
         if "build_release.py --verify-archive" not in wf_text:
             return f"{wf_rel} must verify release bundles with 'python installer/build_release.py --verify-archive'"
         if "zipfile.ZipFile(" in wf_text:
@@ -855,16 +976,18 @@ def _validate_build_release_mod(mod: ModuleType) -> str | None:
 
 
 def _check_f08_release_exclusions(root: Path) -> str | None:
-    build_py = root / "installer" / "build_release.py"
-    if not build_py.is_file():
+    snap = _get_snapshot(root)
+    build_rel = "installer/build_release.py"
+    if not snap.has_file(build_rel):
         return "missing installer/build_release.py"
-    src = _read(build_py)
+    src = snap.text(build_rel)
     for req in _F08_REQUIRED_EXCLUSIONS:
         if req not in src:
             return f"installer/build_release.py missing exclusion entry {req!r}"
-    wf_err = _check_f08_workflow_calls(root)
-    if wf_err:
-        return wf_err
+    pre_err = _check_f08_workflow_calls(snap) or _check_f08_setup_scripts(snap)
+    if pre_err:
+        return pre_err
+    build_py = root / build_rel
     spec = importlib.util.spec_from_file_location("_poa_build_release_check", build_py)
     if spec is None or spec.loader is None:
         return "could not load installer/build_release.py"
@@ -900,10 +1023,11 @@ def _f09_record_target(tgt: str, pkg: str, mod_name: str, deps: set[str]) -> str
     return None
 
 
-def _collect_f09_file_deps(p: Path, pkg: str, mod_name: str) -> tuple[set[str], str | None]:
-    pkg_parts = mod_name.split(".") if p.stem == "__init__" else mod_name.split(".")[:-1]
+def _collect_f09_file_deps(src: str, filename: str, pkg: str, mod_name: str) -> tuple[set[str], str | None]:
+    is_init = filename.endswith("/__init__.py") or filename.endswith("\\__init__.py")
+    pkg_parts = mod_name.split(".") if is_init else mod_name.split(".")[:-1]
     deps: set[str] = set()
-    for node in ast.walk(_parse_py(_read(p), str(p))):
+    for node in ast.walk(_parse_py(src, filename)):
         targets = (
             _f09_import_from_targets(pkg_parts, node)
             if isinstance(node, ast.ImportFrom)
@@ -933,13 +1057,15 @@ def _dfs_f09(u: str, nodes: dict[str, set[str]], state: dict[str, int]) -> str |
     return None
 
 
-def _collect_pkg_f09_deps(root: Path, pkg: str, nodes: dict[str, set[str]]) -> str | None:
-    pkg_dir = root / "backend" / "app" / pkg
-    if not pkg_dir.is_dir():
-        return None
-    for p in sorted(pkg_dir.glob("*.py")):
-        mod_name = f"app.{pkg}" if p.stem == "__init__" else f"app.{pkg}.{p.stem}"
-        deps, err = _collect_f09_file_deps(p, pkg, mod_name)
+def _collect_pkg_f09_deps(root: Path, snap: RepoSnapshot, pkg: str, nodes: dict[str, set[str]]) -> str | None:
+    prefix = f"backend/app/{pkg}/"
+    for rel in snap.paths_under(prefix, (".py",)):
+        tail = rel[len(prefix) :]
+        if "/" in tail:
+            continue
+        stem = tail[:-3]
+        mod_name = f"app.{pkg}" if stem == "__init__" else f"app.{pkg}.{stem}"
+        deps, err = _collect_f09_file_deps(snap.text(rel), str(root / rel), pkg, mod_name)
         if err:
             return err
         nodes[mod_name] = deps
@@ -947,9 +1073,10 @@ def _collect_pkg_f09_deps(root: Path, pkg: str, nodes: dict[str, set[str]]) -> s
 
 
 def _check_f09_acyclic_security_ai(root: Path) -> str | None:
+    snap = _get_snapshot(root)
     nodes: dict[str, set[str]] = {}
     for pkg in ("security", "ai"):
-        err = _collect_pkg_f09_deps(root, pkg, nodes)
+        err = _collect_pkg_f09_deps(root, snap, pkg, nodes)
         if err:
             return err
     state: dict[str, int] = {}
@@ -976,14 +1103,15 @@ def _check_one_escape_ceiling(
 
 
 def _check_f10_escape_ceilings(root: Path) -> str | None:
-    baseline_path = root / "policy" / "diagnostic-baseline.json"
-    if not baseline_path.is_file():
+    snap = _get_snapshot(root)
+    baseline_rel = "policy/diagnostic-baseline.json"
+    if not snap.has_file(baseline_rel):
         return "missing policy/diagnostic-baseline.json"
-    raw_doc: object = json.loads(_read(baseline_path))
+    raw_doc: object = json.loads(snap.text(baseline_rel))
     raw_counts: object = raw_doc.get("counts") if _is_obj_dict(raw_doc) else None
     baseline = _as_str_dict(raw_counts) or {}
-    counts = collect_escapes(root)
     tcb_set = frozenset(TCB_ALL_FILES)
+    counts = collect_escapes(root, snap.escape_texts(tcb_set))
     for key, val in sorted(counts.items()):
         err = _check_one_escape_ceiling(key, val, baseline, tcb_set)
         if err:
@@ -1583,11 +1711,11 @@ def _check_verify_shell(eff_shell: object, ctx: str) -> str | None:
 
 def _check_verify_step_metadata(
     step_dict: dict[str, object],
-    job_coe: bool,
-    job_if_false: bool,
+    job_flags: tuple[bool, bool],
     eff_shell: object,
     ctx: str,
 ) -> str | None:
+    job_coe, job_if_false = job_flags
     if job_coe or _is_continue_on_error_enabled(step_dict.get("continue-on-error")):
         return f"continue-on-error: true on verification {'job' if job_coe else 'step'} in {ctx}"
     if job_if_false or _is_always_false_if(step_dict.get("if")):
@@ -1786,7 +1914,7 @@ def _check_workflow_step(
     eff_shell = _resolve_step_shell(raw_doc, job_dict, step_dict)
     logical_lines = _strip_shell_comments_and_join(raw_run)
     if _VERIFY_KW_RE.search("\n".join(logical_lines)):
-        meta_err = _check_verify_step_metadata(step_dict, job_flags[0], job_flags[1], eff_shell, ctx)
+        meta_err = _check_verify_step_metadata(step_dict, job_flags, eff_shell, ctx)
         if meta_err:
             return meta_err
     return _check_shell_lines(logical_lines, eff_shell, job_env | _env_key_set(step_dict.get("env")), ctx)
@@ -2009,57 +2137,44 @@ def _is_candidate_export(node: ast.stmt, rel: str) -> TypeGuard[ast.FunctionDef 
 
 def _collect_pkg_f12_candidates(
     root: Path,
+    snap: RepoSnapshot,
     pkg: str,
-    candidates: dict[tuple[str, str], tuple[str, int]],
-    cand_mods: set[str],
+    out: tuple[dict[tuple[str, str], tuple[str, int]], set[str]],
 ) -> None:
-    pkg_dir = root / "backend" / "app" / pkg
-    if not pkg_dir.is_dir():
-        return
-    for p in sorted(pkg_dir.rglob("*.py")):
-        rel = p.relative_to(root).as_posix()
+    candidates, cand_mods = out
+    for rel in snap.paths_under(f"backend/app/{pkg}/", (".py",)):
         mod = _module_from_rel(rel)
-        for node in _parse_py(_read(p), str(p)).body:
+        for node in _parse_py(snap.text(rel), str(root / rel)).body:
             if _is_candidate_export(node, rel):
                 candidates[(mod, node.name)] = (rel, node.lineno)
                 cand_mods.add(mod)
 
 
-def _collect_f12_candidates(root: Path) -> tuple[dict[tuple[str, str], tuple[str, int]], set[str]]:
+def _collect_f12_candidates(root: Path, snap: RepoSnapshot) -> tuple[dict[tuple[str, str], tuple[str, int]], set[str]]:
     candidates: dict[tuple[str, str], tuple[str, int]] = {}
     cand_mods: set[str] = set()
     for pkg in ("ai", "security"):
-        _collect_pkg_f12_candidates(root, pkg, candidates, cand_mods)
+        _collect_pkg_f12_candidates(root, snap, pkg, (candidates, cand_mods))
     return candidates, cand_mods
 
 
-def _walk_dir_py_files(
+_F12_PY_PREFIXES = ("backend/", "scripts/", "installer/", "tests/")
+
+
+def _collect_py_files_and_mods(
     root: Path,
-    base: Path,
-    py_files: list[tuple[str, Path, bytes]],
-    known_mods: set[str],
-) -> None:
-    if not base.is_dir():
-        return
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and d != ".pytest_cache")
-        dp = Path(dirpath)
-        for fname in sorted(filenames):
-            if not fname.endswith(".py"):
-                continue
-            p = dp / fname
-            rel = p.relative_to(root).as_posix()
-            py_files.append((rel, p, p.read_bytes()))
-            _register_mod_prefixes(_module_from_rel(rel), known_mods)
-
-
-def _collect_py_files_and_mods(root: Path, cand_mods: set[str]) -> tuple[list[tuple[str, Path, bytes]], set[str]]:
+    snap: RepoSnapshot,
+    cand_mods: set[str],
+) -> tuple[list[tuple[str, Path, bytes]], set[str]]:
     py_files: list[tuple[str, Path, bytes]] = []
     known_mods: set[str] = set()
     for mod in cand_mods:
         _register_mod_prefixes(mod, known_mods)
-    for sdir in ("backend", "scripts", "installer", "tests"):
-        _walk_dir_py_files(root, root / sdir, py_files, known_mods)
+    for rel in sorted(snap.raw_files):
+        if not rel.endswith(".py") or not rel.startswith(_F12_PY_PREFIXES):
+            continue
+        py_files.append((rel, root / rel, snap.raw_files[rel]))
+        _register_mod_prefixes(_module_from_rel(rel), known_mods)
     return py_files, known_mods
 
 
@@ -2213,26 +2328,41 @@ def _record_candidate_edge(
         edges[owner].add(target_cand)
 
 
+def _resolve_load_candidate(
+    cur: ast.Name | ast.Attribute,
+    mod: str,
+    context: tuple[
+        dict[tuple[str, str], tuple[str, int]],
+        dict[str, tuple[str, str]],
+        dict[str, str],
+        dict[tuple[str, str], tuple[str, str]],
+    ],
+) -> tuple[str, str] | None:
+    candidates, sym_map, alias_map, resolved_sym = context
+    if isinstance(cur, ast.Attribute):
+        return _resolve_attr_candidate(cur, alias_map, resolved_sym)
+    if (mod, cur.id) in candidates:
+        return (mod, cur.id)
+    mapped = sym_map.get(cur.id)
+    return resolved_sym.get(mapped) if mapped is not None else None
+
+
 def _scan_scope(
     node: ast.AST,
     mod: str,
     owner: tuple[str, str] | None,
-    context: tuple[dict[tuple[str, str], tuple[str, int]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], tuple[str, str]]],
+    context: tuple[
+        dict[tuple[str, str], tuple[str, int]],
+        dict[str, tuple[str, str]],
+        dict[str, str],
+        dict[tuple[str, str], tuple[str, str]],
+    ],
     graph: tuple[set[tuple[str, str]], dict[tuple[str, str], set[tuple[str, str]]]],
 ) -> None:
-    candidates, sym_map, alias_map, resolved_sym = context
     roots, edges = graph
     for cur in ast.walk(node):
-        if not isinstance(cur, (ast.Name, ast.Attribute)) or not isinstance(cur.ctx, ast.Load):
-            continue
-        if isinstance(cur, ast.Name):
-            if (mod, cur.id) in candidates:
-                target_cand = (mod, cur.id)
-            else:
-                target_cand = resolved_sym.get(sym_map[cur.id]) if cur.id in sym_map else None
-        else:
-            target_cand = _resolve_attr_candidate(cur, alias_map, resolved_sym)
-        _record_candidate_edge(target_cand, owner, roots, edges)
+        if isinstance(cur, (ast.Name, ast.Attribute)) and isinstance(cur.ctx, ast.Load):
+            _record_candidate_edge(_resolve_load_candidate(cur, mod, context), owner, roots, edges)
 
 
 def _file_may_reference_candidates(
@@ -2317,6 +2447,13 @@ def _build_f12_test_hint_re(
     return re.compile(rb"\b(?:" + parts + rb")\b|from\s+\.|import\s+\*")
 
 
+def _decoded_f12_source(rel: str, raw: bytes) -> str:
+    for snap in _ACTIVE_SNAPSHOT.values():
+        if snap.raw_files.get(rel) is raw:
+            return snap.text(rel)
+    return raw.decode("utf-8", errors="ignore")
+
+
 def _parse_f12_trees(
     py_files: list[tuple[str, Path, bytes]],
     known_mods: set[str],
@@ -2326,7 +2463,7 @@ def _parse_f12_trees(
     parsed_trees: list[tuple[str, str, ast.Module]] = []
     for rel, p, raw in py_files:
         mod = _module_from_rel(rel)
-        tree = _parse_py(raw.decode("utf-8", errors="ignore"), str(p))
+        tree = _parse_py(_decoded_f12_source(rel, raw), str(p))
         parsed_trees.append((rel, mod, tree))
         file_sym_imports[rel], file_aliases[rel] = _extract_file_imports(tree, mod, rel.endswith("/__init__.py"), known_mods)
     return parsed_trees, file_sym_imports, file_aliases
@@ -2441,10 +2578,11 @@ def _scan_f12_test_fallback(
 
 
 def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
-    candidates, cand_mods = _collect_f12_candidates(root)
+    snap = _get_snapshot(root)
+    candidates, cand_mods = _collect_f12_candidates(root, snap)
     if not candidates:
         return None
-    py_files, known_mods = _collect_py_files_and_mods(root, cand_mods)
+    py_files, known_mods = _collect_py_files_and_mods(root, snap, cand_mods)
     non_test_files = [item for item in py_files if not _is_test_py_file(item[0], item[1])]
     parsed_trees, file_sym_imports, file_aliases, resolved_sym = _parse_non_test_waves(
         candidates, non_test_files, cand_mods, known_mods
@@ -2465,6 +2603,483 @@ def _check_f12_no_unreferenced_ai_security_exports(root: Path) -> str | None:
     return _format_unused_exports(candidates, live)
 
 
+F13_MAX_CCN = 8
+F13_MAX_NESTING = 3
+F13_MAX_NLOC = 59
+F13_NLOC_CCN_FLOOR = 3
+F13_MAX_POS_PARAMS = 4
+F13_MAX_CTOR_POS_PARAMS = 6
+F13_SCALAR_TYPES = frozenset({"int", "str", "float", "bool", "bytes"})
+F13_ENFORCED_PREFIXES = (
+    "backend/app/",
+    "backend/mcp_server.py",
+    "backend/overlay_app.py",
+    "backend/scripts/",
+    "backend/evals/",
+    "scripts/",
+    "installer/",
+    ".agents/",
+    "tests/",
+)
+F13_LEGACY_SNAPSHOT: dict[str, tuple[str, int]] = {
+    "backend/app/agent.py": ("5c71c32945562127", 29),
+    "backend/app/ai/mcp_chat.py": ("4ae66ad5798475fd", 5),
+    "backend/app/app_settings.py": ("a7619067269304ca", 1),
+    "backend/app/build_guide.py": ("4877d4e4b9e6efb2", 7),
+    "backend/app/client_log.py": ("82f0b2724f9f01c5", 4),
+    "backend/app/item_compare.py": ("bd3eb4a2a70a9cda", 9),
+    "backend/app/item_parser.py": ("3fd50fff3fb2f7cf", 6),
+    "backend/app/item_ratings.py": ("27667e952a80d2ef", 2),
+    "backend/app/item_text_table.py": ("9d466c6a4f8d4e18", 14),
+    "backend/app/item_translate.py": ("1d5cdc4b44be16a1", 5),
+    "backend/app/item_upgrades.py": ("fab1748dab820f0f", 3),
+    "backend/app/item_value.py": ("461a2c63767378e5", 3),
+    "backend/app/main.py": ("5b5677dcadcd3445", 27),
+    "backend/app/mobalytics_parser.py": ("eb613e11c3c8ccbf", 10),
+    "backend/app/passive_respec.py": ("060e41bd23e7ec5b", 14),
+    "backend/app/passive_tree.py": ("7b67c29bb9634e67", 11),
+    "backend/app/pob_details.py": ("3bdabb5435b314ca", 8),
+    "backend/app/pob_engine/worker.py": ("526fe79bd82aa59e", 3),
+    "backend/app/pob_gems.py": ("2d4325688dc36949", 2),
+    "backend/app/pob_parser.py": ("4f84ddc30c12c919", 28),
+    "backend/app/rune_advice.py": ("f94ea73017dd5b4d", 5),
+    "backend/app/security/pob_sandbox.py": ("8b7b251554afbe37", 7),
+    "backend/app/sessions.py": ("b19845d00564fd19", 7),
+    "backend/app/squire.py": ("6e4eb2d5ec0f31fe", 13),
+    "backend/app/support_advice.py": ("4768933bb904f0e6", 3),
+    "backend/app/tools/equip_compared.py": ("2f31fa81eabe7cae", 1),
+    "backend/app/tools/trade.py": ("bf4097893068daa5", 17),
+    "backend/app/tools/trade_price.py": ("613472f08b741f70", 12),
+    "backend/app/tools/wiki.py": ("15619a612b9c479b", 5),
+    "backend/app/weapon_dps.py": ("a40b737231923cb0", 1),
+    "backend/app/weighted_trade.py": ("5dd1579cad25655f", 2),
+    "backend/evals/run_eval.py": ("854219d33b8f3a46", 6),
+    "backend/mcp_server.py": ("d6cd4dc58b7f29b2", 3),
+    "backend/overlay_app.py": ("b3519e405faf0577", 11),
+    "backend/scripts/poe2_tool.py": ("212a9d4d1b5b31ff", 3),
+    "backend/scripts/update_gem_passive_text.py": ("556d53edc83ceb4a", 2),
+    "backend/scripts/update_item_translations.py": ("5b0184318865fbe7", 3),
+    "backend/scripts/update_tree.py": ("36b4e89c618cfc23", 7),
+    "backend/scripts/update_weapon_bases.py": ("d6d2635f1e480a1c", 2),
+    "backend/tests/test_overlay_equip.py": ("c2d973271f69584c", 2),
+    "backend/tests/test_passive_respec.py": ("cca9c8fbf2af8d8b", 7),
+    "backend/tests/test_passive_tree.py": ("75f12f5423ddd3ca", 1),
+    "backend/tests/test_pob_engine.py": ("9807868683882ed3", 3),
+    "backend/tests/test_pob_sandbox.py": ("80f355618126b417", 2),
+}
+_F13_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_F13_BRANCH_NODES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.match_case)
+_F13_BRANCH_KW_RE = re.compile(r"\b(?:if|elif|for|while|except|case|and|or)\b")
+_F13_NEST_KW_RE = re.compile(r"\b(?:if|for|while|with|try|match)\b")
+
+
+def _is_none_annotation(ann: ast.expr) -> bool:
+    if isinstance(ann, ast.Constant) and ann.value is None:
+        return True
+    return isinstance(ann, ast.Name) and ann.id == "None"
+
+
+def _is_f13_union_scalar(ann: ast.BinOp) -> bool:
+    non_none = [part for part in (ann.left, ann.right) if not _is_none_annotation(part)]
+    return bool(non_none) and all(_is_f13_scalar_annotation(part) for part in non_none)
+
+
+def _is_optional_subscript(ann: ast.expr | None) -> TypeGuard[ast.Subscript]:
+    return isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "Optional"
+
+
+def _is_bitor_binop(ann: ast.expr | None) -> TypeGuard[ast.BinOp]:
+    return isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr)
+
+
+def _is_f13_scalar_annotation(ann: ast.expr | None) -> bool:
+    if isinstance(ann, ast.Name):
+        return ann.id in F13_SCALAR_TYPES
+    if _is_bitor_binop(ann):
+        return _is_f13_union_scalar(ann)
+    if _is_optional_subscript(ann):
+        return _is_f13_scalar_annotation(ann.slice)
+    return False
+
+
+def _node_ccn_delta(node: ast.AST) -> int:
+    if isinstance(node, _F13_BRANCH_NODES):
+        return 1
+    if isinstance(node, ast.BoolOp):
+        return len(node.values) - 1
+    if isinstance(node, ast.comprehension):
+        return len(node.ifs)
+    return 0
+
+
+def _measure_fn_ccn(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    ccn = 1
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _F13_NESTED_SCOPE_NODES):
+            continue
+        ccn += _node_ccn_delta(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return ccn
+
+
+def _expr_nesting_depth(root_expr: ast.AST, base_depth: int) -> int:
+    best = base_depth
+    stack: list[tuple[ast.AST, int]] = [(root_expr, base_depth)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, _F13_NESTED_SCOPE_NODES):
+            continue
+        next_depth = depth + 1 if isinstance(cur, ast.IfExp) else depth
+        best = max(best, next_depth)
+        stack.extend((child, next_depth) for child in ast.iter_child_nodes(cur))
+    return best
+
+
+def _push_if_nesting(stmt: ast.If, depth: int, stack: list[tuple[ast.stmt, int]]) -> int:
+    next_depth = depth + 1
+    stack.extend((child, next_depth) for child in stmt.body)
+    if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
+        stack.append((stmt.orelse[0], depth))
+    else:
+        stack.extend((child, next_depth) for child in stmt.orelse)
+    return max(next_depth, _expr_nesting_depth(stmt.test, depth))
+
+
+def _push_try_or_match_nesting(
+    stmt: ast.Try | ast.TryStar | ast.Match,
+    depth: int,
+    stack: list[tuple[ast.stmt, int]],
+) -> int:
+    next_depth = depth + 1
+    if isinstance(stmt, ast.Match):
+        for case in stmt.cases:
+            stack.extend((child, next_depth) for child in case.body)
+        return next_depth
+    stack.extend((child, next_depth) for child in (*stmt.body, *stmt.orelse, *stmt.finalbody))
+    for handler in stmt.handlers:
+        stack.extend((child, next_depth) for child in handler.body)
+    return next_depth
+
+
+def _push_loop_or_with_nesting(
+    stmt: ast.For | ast.AsyncFor | ast.While | ast.With | ast.AsyncWith,
+    depth: int,
+    stack: list[tuple[ast.stmt, int]],
+) -> int:
+    next_depth = depth + 1
+    stack.extend((child, next_depth) for child in stmt.body)
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        stack.extend((child, next_depth) for child in stmt.orelse)
+    return next_depth
+
+
+def _push_stmt_nesting(stmt: ast.stmt, depth: int, stack: list[tuple[ast.stmt, int]]) -> int:
+    if isinstance(stmt, ast.If):
+        return _push_if_nesting(stmt, depth, stack)
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+        return _push_loop_or_with_nesting(stmt, depth, stack)
+    if isinstance(stmt, (ast.Try, ast.TryStar, ast.Match)):
+        return _push_try_or_match_nesting(stmt, depth, stack)
+    return max((_expr_nesting_depth(child, depth) for child in ast.iter_child_nodes(stmt)), default=depth)
+
+
+def _measure_fn_nesting(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    best = 0
+    stack: list[tuple[ast.stmt, int]] = [(stmt, 0) for stmt in fn.body]
+    while stack:
+        stmt, depth = stack.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        best = max(best, _push_stmt_nesting(stmt, depth, stack))
+    return best
+
+
+def _is_str_expr_stmt(stmt: ast.stmt) -> bool:
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+
+
+def _docstring_line_span(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int]:
+    if not fn.body or not _is_str_expr_stmt(fn.body[0]):
+        return 0, -1
+    start = fn.body[0].lineno
+    return start, fn.body[0].end_lineno or start
+
+
+def _is_counted_code_line(raw_line: str) -> bool:
+    stripped = raw_line.strip()
+    return bool(stripped) and not stripped.startswith("#")
+
+
+def _measure_fn_nloc(fn: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> int:
+    doc_start, doc_end = _docstring_line_span(fn)
+    end_line = min(len(lines), fn.end_lineno or fn.lineno)
+    return sum(
+        1
+        for lineno in range(fn.lineno, end_line + 1)
+        if not (doc_start <= lineno <= doc_end) and _is_counted_code_line(lines[lineno - 1])
+    )
+
+
+def _strip_receiver_arg(pos: list[ast.arg]) -> list[ast.arg]:
+    return pos[1:] if (pos and pos[0].arg in ("self", "cls")) else pos
+
+
+def _measure_positional_scalars(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int, int]:
+    pos = _strip_receiver_arg([*fn.args.posonlyargs, *fn.args.args])
+    counted = max(0, len(pos) - len(fn.args.defaults))
+    typed = sum(1 for arg in pos if arg.annotation is not None)
+    scalars = sum(1 for arg in pos if _is_f13_scalar_annotation(arg.annotation))
+    return counted, scalars, typed
+
+
+def _is_sig_exempt(rel: str, fn_name: str) -> bool:
+    return rel.startswith(("tests/", "backend/tests/")) or fn_name.startswith("test_")
+
+
+def _within_param_limit(counts: tuple[int, int, int], limit: int) -> bool:
+    counted, scalars, typed = counts
+    return counted <= limit or (typed > 0 and scalars * 2 <= typed)
+
+
+def _check_fn_signature_ceiling(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    if _is_sig_exempt(rel, fn.name):
+        return None
+    counts = _measure_positional_scalars(fn)
+    limit = F13_MAX_CTOR_POS_PARAMS if fn.name == "__init__" else F13_MAX_POS_PARAMS
+    if _within_param_limit(counts, limit):
+        return None
+    counted, scalars, typed = counts
+    return (
+        f"{rel}:{fn.lineno}: {fn.name} takes {counted} > ceiling {limit} positional parameters "
+        f"({scalars}/{typed} scalar/str; group related scalars into a frozen @dataclass or make trailing flags keyword-only after '*')"
+    )
+
+
+def _fn_body_bounds(fn: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> tuple[int, int, int]:
+    end_ln = min(len(lines), fn.end_lineno or fn.lineno)
+    fn_src = "\n".join(lines[fn.lineno - 1 : end_ln])
+    return end_ln - fn.lineno + 1, len(_F13_BRANCH_KW_RE.findall(fn_src)), len(_F13_NEST_KW_RE.findall(fn_src))
+
+
+def _check_fn_ccn_violation(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef, ccn: int) -> str | None:
+    if ccn <= F13_MAX_CCN:
+        return None
+    return (
+        f"{rel}:{fn.lineno}: {fn.name} has CCN {ccn} > ceiling {F13_MAX_CCN} "
+        "(extract a focused helper or replace the if/elif chain with a dispatch table)"
+    )
+
+
+def _check_fn_nesting_violation(
+    rel: str,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    nest_ub: int,
+) -> str | None:
+    if nest_ub <= F13_MAX_NESTING:
+        return None
+    nesting = _measure_fn_nesting(fn)
+    if nesting <= F13_MAX_NESTING:
+        return None
+    return (
+        f"{rel}:{fn.lineno}: {fn.name} has nesting depth {nesting} > ceiling {F13_MAX_NESTING} "
+        "(use early-return guard clauses or extract the inner loop/branch into a helper)"
+    )
+
+
+def _check_fn_nloc_violation(
+    rel: str,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    lines: list[str],
+    span_ccn: tuple[int, int],
+) -> str | None:
+    span, ccn = span_ccn
+    if span <= F13_MAX_NLOC or ccn < F13_NLOC_CCN_FLOOR:
+        return None
+    nloc = _measure_fn_nloc(fn, lines)
+    if nloc <= F13_MAX_NLOC:
+        return None
+    return (
+        f"{rel}:{fn.lineno}: {fn.name} has code lines {nloc} > ceiling {F13_MAX_NLOC} "
+        "(split phases into focused helpers under 60 NLOC)"
+    )
+
+
+def _needs_ccn_walk(span: int, branch_ub: int) -> bool:
+    if branch_ub >= F13_MAX_CCN:
+        return True
+    return span > F13_MAX_NLOC and branch_ub >= F13_NLOC_CCN_FLOOR - 1
+
+
+def _collect_fn_shape_violations(
+    rel: str,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    lines: list[str],
+) -> list[str]:
+    span, branch_ub, nest_ub = _fn_body_bounds(fn, lines)
+    ccn = _measure_fn_ccn(fn) if _needs_ccn_walk(span, branch_ub) else 1
+    checks = (
+        _check_fn_ccn_violation(rel, fn, ccn),
+        _check_fn_nesting_violation(rel, fn, nest_ub),
+        _check_fn_nloc_violation(rel, fn, lines, (span, ccn)),
+        _check_fn_signature_ceiling(rel, fn),
+    )
+    return [err for err in checks if err is not None]
+
+
+_ScopeDefNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+
+
+def _nested_scope_defs(body: list[ast.stmt]) -> list[_ScopeDefNode]:
+    return [s for s in body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+
+
+def _collect_module_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    stack: list[_ScopeDefNode] = _nested_scope_defs(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fns.append(stmt)
+        stack.extend(_nested_scope_defs(stmt.body))
+    fns.sort(key=lambda node: node.lineno)
+    return fns
+
+
+_BRACKET_DELTA: dict[str, int] = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+
+
+def _count_balanced_commas(tail: str) -> int:
+    depth = 0
+    commas = 0
+    for ch in tail:
+        depth += _BRACKET_DELTA.get(ch, 0)
+        if depth == 0:
+            return commas
+        commas += int(ch == "," and depth == 1)
+    return F13_MAX_POS_PARAMS
+
+
+def _def_param_comma_bound(chunk: str) -> int:
+    open_idx = chunk.find("(")
+    return F13_MAX_POS_PARAMS if open_idx < 0 else _count_balanced_commas(chunk[open_idx:])
+
+
+_F13_METHOD_DECL_RE = re.compile(r"(?m)^    (?=(?:async\s+)?def\s+|class\s+|@[A-Za-z_])")
+_F13_TRIPLE_STR_RE = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'')
+_F13_TOP_LINE_RE = re.compile(
+    r"^(?:(?:async\s+)?def\s+|class\s+|[A-Za-z_]\w*\s*[:=]|@[A-Za-z_]|if\s+__name__\b)"
+)
+
+
+def _blank_triple_quotes(match: re.Match[str]) -> str:
+    return "\n" * match.group(0).count("\n")
+
+
+def _body_chunk_exceeds_bounds(stripped: str) -> bool:
+    if stripped.count("def ") > 1 or stripped.count("\n") > F13_MAX_NLOC:
+        return True
+    return len(_F13_BRANCH_KW_RE.findall(stripped)) >= F13_MAX_CCN or len(_F13_NEST_KW_RE.findall(stripped)) > F13_MAX_NESTING
+
+
+def _def_chunk_needs_ast(stripped: str, *, check_sig: bool) -> bool:
+    if not stripped.startswith(("def ", "async def ")):
+        return stripped.startswith("class ")
+    if _body_chunk_exceeds_bounds(stripped):
+        return True
+    return check_sig and _def_param_comma_bound(stripped) >= F13_MAX_POS_PARAMS
+
+
+def _chunk_needs_ast(chunk: str, *, check_sig: bool) -> bool:
+    stripped = chunk.lstrip()
+    if stripped.startswith("class "):
+        parts = _F13_METHOD_DECL_RE.split(chunk)[1:]
+        return any(_def_chunk_needs_ast(part.lstrip(), check_sig=check_sig) for part in parts)
+    return _def_chunk_needs_ast(stripped, check_sig=check_sig)
+
+
+def _split_top_line_spans(masked_lines: list[str]) -> list[tuple[int, int]]:
+    starts = [idx for idx, line in enumerate(masked_lines) if _F13_TOP_LINE_RE.match(line)]
+    if not starts:
+        return []
+    ends = [*starts[1:], len(masked_lines)]
+    return list(zip(starts, ends, strict=True))
+
+
+def _scan_f13_tree(rel: str, tree: ast.Module, lines: list[str]) -> list[str]:
+    violations: list[str] = []
+    for fn in _collect_module_functions(tree):
+        violations.extend(_collect_fn_shape_violations(rel, fn, lines))
+    return violations
+
+
+def _scan_f13_candidate_spans(
+    rel: str,
+    lines: list[str],
+    spans: list[tuple[int, int]],
+    filename: str,
+) -> list[str] | None:
+    violations: list[str] = []
+    for start_idx, end_idx in spans:
+        raw_chunk = "\n".join(lines[start_idx:end_idx])
+        try:
+            chunk_tree = ast.parse(raw_chunk, filename=filename)
+        except SyntaxError:
+            return None
+        if start_idx:
+            ast.increment_lineno(chunk_tree, start_idx)
+        violations.extend(_scan_f13_tree(rel, chunk_tree, lines))
+    return violations
+
+
+def _mask_triple_strings(src: str, lines: list[str]) -> list[str]:
+    if '"""' not in src and "'''" not in src:
+        return lines
+    return _F13_TRIPLE_STR_RE.sub(_blank_triple_quotes, src).splitlines()
+
+
+def _check_f13_file(rel: str, src: str, filename: str) -> list[str]:
+    lines = src.splitlines()
+    is_test = rel.startswith(("tests/", "backend/tests/"))
+    masked_lines = _mask_triple_strings(src, lines)
+    cand_spans = [
+        (s, e)
+        for s, e in _split_top_line_spans(masked_lines)
+        if _chunk_needs_ast("\n".join(masked_lines[s:e]), check_sig=not is_test)
+    ]
+    if not cand_spans:
+        return []
+    chunk_res = _scan_f13_candidate_spans(rel, lines, cand_spans, filename)
+    return chunk_res if chunk_res is not None else _scan_f13_tree(rel, _parse_py(src, filename), lines)
+
+
+def _is_f13_target_rel(rel: str, raw: bytes) -> bool:
+    if not rel.endswith(".py") or not rel.startswith(F13_ENFORCED_PREFIXES):
+        return False
+    entry = F13_LEGACY_SNAPSHOT.get(rel)
+    if entry is None:
+        return True
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()[:16] != entry[0]
+
+
+def _f13_file_ceiling(rel: str) -> int:
+    legacy = F13_LEGACY_SNAPSHOT.get(rel)
+    return legacy[1] if legacy is not None else 0
+
+
+def _check_f13_code_shape_and_signature_ceilings(root: Path) -> str | None:
+    snap = _get_snapshot(root)
+    for rel in sorted(snap.raw_files):
+        if not _is_f13_target_rel(rel, snap.raw_files[rel]):
+            continue
+        violations = _check_f13_file(rel, snap.text(rel), str(root / rel))
+        ceiling = _f13_file_ceiling(rel)
+        if len(violations) > ceiling:
+            return f"{rel} exceeded code-shape ceiling ({len(violations)} > {ceiling}): {'; '.join(violations)}"
+    return None
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -2478,7 +3093,19 @@ RULES = (
     ("F10_escape_ceilings", _check_f10_escape_ceilings),
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
     ("F12_no_unreferenced_ai_security_exports", _check_f12_no_unreferenced_ai_security_exports),
+    ("F13_code_shape_and_signature_ceilings", _check_f13_code_shape_and_signature_ceilings),
 )
+
+
+def _run_all_rules(target: Path) -> list[str]:
+    failures: list[str] = []
+    for rule_id, fn in RULES:
+        err = fn(target)
+        if err:
+            failures.append(f"FAIL {rule_id}: {err}")
+        else:
+            print(f"PASS {rule_id}")
+    return failures
 
 
 def main() -> int:
@@ -2487,14 +3114,13 @@ def main() -> int:
     args = parser.parse_args()
     target = args.root.resolve()
     _AST_CACHE.clear()
+    _ACTIVE_SNAPSHOT.clear()
     t0 = time.monotonic()
-    failures: list[str] = []
-    for rule_id, fn in RULES:
-        err = fn(target)
-        if err:
-            failures.append(f"FAIL {rule_id}: {err}")
-        else:
-            print(f"PASS {rule_id}")
+    _ACTIVE_SNAPSHOT[target] = RepoSnapshot.load(target)
+    try:
+        failures = _run_all_rules(target)
+    finally:
+        _ACTIVE_SNAPSHOT.clear()
     elapsed = time.monotonic() - t0
     if failures:
         print("\n".join(failures))

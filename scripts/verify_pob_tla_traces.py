@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import importlib
 import io
 import json
@@ -1443,6 +1444,11 @@ def _isolated_pob_tmpdir(pob_tmp: Path) -> Iterator[set[str]]:
         tempfile.tempdir = old_tempdir
 
 
+def _build_real_trace_case(repo_root: Path, spec: _RealChildSpec) -> _TraceCase:
+    s, exc, leaked, backed_off = _record_real_child_case(repo_root, spec)
+    return _TraceCase(spec.name, "real_subprocess", s, True, exc, leaked, backed_off)
+
+
 def _collect_trace_cases(repo_root: Path, pob_err_cls: type[BaseException]) -> list[_TraceCase]:
     bad_json_cmd = [
         sys.executable,
@@ -1456,10 +1462,7 @@ def _collect_trace_cases(repo_root: Path, pob_err_cls: type[BaseException]) -> l
     if sys.platform != "win32":
         real_specs.append(_RealChildSpec("real_sigint_boot", sleep_cmd, 77, True, KeyboardInterrupt, False))
 
-    cases: list[_TraceCase] = []
-    for spec in real_specs:
-        s, exc, leaked, backed_off = _record_real_child_case(repo_root, spec)
-        cases.append(_TraceCase(spec.name, "real_subprocess", s, True, exc, leaked, backed_off))
+    cases = list(map(functools.partial(_build_real_trace_case, repo_root), real_specs))
 
     for name, recorder in (
         ("clean_boot_compare_shutdown", _record_clean_boot_compare_shutdown),
@@ -1479,13 +1482,11 @@ def _run_trace_checks(
     tla_dir: Path,
     cases: list[_TraceCase],
 ) -> tuple[list[TraceOutcome], bool]:
-    outcomes: list[TraceOutcome] = []
-    neg_rejected = False
-    for case in cases:
-        outcome = _check_trace(java_bin, tla_jar, tla_dir, case)
-        outcomes.append(outcome)
-        if case.name == "negative_leaked_resource":
-            neg_rejected = outcome.passed
+    outcomes = list(map(functools.partial(_check_trace, java_bin, tla_jar, tla_dir), cases))
+    neg_rejected = next(
+        (o.passed for case, o in zip(cases, outcomes, strict=True) if case.name == "negative_leaked_resource"),
+        False,
+    )
     return outcomes, neg_rejected
 
 

@@ -42,7 +42,7 @@ def _copy_repo_light(dst: Path) -> None:
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=12" in out
+    assert "FITNESS_PASSED rules=13" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 
@@ -67,7 +67,16 @@ def test_fitness_checks_fail_on_detached_upstream_base(tmp_path: Path):
     try:
         rc, out, _elapsed = _run_fitness(wt)
         assert rc != 0, "Expected fitness_checks.py to fail on upstream-base (551689a)"
-        for expected in ("F01_routes_auth", "F02_cors_strict", "F03_no_banned_cli_or_env", "F04_tcb_and_updater", "F05_frontend_sse_and_fonts", "F06_pob_sandbox_and_jail", "F08_release_exclusions"):
+        for expected in (
+            "F01_routes_auth",
+            "F02_cors_strict",
+            "F03_no_banned_cli_or_env",
+            "F04_tcb_and_updater",
+            "F05_frontend_sse_and_fonts",
+            "F06_pob_sandbox_and_jail",
+            "F08_release_exclusions",
+            "F13_code_shape_and_signature_ceilings",
+        ):
             assert f"FAIL {expected}" in out, f"Missing expected failure {expected} in:\n{out}"
     finally:
         subprocess.run(["git", "-C", str(REPO), "worktree", "remove", "--force", str(wt)], check=False)
@@ -1004,5 +1013,190 @@ def test_zero_debt_ratchet_catches_all_tcb_mutations(
     out_lines = out.splitlines()
     for expected in expected_lines:
         assert expected in out_lines, f"{case_id}: missing {expected!r} in:\n{out}"
+
+
+@pytest.mark.parametrize(
+    "rel_path, snippet, expected_substr",
+    [
+        (
+            "installer/setup.sh",
+            '\nREPO="ariftahab/path-of-assistant"\n',
+            "installer/setup.sh references upstream 'ariftahab/path-of-assistant'",
+        ),
+        (
+            "installer/setup.ps1",
+            '\n$RepoUrl = "https://github.com/ariftahab/path-of-assistant/releases"\n',
+            "installer/setup.ps1 references upstream 'ariftahab/path-of-assistant'",
+        ),
+        (
+            "installer/setup.sh",
+            '\ncp "${ROOT_DIR}/.quarantine/agent-configs/CLAUDE.md" /tmp/\n',
+            "installer/setup.sh leaks quarantined/agent-config path",
+        ),
+        (
+            "installer/setup.ps1",
+            '\nCopy-Item (Join-Path $RootDir "AGENTS.md") $DataDir\n',
+            "installer/setup.ps1 leaks quarantined/agent-config path",
+        ),
+    ],
+)
+def test_f08_rejects_upstream_slug_and_quarantined_paths_in_setup_scripts(
+    tmp_path: Path,
+    rel_path: str,
+    snippet: str,
+    expected_substr: str,
+) -> None:
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / rel_path
+    target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, out
+    assert "FAIL F08_release_exclusions" in out, out
+    assert expected_substr in out, out
+
+
+_PAST_WORKER_OP_LADDER = """
+def _past_structured_op_call(op: str, req: dict[str, object]) -> str | None:
+    if op == "equip":
+        return "poa_equip"
+    if op == "try_mods":
+        return "poa_try_mods"
+    if op == "damage_skill":
+        return "poa_damage_skill"
+    if op == "try_supports":
+        return "poa_try_supports"
+    if op == "support_conditions":
+        return "poa_support_conditions"
+    if op == "runes":
+        return "poa_runes"
+    if op == "trade_weights":
+        return "poa_trade_weights"
+    if op == "tree_path":
+        return "poa_tree_path"
+    if op == "tree_impact":
+        return "poa_tree_impact"
+    return None
+"""
+
+_PAST_DEEP_NESTED_SCAN = """
+def _past_scan_scope(items: list[dict[str, str]], allowed: set[str], mapping: dict[str, str]) -> list[str]:
+    found: list[str] = []
+    for entry in items:
+        if "name" in entry:
+            raw = entry["name"]
+            if raw in allowed:
+                found.append(raw)
+            else:
+                target = mapping[raw] if raw in mapping else ""
+                if target:
+                    found.append(target)
+    return found
+"""
+
+_PAST_WIDE_SIGNATURE = """
+def _past_check_verify_step_metadata(
+    step_dict: dict[str, object],
+    job_coe: bool,
+    job_if_false: bool,
+    eff_shell: object,
+    ctx: str,
+) -> str | None:
+    if job_coe or job_if_false:
+        return ctx
+    return str(eff_shell) if step_dict else None
+"""
+
+_LONG_BRANCHING_FUNC = (
+    "\ndef _past_monolithic_updater(kind: str, payload: dict[str, int]) -> int:\n"
+    "    total = 0\n"
+    "    if kind == 'a':\n"
+    "        total += 1\n"
+    "    elif kind == 'b':\n"
+    "        total += 2\n"
+    + "".join(f"    total += payload.get('k{i}', {i})\n" for i in range(56))
+    + "    return total\n"
+)
+
+
+@pytest.mark.parametrize(
+    "case_id, rel_path, snippet, expected_tokens",
+    [
+        (
+            "past_worker_if_ladder_ccn",
+            "backend/app/pob_engine/worker.py",
+            _PAST_WORKER_OP_LADDER,
+            ("backend/app/pob_engine/worker.py", "_past_structured_op_call", "CCN 10 > ceiling 8", "dispatch"),
+        ),
+        (
+            "enforced_tcb_ccn",
+            "backend/app/security/http_guard.py",
+            _PAST_WORKER_OP_LADDER,
+            ("backend/app/security/http_guard.py", "_past_structured_op_call", "CCN 10 > ceiling 8"),
+        ),
+        (
+            "past_deep_nesting_4",
+            "backend/app/security/env_scrub.py",
+            _PAST_DEEP_NESTED_SCAN,
+            ("backend/app/security/env_scrub.py", "_past_scan_scope", "nesting depth 4 > ceiling 3", "early-return"),
+        ),
+        (
+            "past_wide_positional_scalars",
+            "backend/app/security/updater_guard.py",
+            _PAST_WIDE_SIGNATURE,
+            ("backend/app/security/updater_guard.py", "_past_check_verify_step_metadata", "5 > ceiling 4", "keyword-only"),
+        ),
+        (
+            "past_long_branching_updater",
+            "backend/app/updater.py",
+            _LONG_BRANCHING_FUNC,
+            ("backend/app/updater.py", "_past_monolithic_updater", "code lines", "ceiling 59"),
+        ),
+    ],
+)
+def test_f13_catches_real_past_shape_and_signature_mistakes(
+    tmp_path: Path,
+    case_id: str,
+    rel_path: str,
+    snippet: str,
+    expected_tokens: tuple[str, ...],
+) -> None:
+    snap = tmp_path / "snap"
+    _copy_repo_light(snap)
+    target = snap / rel_path
+    target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+    rc, out, _elapsed = _run_fitness(snap)
+    assert rc == 1, f"{case_id} should have failed F13:\n{out}"
+    assert "FAIL F13_code_shape_and_signature_ceilings" in out, out
+    for tok in expected_tokens:
+        assert tok in out, f"{case_id}: missing {tok!r} in:\n{out}"
+
+
+def test_f13_allows_keyword_only_and_grouped_dataclass_signatures(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    repo = tmp_path / "clean_sig"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "sample.py").write_text(
+        '"""Module docstring."""\n'
+        "from typing import Optional\n\n"
+        "class Box:\n"
+        "    def __init__(self, a: int, b: str, c: bool, d: float, e: Optional[int], f: str | None) -> None:\n"
+        '        """Ctor grace allows up to 6 positional scalar params."""\n'
+        "        self.items = [x for x in (a,) if x]\n\n"
+        "def clean_kwonly(step_dict: dict[str, object], eff_shell: object, ctx: str, *, job_coe: bool, job_if_false: bool) -> str:\n"
+        "    try:\n"
+        "        return ctx if (job_coe or job_if_false or step_dict or eff_shell) else ''\n"
+        "    except ValueError:\n"
+        "        return ''\n",
+        encoding="utf-8",
+    )
+    assert fc._check_f13_code_shape_and_signature_ceilings(repo) is None
+    (repo / "scripts" / "bad.py").write_text(_PAST_WIDE_SIGNATURE, encoding="utf-8")
+    err = fc._check_f13_code_shape_and_signature_ceilings(repo)
+    assert err is not None and "_past_check_verify_step_metadata" in err
+
 
 

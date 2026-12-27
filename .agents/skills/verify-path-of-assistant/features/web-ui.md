@@ -19,5 +19,5 @@
   - Modal close button: `button[aria-label="Close"]`
 
 ## Gotchas
-- `web-ui` fails with build instructions if `frontend/out/index.html` or `frontend/out/overlay.html` (`frontend/out/overlay/index.html`) is missing. Build offline with `npm ci --ignore-scripts --no-audit --no-fund && NEXT_PUBLIC_API_URL="" npm run build` inside `frontend/`.
+- `web-ui` fails with build instructions if `frontend/out/index.html` or `frontend/out/overlay/index.html` is missing (or `overlay.html` in flat static exports). Build offline with `npm ci --ignore-scripts --no-audit --no-fund && NEXT_PUBLIC_API_URL="" npm run build` inside `frontend/`.
 - In remote sessions, `frontend/` static exports must stay offline-safe (`next/font/local`, checked by `scripts/gen_reference.py --check-frontend-out`).
