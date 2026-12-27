@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+from app import _main_overlay as _ov
 from app._main_builds import (
     character_memory_from_build,
     chat_build_with_snapshot,
@@ -40,7 +41,6 @@ from app._main_builds import (
     unavailable_message,
     update_synced_session,
 )
-from app import _main_overlay as _ov
 from app._main_catalog import (
     apply_squire_delete,
     apply_squire_weapon_rules,
@@ -51,11 +51,24 @@ from app._main_catalog import (
 )
 from app._main_overlay import EQUIP_LAST_COMPARED_MAX_AGE_S as EQUIP_LAST_COMPARED_MAX_AGE_S
 from app._main_types import (
-    BROWSER_ERRORS, CARD_REFRESH_ERRORS, CHAT_TURN_ERRORS, ITEM_VALUE_ERRORS,
-    MOBALYTICS_ERRORS, OVERLAY_LAUNCH_ERRORS, POB_IMPORT_ERRORS, POLL_ERRORS,
-    SKILL_DETAIL_ERRORS, TRANSLATION_ERRORS,
-    JsonDict, LocalChangeRefused, as_dict, as_dict_list, as_list, as_opt_dict,
-    get_opt_dict, get_str,
+    BROWSER_ERRORS,
+    CARD_REFRESH_ERRORS,
+    CHAT_TURN_ERRORS,
+    ITEM_VALUE_ERRORS,
+    MOBALYTICS_ERRORS,
+    OVERLAY_LAUNCH_ERRORS,
+    POB_IMPORT_ERRORS,
+    POLL_ERRORS,
+    SKILL_DETAIL_ERRORS,
+    TRANSLATION_ERRORS,
+    JsonDict,
+    LocalChangeRefused,
+    as_dict,
+    as_dict_list,
+    as_list,
+    as_opt_dict,
+    get_opt_dict,
+    get_str,
 )
 from app.agent import active_quota_cooldowns, stream_poe2_chat
 from app.app_settings import apply_saved_cli_choices
@@ -202,7 +215,7 @@ class ChatRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _latest_message_has_something_to_answer(self) -> "ChatRequest":
+    def _latest_message_has_something_to_answer(self) -> ChatRequest:
         # Earlier turns may be empty (an assistant reply that was stopped), the one being asked may
         # not: text, a screenshot or an attached item/build element is needed to start the CLI.
         if not self.messages[-1].content.strip() and not self.images and not self.attached_elements:
@@ -1180,7 +1193,7 @@ async def overlay_equip_item_endpoint(req: OverlayEquipRequest):
     try:
         return await _equip_item_into_session(req.session_id, req.raw_text, req.slot)
     except LocalChangeRefused as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @app.post("/api/overlay/undo-local-changes")
@@ -1189,7 +1202,7 @@ async def overlay_undo_local_changes_endpoint(req: OverlayUndoLocalChangesReques
     try:
         return await _undo_local_changes(req.session_id)
     except LocalChangeRefused as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 def _last_compared_equip_target(session_id: str, slot: str | None) -> tuple[str, str]:
@@ -1230,7 +1243,7 @@ async def overlay_config_endpoint(req: OverlayConfigRequest):
             click_through=req.click_through,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/overlay/command")
@@ -1313,7 +1326,7 @@ async def overlay_events_endpoint():
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=20.0)
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     yield ": keepalive\n\n"
         finally:
             overlay_hub.unsubscribe(queue)
