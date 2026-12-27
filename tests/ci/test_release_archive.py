@@ -542,6 +542,16 @@ def test_build_release_win32_and_wait_lock(
         pass
     assert calls == [(1, 1), (2, 1)]
 
+    def _raise_eperm(_fd: int, _data: bytes) -> int:
+        raise PermissionError(errno.EPERM, "unexpected")
+
+    monkeypatch.setattr(br.os, "write", _raise_eperm)
+    with (
+        pytest.raises(PermissionError, match="unexpected"),
+        br._exclusive_file_lock(tmp_path / "win_eperm.lock", timeout_s=0.1),
+    ):
+        pass
+
 
 def test_build_release_cli_platforms(
     tmp_path: Path,

@@ -626,8 +626,9 @@ def _seed_lock_byte(handle: BinaryIO) -> int:
     if os.fstat(fd).st_size == 0:
         try:
             os.write(fd, b"\0")
-        except PermissionError:
-            pass
+        except PermissionError as exc:
+            if exc.errno not in (None, errno.EACCES):
+                raise
     return fd
 
 

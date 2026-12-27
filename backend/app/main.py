@@ -1066,6 +1066,14 @@ async def overlay_compare_item_endpoint(req: OverlayCompareRequest):
     return await _compare_item(req, publish=not req.without_build)
 
 
+def _resolve_price_item_text(raw_text: str) -> str | None:
+    text = _english_item_text(raw_text)
+    if not text and overlay_hub.latest_comparison_raw == raw_text:
+        raw_pob = overlay_hub.latest_comparison_meta.get("pob_text")
+        text = raw_pob if isinstance(raw_pob, str) else None
+    return text or None
+
+
 @app.post("/api/overlay/item-price")
 async def overlay_item_price_endpoint(req: ItemPriceRequest):
     """Live asking prices of items like the copied one. Runs on a click only, never on Ctrl+C.
@@ -1076,11 +1084,11 @@ async def overlay_item_price_endpoint(req: ItemPriceRequest):
         return {"error": "price_check_disabled", "message": "The live price check is off. Turn it on in Settings."}
     if not looks_like_item_copy(req.raw_text):
         raise HTTPException(status_code=400, detail=NOT_AN_ITEM_MESSAGE)
-    text = _english_item_text(req.raw_text)
-    if not text and overlay_hub.latest_comparison_raw == req.raw_text:
-        text = overlay_hub.latest_comparison_meta.get("pob_text")
-    item = await asyncio.to_thread(pob_engine.item_mods, text) if text else None
-    spec = price_spec(item, parse_single_item(text)) if item and text else None
+    text = _resolve_price_item_text(req.raw_text)
+    if not text:
+        return {"error": "nothing_to_search", "message": "No mods of this item are worth a price search."}
+    item = await asyncio.to_thread(pob_engine.item_mods, text)
+    spec = price_spec(item, parse_single_item(text)) if item else None
     if not spec:
         return {"error": "nothing_to_search", "message": "No mods of this item are worth a price search."}
     return await price_check(spec)
