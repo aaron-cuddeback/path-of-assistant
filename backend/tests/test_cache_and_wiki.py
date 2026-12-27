@@ -313,7 +313,8 @@ def test_overlay_state_prefs_queue_overflow_and_config(tmp_path: Path) -> None:
 
 def test_session_store_cli_usage_guides_and_squire_gear(tmp_path: Path) -> None:
     assert _load_build('{"x": Infinity}') == {"x": None}
-    assert _load_build("{broken") is None
+    with pytest.raises(ValueError):
+        _load_build("{broken")
     long_title = _title_from_text("How should I scale my Lightning Arrow Deadeye into tier fifteen maps right now?")
     assert long_title.endswith("…")
 
