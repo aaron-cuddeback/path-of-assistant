@@ -34,16 +34,22 @@ TCB_ALL_FILES: tuple[str, ...] = (
 _SKIP_WALK_DIRS = frozenset({".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".hypothesis", "node_modules", ".git"})
 
 
+def _prune_skip_dirs(dirnames: list[str]) -> None:
+    dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
+
+
+def _matching_files(dirpath: str, filenames: list[str], suffixes: tuple[str, ...]) -> list[Path]:
+    dp = Path(dirpath)
+    return [dp / fname for fname in sorted(filenames) if fname.endswith(suffixes)]
+
+
 def _walk_suffixes(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
     if not base.is_dir():
         return []
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
-        dp = Path(dirpath)
-        for fname in sorted(filenames):
-            if fname.endswith(suffixes):
-                out.append(dp / fname)
+        _prune_skip_dirs(dirnames)
+        out.extend(_matching_files(dirpath, filenames, suffixes))
     return out
 
 
@@ -89,13 +95,25 @@ def _record_ts_hits(key: str, rx: re.Pattern[str], text: str, counts: Counter[st
         counts[key] += hits
 
 
+_TS_SCAN_RULES: tuple[tuple[str, re.Pattern[str], tuple[str, ...], bool], ...] = (
+    ("ts_suppression", TS_SUP_RE, ("@ts-", "eslint-disable"), False),
+    ("ts_unsafe_cast", TS_CAST_RE, (" as ",), False),
+    ("ts_non_null", TS_NN_RE, ("!.", "!["), True),
+)
+
+
+def _has_any_token(text: str, tokens: tuple[str, ...]) -> bool:
+    return any(tok in text for tok in tokens)
+
+
+def _ts_rule_text(text: str, *, strip_neq: bool) -> str:
+    return text.replace("!==", "").replace("!=", "") if strip_neq else text
+
+
 def _scan_ts_text(rel: str, text: str, counts: Counter[str]) -> None:
-    if "@ts-" in text or "eslint-disable" in text:
-        _record_ts_hits(f"escape|{rel}|ts_suppression", TS_SUP_RE, text, counts)
-    if " as " in text:
-        _record_ts_hits(f"escape|{rel}|ts_unsafe_cast", TS_CAST_RE, text, counts)
-    if "!." in text or "![" in text:
-        _record_ts_hits(f"escape|{rel}|ts_non_null", TS_NN_RE, text.replace("!==", "").replace("!=", ""), counts)
+    for kind, rx, tokens, strip_neq in _TS_SCAN_RULES:
+        if _has_any_token(text, tokens):
+            _record_ts_hits(f"escape|{rel}|{kind}", rx, _ts_rule_text(text, strip_neq=strip_neq), counts)
 
 
 def _is_preloaded_py_target(rel: str, tcb_all_set: frozenset[str]) -> bool:
