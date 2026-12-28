@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "next lint",
     "test": "node scripts/run-tests.mjs",
-    "test:mutate": "node scripts/mutate-lib.mjs"
+    "test:mutate": "node scripts/mutate-lib.mjs",
+    "check:shape": "node scripts/check-ts-shape.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
