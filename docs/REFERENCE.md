@@ -5,7 +5,7 @@ Run `python scripts/gen_reference.py --check` to detect drift.
 
 ## Tracked file counts
 
-Total tracked files `390`.
+Total tracked files `391`.
 
 | Area | Files |
 | --- | ---: |
@@ -17,7 +17,7 @@ Total tracked files `390`.
 | `backend` | 166 |
 | `docs` | 26 |
 | `formal` | 4 |
-| `frontend` | 103 |
+| `frontend` | 104 |
 | `installer` | 6 |
 | `policy` | 2 |
 | `scripts` | 8 |
@@ -69,7 +69,7 @@ Total tracked files `390`.
 | `buymeacoffee.com` | link-or-metadata | `frontend/src/lib/settings.ts:113` |
 | `generativelanguage.googleapis.com` | active-api | `backend/app/ai/mcp_chat.py:28` |
 | `github.com` | link-or-metadata | `backend/app/tools/trade.py:61`, `frontend/src/lib/settings.ts:112` |
-| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:129`, `frontend/src/lib/messages.ts:742` |
+| `mobalytics.gg` | link-or-metadata | `backend/app/mobalytics_parser.py:129`, `frontend/src/lib/messages.ts:743` |
 | `pastebin.com` | link-or-metadata | `backend/app/_pob_xml_local.py:59` |
 | `pobb.in` | link-or-metadata | `backend/app/_pob_xml_local.py:56` |
 | `poe2wiki.net` | active-api | `backend/app/pob_parser.py:59`, `backend/app/tools/wiki.py:18` |

@@ -304,7 +304,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const visibleMessages = useMemo(() => messages.slice(-visibleCount), [messages, visibleCount]);
   const handleMessagesWheel = useCallback((e: ReactWheelEvent<HTMLDivElement>) => {
     if (shouldDisengageFollowOnWheel(e.deltaY, e.currentTarget.scrollTop)) followChatRef.current = false;
-  }, []);
+  }, [followChatRef]);
   const handleMessagesScroll = useCallback(() => {
     const c = messagesContainerRef.current;
     if (!c) return;
@@ -319,28 +319,93 @@ export function useChatScroll(options: UseChatScrollOptions) {
       pendingScrollRestoreRef.current = tr.prependAnchor;
       onStepVisibleCount(tr.nextVisibleCount);
     }
-  }, [visibleCount, messages.length, onStepVisibleCount]);
+  }, [visibleCount, messages.length, onStepVisibleCount, followChatRef]);
 
   return { bottomRef, messagesContainerRef, followChatRef, visibleMessages, handleMessagesWheel, handleMessagesScroll };
 }
 
+interface ImageReadTag {
+  epoch: number;
+  noticeBatch: number;
+}
+
+interface ImageReadGuard {
+  epochRef: RefObject<number>;
+  noticeBatchRef: RefObject<number>;
+  pendingRef: RefObject<number>;
+  readersRef: RefObject<Set<FileReader>>;
+}
+
+function finishImageRead(guard: ImageReadGuard, reader: FileReader, epoch: number): void {
+  guard.readersRef.current.delete(reader);
+  if (guard.epochRef.current === epoch && guard.pendingRef.current > 0) {
+    guard.pendingRef.current -= 1;
+  }
+}
+
+function canUpdateImageNotice(guard: ImageReadGuard, tag: ImageReadTag): boolean {
+  return guard.epochRef.current === tag.epoch && guard.noticeBatchRef.current === tag.noticeBatch;
+}
+
+function reportInvalidImage(
+  reason: string,
+  tag: ImageReadTag,
+  guard: ImageReadGuard,
+  setImageNotice: Dispatch<SetStateAction<string | null>>,
+  t: TranslateFn
+): void {
+  if (reason === "too_large" && canUpdateImageNotice(guard, tag)) {
+    setImageNotice(t("chat.img_large"));
+  }
+}
+
+function appendLoadedDataUrl(
+  setAttachedImages: Dispatch<SetStateAction<string[]>>,
+  dataUrl: string
+): void {
+  setAttachedImages((prev) => {
+    const next = appendImageWithinCap(prev, dataUrl, MAX_ATTACHED_IMAGES);
+    return next === prev ? prev : Array.from(next);
+  });
+}
+
+function applyLoadedImage(
+  reader: FileReader,
+  tag: ImageReadTag,
+  guard: ImageReadGuard,
+  setAttachedImages: Dispatch<SetStateAction<string[]>>,
+  setImageNotice: Dispatch<SetStateAction<string | null>>,
+  t: TranslateFn
+): void {
+  const activeEpoch = guard.epochRef.current === tag.epoch;
+  finishImageRead(guard, reader, tag.epoch);
+  if (!activeEpoch) return;
+  const validation = validateImageDataUrl(reader.result, MAX_IMAGE_DATA_URL_CHARS);
+  if (!validation.ok) {
+    reportInvalidImage(validation.reason, tag, guard, setImageNotice, t);
+    return;
+  }
+  appendLoadedDataUrl(setAttachedImages, validation.dataUrl);
+}
+
 function readImageFile(
   file: File,
+  tag: ImageReadTag,
+  guard: ImageReadGuard,
   setAttachedImages: Dispatch<SetStateAction<string[]>>,
   setImageNotice: Dispatch<SetStateAction<string | null>>,
   t: TranslateFn
 ): void {
   const reader = new FileReader();
+  guard.pendingRef.current += 1;
+  guard.readersRef.current.add(reader);
+  reader.onerror = () => {
+    const showNotice = canUpdateImageNotice(guard, tag);
+    finishImageRead(guard, reader, tag.epoch);
+    if (showNotice) setImageNotice(t("chat.img_read_error"));
+  };
   reader.onload = () => {
-    const validation = validateImageDataUrl(reader.result, MAX_IMAGE_DATA_URL_CHARS);
-    if (!validation.ok) {
-      if (validation.reason === "too_large") setImageNotice(t("chat.img_large"));
-      return;
-    }
-    setAttachedImages((prev) => {
-      const next = appendImageWithinCap(prev, validation.dataUrl, MAX_ATTACHED_IMAGES);
-      return next === prev ? prev : Array.from(next);
-    });
+    applyLoadedImage(reader, tag, guard, setAttachedImages, setImageNotice, t);
   };
   reader.readAsDataURL(file);
 }
@@ -387,14 +452,17 @@ function useAttachmentDropHandlers(
 function useAttachmentMutations(
   setAttachedElements: Dispatch<SetStateAction<AttachedBuildElement[]>>,
   setAttachedImages: Dispatch<SetStateAction<string[]>>,
-  setImageNotice: Dispatch<SetStateAction<string | null>>
+  setImageNotice: Dispatch<SetStateAction<string | null>>,
+  invalidateImageReads: () => void,
+  bumpNoticeBatch: () => void
 ) {
   const clearAttachedElements = useCallback(() => setAttachedElements([]), [setAttachedElements]);
   const clearAttachments = useCallback(() => {
+    invalidateImageReads();
     setAttachedElements([]);
     setAttachedImages([]);
     setImageNotice(null);
-  }, [setAttachedElements, setAttachedImages, setImageNotice]);
+  }, [invalidateImageReads, setAttachedElements, setAttachedImages, setImageNotice]);
   const removePastedElement = useCallback(
     (cardId: unknown) =>
       setAttachedElements((prev) => prev.filter((x) => x.data?.card_id !== cardId)),
@@ -407,12 +475,16 @@ function useAttachmentMutations(
   );
   const removeImage = useCallback(
     (idx: number) => {
+      bumpNoticeBatch();
       setAttachedImages((prev) => prev.filter((_, i) => i !== idx));
       setImageNotice(null);
     },
-    [setAttachedImages, setImageNotice]
+    [bumpNoticeBatch, setAttachedImages, setImageNotice]
   );
-  const dismissImageNotice = useCallback(() => setImageNotice(null), [setImageNotice]);
+  const dismissImageNotice = useCallback(() => {
+    bumpNoticeBatch();
+    setImageNotice(null);
+  }, [bumpNoticeBatch, setImageNotice]);
 
   return {
     clearAttachedElements,
@@ -424,9 +496,42 @@ function useAttachmentMutations(
   };
 }
 
+function appendUniqueElement(
+  prev: AttachedBuildElement[],
+  el: AttachedBuildElement
+): AttachedBuildElement[] {
+  return prev.some((x) => x.kind === el.kind && x.name === el.name) ? prev : [...prev, el];
+}
+
+function runImageBatch(
+  files: File[],
+  attachedImageCount: number,
+  guard: ImageReadGuard,
+  composerRef: RefObject<ComposerHandle | null>,
+  setAttachedImages: Dispatch<SetStateAction<string[]>>,
+  setImageNotice: Dispatch<SetStateAction<string | null>>,
+  t: TranslateFn
+): void {
+  const reserved = attachedImageCount + guard.pendingRef.current;
+  const plan = planImageBatch(files, reserved, MAX_ATTACHED_IMAGES);
+  if (!plan) return;
+  guard.noticeBatchRef.current += 1;
+  const tag: ImageReadTag = {
+    epoch: guard.epochRef.current,
+    noticeBatch: guard.noticeBatchRef.current,
+  };
+  setImageNotice(noticeMessage(plan.notice, t));
+  if (plan.notice.kind === "max") return;
+  plan.accepted.forEach((file) =>
+    readImageFile(file, tag, guard, setAttachedImages, setImageNotice, t)
+  );
+  composerRef.current?.focus();
+}
+
 function useAttachmentAddHandlers(
   composerRef: RefObject<ComposerHandle | null>,
   attachedImageCount: number,
+  guard: ImageReadGuard,
   setAttachedElements: Dispatch<SetStateAction<AttachedBuildElement[]>>,
   setAttachedImages: Dispatch<SetStateAction<string[]>>,
   setImageNotice: Dispatch<SetStateAction<string | null>>,
@@ -434,25 +539,23 @@ function useAttachmentAddHandlers(
 ) {
   const attachElement = useCallback(
     (el: AttachedBuildElement) => {
-      setAttachedElements((prev) =>
-        prev.some((x) => x.kind === el.kind && x.name === el.name) ? prev : [...prev, el]
-      );
+      setAttachedElements((prev) => appendUniqueElement(prev, el));
       composerRef.current?.focus();
     },
     [composerRef, setAttachedElements]
   );
   const attachImageFiles = useCallback(
-    (files: File[]) => {
-      const plan = planImageBatch(files, attachedImageCount, MAX_ATTACHED_IMAGES);
-      if (!plan) return;
-      setImageNotice(null);
-      const msg = noticeMessage(plan.notice, t);
-      if (msg !== null) setImageNotice(msg);
-      if (plan.notice.kind === "max") return;
-      plan.accepted.forEach((file) => readImageFile(file, setAttachedImages, setImageNotice, t));
-      composerRef.current?.focus();
-    },
-    [attachedImageCount, composerRef, setAttachedImages, setImageNotice, t]
+    (files: File[]) =>
+      runImageBatch(
+        files,
+        attachedImageCount,
+        guard,
+        composerRef,
+        setAttachedImages,
+        setImageNotice,
+        t
+      ),
+    [attachedImageCount, composerRef, guard, setAttachedImages, setImageNotice, t]
   );
   const attachPastedItemText = useCallback(
     (rawItemText: string) =>
@@ -473,9 +576,30 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
 
+  const epochRef = useRef(0);
+  const noticeBatchRef = useRef(0);
+  const pendingRef = useRef(0);
+  const readersRef = useRef<Set<FileReader>>(new Set());
+  const guard = useMemo<ImageReadGuard>(
+    () => ({ epochRef, noticeBatchRef, pendingRef, readersRef }),
+    []
+  );
+  const bumpNoticeBatch = useCallback(() => {
+    guard.noticeBatchRef.current += 1;
+  }, [guard]);
+  const invalidateImageReads = useCallback(() => {
+    guard.epochRef.current += 1;
+    guard.noticeBatchRef.current += 1;
+    guard.pendingRef.current = 0;
+    for (const reader of guard.readersRef.current) reader.abort();
+    guard.readersRef.current.clear();
+  }, [guard]);
+  useEffect(() => invalidateImageReads, [invalidateImageReads]);
+
   const addHandlers = useAttachmentAddHandlers(
     composerRef,
     attachedImages.length,
+    guard,
     setAttachedElements,
     setAttachedImages,
     setImageNotice,
@@ -487,7 +611,13 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
     addHandlers.attachElement,
     addHandlers.attachImageFiles
   );
-  const mutations = useAttachmentMutations(setAttachedElements, setAttachedImages, setImageNotice);
+  const mutations = useAttachmentMutations(
+    setAttachedElements,
+    setAttachedImages,
+    setImageNotice,
+    invalidateImageReads,
+    bumpNoticeBatch
+  );
 
   return {
     attachedElements,
@@ -502,6 +632,30 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
   };
 }
 
+function mapUpdateBadge(state: string): "update" | "restart" | null {
+  if (state === "update_available") return "update";
+  if (state === "restart_pending") return "restart";
+  return null;
+}
+
+function useInitialOverlayState(
+  setClientLog: Dispatch<SetStateAction<ClientLogState | null>>
+): void {
+  useEffect(() => {
+    let cancelled = false;
+    getOverlayState()
+      .then((s) => {
+        if (!cancelled) setClientLog(s.client_log);
+      })
+      .catch((err) => {
+        if (!cancelled) console.warn("[ChatInterface] Failed to load initial overlay state:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setClientLog]);
+}
+
 export function useOverlayAndUpdateSync(options: UseOverlayAndUpdateSyncOptions) {
   const { settingsOpen, activeSessionIdRef, dispatch } = options;
   const [updateBadge, setUpdateBadge] = useState<"update" | "restart" | null>(null);
@@ -514,10 +668,7 @@ export function useOverlayAndUpdateSync(options: UseOverlayAndUpdateSyncOptions)
   useEffect(() => {
     let cancelled = false;
     checkForUpdates().then((status) => {
-      if (cancelled) return;
-      if (status.state === "update_available") setUpdateBadge("update");
-      else if (status.state === "restart_pending") setUpdateBadge("restart");
-      else setUpdateBadge(null);
+      if (!cancelled) setUpdateBadge(mapUpdateBadge(status.state));
     });
     return () => {
       cancelled = true;
@@ -531,13 +682,7 @@ export function useOverlayAndUpdateSync(options: UseOverlayAndUpdateSyncOptions)
     return () => es.close();
   }, [activeSessionIdRef, dispatch]);
 
-  useEffect(() => {
-    getOverlayState()
-      .then((s) => setClientLog(s.client_log))
-      .catch((err) => {
-        console.warn("[ChatInterface] Failed to load initial overlay state:", err);
-      });
-  }, []);
+  useInitialOverlayState(setClientLog);
 
   return { updateBadge, clientLog };
 }
@@ -547,6 +692,7 @@ interface ControllerRefs {
   turnIdRef: RefObject<string | null>;
   followChatRef: RefObject<boolean>;
   activeSessionIdRef: RefObject<string | null>;
+  sendingRef: RefObject<boolean>;
 }
 
 function buildCoreActionDeps(
@@ -618,6 +764,7 @@ function buildSendDeps(
     followChatRef: refs.followChatRef,
     activeSessionIdRef: refs.activeSessionIdRef,
     composerRef: options.composerRef,
+    sendingRef: refs.sendingRef,
     clearComposer,
     markPlanOnTree: options.markPlanOnTree,
     shownSubtitle: options.shownSubtitle,
@@ -677,6 +824,29 @@ function buildControllerHandlers(
   };
 }
 
+async function fetchAndLoadFirstSession(
+  isCancelled: () => boolean,
+  dispatch: Dispatch<ChatWorkbenchAction>,
+  loadSessionRef: RefObject<(sid: string) => Promise<void>>
+): Promise<void> {
+  const list = await listSessions();
+  if (isCancelled()) return;
+  dispatch({ type: "sessions_loaded", sessions: list });
+  if (list.length > 0) await loadSessionRef.current(list[0].id);
+}
+
+async function loadInitialSessions(
+  isCancelled: () => boolean,
+  dispatch: Dispatch<ChatWorkbenchAction>,
+  loadSessionRef: RefObject<(sid: string) => Promise<void>>
+): Promise<void> {
+  try {
+    await fetchAndLoadFirstSession(isCancelled, dispatch, loadSessionRef);
+  } catch (err) {
+    if (!isCancelled()) console.warn("[ChatInterface] Failed to load initial sessions:", err);
+  }
+}
+
 function useInitialSessionLoad(
   dispatch: Dispatch<ChatWorkbenchAction>,
   loadSession: (sid: string) => Promise<void>
@@ -684,15 +854,11 @@ function useInitialSessionLoad(
   const loadSessionRef = useRef(loadSession);
   loadSessionRef.current = loadSession;
   useEffect(() => {
-    (async () => {
-      try {
-        const list = await listSessions();
-        dispatch({ type: "sessions_loaded", sessions: list });
-        if (list.length > 0) await loadSessionRef.current(list[0].id);
-      } catch (err) {
-        console.warn("[ChatInterface] Failed to load initial sessions:", err);
-      }
-    })();
+    let cancelled = false;
+    void loadInitialSessions(() => cancelled, dispatch, loadSessionRef);
+    return () => {
+      cancelled = true;
+    };
   }, [dispatch]);
 }
 
@@ -702,6 +868,7 @@ export function useChatSessionController(options: UseChatSessionControllerOption
   const turnIdRef = useRef<string | null>(null);
   const followChatRef = useRef(true);
   const activeSessionIdRef = useRef<string | null>(null);
+  const sendingRef = useRef(false);
   useLayoutEffect(() => {
     activeSessionIdRef.current = state.activeSessionId;
   }, [state.activeSessionId]);
@@ -716,7 +883,13 @@ export function useChatSessionController(options: UseChatSessionControllerOption
     detachStream();
   }, [detachStream]);
 
-  const refs: ControllerRefs = { streamAbortRef, turnIdRef, followChatRef, activeSessionIdRef };
+  const refs: ControllerRefs = {
+    streamAbortRef,
+    turnIdRef,
+    followChatRef,
+    activeSessionIdRef,
+    sendingRef,
+  };
   const core = buildCoreActionDeps(state, dispatch, options, activeSessionIdRef, detachStream);
   const sendDeps = buildSendDeps(state, core.buildImportDeps, options, refs, core.clearComposer);
   const latestRef = useRef<LatestControllerSnapshot>({ state, core, sendDeps });

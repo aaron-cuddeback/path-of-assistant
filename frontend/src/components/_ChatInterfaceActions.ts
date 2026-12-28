@@ -94,6 +94,7 @@ export interface SendMessageDeps extends BuildImportDeps {
   followChatRef: RefBox<boolean>;
   activeSessionIdRef: RefBox<string | null>;
   composerRef: RefBox<ComposerHandle | null>;
+  sendingRef?: RefBox<boolean>;
   clearComposer: () => void;
   markPlanOnTree: (plan: PassivePlan) => void;
   shownSubtitle: (subtitle: string) => string;
@@ -665,16 +666,37 @@ async function tryImportStandaloneBuild(
   return true;
 }
 
+async function runGuardedSend(
+  deps: SendMessageDeps,
+  rawContent: string,
+  onlyElement?: AttachedBuildElement
+): Promise<void> {
+  if (await tryImportStandaloneBuild(deps, rawContent, onlyElement)) return;
+  const draft = createSendDraft(deps, rawContent, onlyElement);
+  const sid = await ensureSessionForMessage(deps);
+  const turn = prepareTurnState(deps, sid, draft);
+  await runChatStream(deps, turn);
+}
+
+function isSendBlocked(deps: SendMessageDeps, rawContent: string): boolean {
+  return shouldSkipSend(deps, rawContent) || Boolean(deps.sendingRef?.current);
+}
+
+function setSendingFlag(ref: RefBox<boolean> | undefined, value: boolean): void {
+  if (ref) ref.current = value;
+}
+
 export async function sendMessageAction(
   deps: SendMessageDeps,
   textOverride?: string,
   onlyElement?: AttachedBuildElement
 ): Promise<void> {
   const rawContent = trimRawContent(deps, textOverride);
-  if (shouldSkipSend(deps, rawContent)) return;
-  if (await tryImportStandaloneBuild(deps, rawContent, onlyElement)) return;
-  const draft = createSendDraft(deps, rawContent, onlyElement);
-  const sid = await ensureSessionForMessage(deps);
-  const turn = prepareTurnState(deps, sid, draft);
-  await runChatStream(deps, turn);
+  if (isSendBlocked(deps, rawContent)) return;
+  setSendingFlag(deps.sendingRef, true);
+  try {
+    await runGuardedSend(deps, rawContent, onlyElement);
+  } finally {
+    setSendingFlag(deps.sendingRef, false);
+  }
 }
