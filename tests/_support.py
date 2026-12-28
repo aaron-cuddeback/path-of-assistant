@@ -26,6 +26,19 @@ _SUBPROCESS_LOADER = (
 )
 
 
+def register_run_exploits_option(parser: pytest.Parser) -> None:
+    try:
+        parser.addoption(
+            "--run-exploits",
+            action="store_true",
+            default=False,
+            help="Run exploit reproduction tests without xfail so unpatched bugs fail loudly.",
+        )
+    except ValueError as exc:
+        if "already added" not in str(exc):
+            raise
+
+
 def _exec_repo_module(key: str, target: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location(key, target)
     if spec is None or spec.loader is None:

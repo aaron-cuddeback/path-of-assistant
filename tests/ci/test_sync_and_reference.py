@@ -603,3 +603,62 @@ def test_prime_single_byte_lockfile_handles_eacces_and_reraises_eperm(
         with pytest.raises(PermissionError, match="unexpected permission error"):
             sd._prime_single_byte_lockfile(handle)
 
+
+def test_gen_reference_check_warns_on_untracked_file_and_clears_when_staged(
+    tmp_path: Path,
+    install_updater_policy: Callable[[Path], None],
+) -> None:
+    fork = tmp_path / "fork_untracked"
+    _init_git_repo(fork)
+    _prepare_reference_fork(fork, install_updater_policy)
+
+    (fork / "dist").mkdir()
+    (fork / "dist" / "ignored_artifact.py").write_text("X = 1\n", encoding="utf-8")
+    (fork / "backend" / "data" / "untracked_table.json").write_text('{"ok": true}\n', encoding="utf-8")
+    untracked_py = fork / "backend" / "app" / "untracked_mod.py"
+    untracked_py.write_text("VALUE = 1\n", encoding="utf-8")
+
+    warn_proc = subprocess.run(
+        [sys.executable, "-B", str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert warn_proc.returncode == 0, warn_proc.stdout + warn_proc.stderr
+    assert "WARN_UNTRACKED:" in warn_proc.stderr
+    assert "backend/app/untracked_mod.py" in warn_proc.stderr
+    assert "ignored_artifact.py" not in warn_proc.stderr
+    assert "untracked_table.json" not in warn_proc.stderr
+
+    _git(fork, "add", "backend/app/untracked_mod.py")
+    clean_proc = subprocess.run(
+        [sys.executable, "-B", str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+    assert "WARN_UNTRACKED" not in clean_proc.stderr
+
+
+def test_combined_pytest_collect_only_deduplicates_run_exploits_option() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-q",
+            "--collect-only",
+            "tests/ci/test_sync_and_reference.py",
+            "backend/tests/test_secret_store.py",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    assert "already added" not in combined

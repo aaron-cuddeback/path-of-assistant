@@ -66,6 +66,27 @@ def _git_tracked_files(root: Path) -> list[str] | None:
     return sorted(base_files)
 
 
+def _is_skipped_untracked(rel: str) -> bool:
+    if not rel or _is_top_level_data_json(rel):
+        return True
+    return any(part in SKIP_DIRS for part in rel.split("/"))
+
+
+def _list_untracked_source_files(root: Path) -> list[str]:
+    git_bin = shutil.which("git")
+    if not git_bin or not (root / ".git").exists():
+        return []
+    proc = subprocess.run(
+        [git_bin, "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return sorted(rel for line in proc.stdout.splitlines() if not _is_skipped_untracked(rel := line.strip()))
+
+
 def _walk_repo_files(root: Path) -> list[str]:
     files: list[str] = []
     for p in root.rglob("*"):
@@ -344,6 +365,19 @@ def _check_drift(out_path: Path, generated: str, target_root: Path) -> int:
     return 0
 
 
+def _warn_untracked_files(target_root: Path) -> None:
+    untracked = _list_untracked_source_files(target_root)
+    if not untracked:
+        return
+    sample = ", ".join(untracked[:5])
+    if len(untracked) > 5:
+        sample += f" (+{len(untracked) - 5} more)"
+    print(
+        f"WARN_UNTRACKED: {len(untracked)} untracked non-ignored file(s) omitted from git ls-files (stage with git add): {sample}",
+        file=sys.stderr,
+    )
+
+
 def _run_check(out_path: Path, generated: str, target_root: Path, *, check_drift: bool) -> int:
     if _is_reference_tracked(target_root):
         print("FORBIDDEN_TRACKED: docs/REFERENCE.md must not be committed (git rm docs/REFERENCE.md; CI publishes dist/REFERENCE.md)", file=sys.stderr)
@@ -351,6 +385,7 @@ def _run_check(out_path: Path, generated: str, target_root: Path, *, check_drift
     if "| invalid-json |" in generated:
         print("INVALID_DATA_JSON: one or more backend/data/*.json files failed JSON parsing", file=sys.stderr)
         return 1
+    _warn_untracked_files(target_root)
     if check_drift:
         return _check_drift(out_path, generated, target_root)
     print("REFERENCE_OK")
