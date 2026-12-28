@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+from collections.abc import Sequence
 
 _SERVICE_BYTES = b"path-of-assistant"
 _ACCOUNT_BYTES = b"gemini_api_key"
@@ -14,6 +15,8 @@ _MACOS_SECURITY_LIB = "/System/Library/Frameworks/Security.framework/Security"
 _MACOS_CF_LIB = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 _SECRET_SCHEMA_COMPAT_NETWORK = 1
+_C_VOID_P_PTR = ctypes.POINTER(ctypes.c_void_p)
+_C_UINT32_PTR = ctypes.POINTER(ctypes.c_uint32)
 
 
 class _DataBlob(ctypes.Structure):
@@ -21,6 +24,39 @@ class _DataBlob(ctypes.Structure):
         ("cbData", ctypes.c_uint32),
         ("pbData", ctypes.c_void_p),
     ]
+
+
+_BLOB_PTR = ctypes.POINTER(_DataBlob)
+_DPAPI_SPECS: tuple[tuple[str, tuple[object, ...], object], ...] = (
+    ("CryptProtectData", (_BLOB_PTR, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, _BLOB_PTR), ctypes.c_int),
+    ("CryptUnprotectData", (_BLOB_PTR, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, _BLOB_PTR), ctypes.c_int),
+)
+_MACOS_SEC_SPECS: tuple[tuple[str, tuple[object, ...], object], ...] = (
+    ("SecKeychainFindGenericPassword", (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, _C_UINT32_PTR, _C_VOID_P_PTR, _C_VOID_P_PTR), ctypes.c_int32),
+    ("SecKeychainItemFreeContent", (ctypes.c_void_p, ctypes.c_void_p), ctypes.c_int32),
+    ("SecKeychainItemModifyAttributesAndData", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p), ctypes.c_int32),
+    ("SecKeychainAddGenericPassword", (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_void_p), ctypes.c_int32),
+    ("SecKeychainItemDelete", (ctypes.c_void_p,), ctypes.c_int32),
+)
+_LIBSECRET_SPECS: tuple[tuple[str, tuple[object, ...], object], ...] = (
+    ("secret_get_schema", (ctypes.c_int,), ctypes.c_void_p),
+    ("g_hash_table_new", (ctypes.c_void_p, ctypes.c_void_p), ctypes.c_void_p),
+    ("g_hash_table_insert", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p), None),
+    ("g_hash_table_unref", (ctypes.c_void_p,), None),
+    ("secret_password_lookupv_sync", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, _C_VOID_P_PTR), ctypes.c_void_p),
+    ("secret_password_storev_sync", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, _C_VOID_P_PTR), ctypes.c_int),
+    ("secret_password_clearv_sync", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, _C_VOID_P_PTR), ctypes.c_int),
+    ("secret_password_free", (ctypes.c_void_p,), None),
+    ("g_error_free", (ctypes.c_void_p,), None),
+)
+
+
+def bind_ctypes_sigs(lib: ctypes.CDLL, specs: Sequence[tuple[str, Sequence[object], object]]) -> None:
+    """Apply declarative argtypes/restype signatures to a loaded ctypes library."""
+    for name, argtypes, restype in specs:
+        fn = getattr(lib, name)
+        fn.argtypes = list(argtypes)
+        fn.restype = restype
 
 
 def load_windll() -> object | None:
@@ -39,28 +75,8 @@ def _bind_dpapi_apis(windll: object) -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
     crypt: object = getattr(windll, "crypt32", None)
     if not isinstance(k32, ctypes.CDLL) or not isinstance(crypt, ctypes.CDLL):
         return None
-    k32.LocalFree.argtypes = [ctypes.c_void_p]
-    k32.LocalFree.restype = ctypes.c_void_p
-    crypt.CryptProtectData.argtypes = [
-        ctypes.POINTER(_DataBlob),
-        ctypes.c_wchar_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.POINTER(_DataBlob),
-    ]
-    crypt.CryptProtectData.restype = ctypes.c_int
-    crypt.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(_DataBlob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.POINTER(_DataBlob),
-    ]
-    crypt.CryptUnprotectData.restype = ctypes.c_int
+    bind_ctypes_sigs(k32, (("LocalFree", (ctypes.c_void_p,), ctypes.c_void_p),))
+    bind_ctypes_sigs(crypt, _DPAPI_SPECS)
     return k32, crypt
 
 
@@ -78,6 +94,16 @@ def _call_dpapi(crypt: ctypes.CDLL, blob_in: _DataBlob, blob_out: _DataBlob, enc
     )
 
 
+def _extract_dpapi_out(k32: ctypes.CDLL, ok: int, blob_out: _DataBlob) -> bytes | None:
+    try:
+        if not ok or not blob_out.pbData:
+            return None
+        return ctypes.string_at(int(blob_out.pbData), int(blob_out.cbData))
+    finally:
+        if blob_out.pbData:
+            k32.LocalFree(blob_out.pbData)
+
+
 def dpapi_transform(data: bytes, *, encrypt: bool) -> bytes | None:
     """Encrypt or decrypt bytes via Windows DPAPI for the current user account."""
     windll = load_windll()
@@ -89,13 +115,7 @@ def dpapi_transform(data: bytes, *, encrypt: bool) -> bytes | None:
     blob_in = _DataBlob(len(data), ctypes.addressof(in_buf))
     blob_out = _DataBlob()
     ok = _call_dpapi(crypt, blob_in, blob_out, encrypt)
-    try:
-        if not ok or not blob_out.pbData:
-            return None
-        return ctypes.string_at(int(blob_out.pbData), int(blob_out.cbData))
-    finally:
-        if blob_out.pbData:
-            k32.LocalFree(blob_out.pbData)
+    return _extract_dpapi_out(k32, ok, blob_out)
 
 
 def _bind_macos_keychain_apis() -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
@@ -103,38 +123,8 @@ def _bind_macos_keychain_apis() -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
     cf = _load_cdll(_MACOS_CF_LIB)
     if sec is None or cf is None:
         return None
-    cf.CFRelease.argtypes = [ctypes.c_void_p]
-    cf.CFRelease.restype = None
-    sec.SecKeychainFindGenericPassword.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_char_p,
-        ctypes.c_uint32,
-        ctypes.c_char_p,
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    sec.SecKeychainFindGenericPassword.restype = ctypes.c_int32
-    sec.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    sec.SecKeychainItemFreeContent.restype = ctypes.c_int32
-    sec.SecKeychainItemModifyAttributesAndData.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
-    ]
-    sec.SecKeychainItemModifyAttributesAndData.restype = ctypes.c_int32
-    sec.SecKeychainAddGenericPassword.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_char_p,
-        ctypes.c_uint32,
-        ctypes.c_char_p,
-        ctypes.c_uint32,
-        ctypes.c_char_p,
-        ctypes.c_void_p,
-    ]
-    sec.SecKeychainAddGenericPassword.restype = ctypes.c_int32
-    sec.SecKeychainItemDelete.argtypes = [ctypes.c_void_p]
-    sec.SecKeychainItemDelete.restype = ctypes.c_int32
+    bind_ctypes_sigs(cf, (("CFRelease", (ctypes.c_void_p,), None),))
+    bind_ctypes_sigs(sec, _MACOS_SEC_SPECS)
     return sec, cf
 
 
@@ -149,10 +139,26 @@ def _macos_find_item(sec: ctypes.CDLL) -> tuple[int, ctypes.c_void_p]:
     return status, item
 
 
-def _decode_macos_secret(pw_data: ctypes.c_void_p, pw_len: ctypes.c_uint32) -> str:
-    if not pw_data.value:
+def _free_macos_resources(sec: ctypes.CDLL, cf: ctypes.CDLL, pw_data: ctypes.c_void_p, item: ctypes.c_void_p) -> None:
+    if pw_data.value:
+        sec.SecKeychainItemFreeContent(None, pw_data)
+    if item.value:
+        cf.CFRelease(item)
+
+
+def _decode_macos_secret(status: int, pw_data: ctypes.c_void_p, pw_len: ctypes.c_uint32) -> str:
+    if status != 0 or not pw_data.value:
         return ""
     return ctypes.string_at(int(pw_data.value), int(pw_len.value)).decode("utf-8", errors="ignore").strip()
+
+
+def _store_macos_item(sec: ctypes.CDLL, status: int, item: ctypes.c_void_p, raw: bytes) -> bool:
+    if status == 0 and item.value:
+        return int(sec.SecKeychainItemModifyAttributesAndData(item, None, len(raw), raw)) == 0
+    rc = sec.SecKeychainAddGenericPassword(
+        None, len(_SERVICE_BYTES), _SERVICE_BYTES, len(_ACCOUNT_BYTES), _ACCOUNT_BYTES, len(raw), raw, None,
+    )
+    return int(rc) == 0
 
 
 def macos_keychain_read() -> str:
@@ -163,19 +169,16 @@ def macos_keychain_read() -> str:
     pw_len = ctypes.c_uint32(0)
     pw_data = ctypes.c_void_p()
     item = ctypes.c_void_p()
-    status = int(
-        sec.SecKeychainFindGenericPassword(
-            None, len(_SERVICE_BYTES), _SERVICE_BYTES, len(_ACCOUNT_BYTES), _ACCOUNT_BYTES,
-            ctypes.byref(pw_len), ctypes.byref(pw_data), ctypes.byref(item),
-        )
-    )
     try:
-        return _decode_macos_secret(pw_data, pw_len) if status == 0 else ""
+        status = int(
+            sec.SecKeychainFindGenericPassword(
+                None, len(_SERVICE_BYTES), _SERVICE_BYTES, len(_ACCOUNT_BYTES), _ACCOUNT_BYTES,
+                ctypes.byref(pw_len), ctypes.byref(pw_data), ctypes.byref(item),
+            )
+        )
+        return _decode_macos_secret(status, pw_data, pw_len)
     finally:
-        if pw_data.value:
-            sec.SecKeychainItemFreeContent(None, pw_data)
-        if item.value:
-            cf.CFRelease(item)
+        _free_macos_resources(sec, cf, pw_data, item)
 
 
 def macos_keychain_write(secret: str) -> bool:
@@ -183,18 +186,11 @@ def macos_keychain_write(secret: str) -> bool:
     if apis is None:
         return False
     sec, cf = apis
-    raw = secret.encode("utf-8")
     status, item = _macos_find_item(sec)
     try:
-        if status == 0 and item.value:
-            return int(sec.SecKeychainItemModifyAttributesAndData(item, None, len(raw), raw)) == 0
-        rc = sec.SecKeychainAddGenericPassword(
-            None, len(_SERVICE_BYTES), _SERVICE_BYTES, len(_ACCOUNT_BYTES), _ACCOUNT_BYTES, len(raw), raw, None,
-        )
-        return int(rc) == 0
+        return _store_macos_item(sec, status, item, secret.encode("utf-8"))
     finally:
-        if item.value:
-            cf.CFRelease(item)
+        _free_macos_resources(sec, cf, ctypes.c_void_p(), item)
 
 
 def macos_keychain_delete() -> None:
@@ -207,8 +203,7 @@ def macos_keychain_delete() -> None:
         if status == 0 and item.value:
             sec.SecKeychainItemDelete(item)
     finally:
-        if item.value:
-            cf.CFRelease(item)
+        _free_macos_resources(sec, cf, ctypes.c_void_p(), item)
 
 
 def _bind_libsecret_api() -> ctypes.CDLL | None:
@@ -218,31 +213,7 @@ def _bind_libsecret_api() -> ctypes.CDLL | None:
     lib = _load_cdll(lib_name) if lib_name else None
     if lib is None:
         return None
-    lib.secret_get_schema.argtypes = [ctypes.c_int]
-    lib.secret_get_schema.restype = ctypes.c_void_p
-    lib.g_hash_table_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    lib.g_hash_table_new.restype = ctypes.c_void_p
-    lib.g_hash_table_insert.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    lib.g_hash_table_insert.restype = None
-    lib.g_hash_table_unref.argtypes = [ctypes.c_void_p]
-    lib.g_hash_table_unref.restype = None
-    lib.secret_password_lookupv_sync.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.secret_password_lookupv_sync.restype = ctypes.c_void_p
-    lib.secret_password_storev_sync.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.secret_password_storev_sync.restype = ctypes.c_int
-    lib.secret_password_clearv_sync.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.secret_password_clearv_sync.restype = ctypes.c_int
-    lib.secret_password_free.argtypes = [ctypes.c_void_p]
-    lib.secret_password_free.restype = None
-    lib.g_error_free.argtypes = [ctypes.c_void_p]
-    lib.g_error_free.restype = None
+    bind_ctypes_sigs(lib, _LIBSECRET_SPECS)
     return lib
 
 
@@ -266,10 +237,18 @@ def _open_libsecret_ctx() -> tuple[ctypes.CDLL, int, int, tuple[ctypes.Array[cty
     return lib, int(schema), int(attrs_raw), (k_server, v_server, k_user, v_user)
 
 
-def _cleanup_libsecret(lib: ctypes.CDLL, attrs: int, err: ctypes.c_void_p) -> None:
+def _cleanup_libsecret(lib: ctypes.CDLL, attrs: int, err: ctypes.c_void_p, ptr: int | None = None) -> None:
+    if ptr:
+        lib.secret_password_free(ptr)
     if err.value:
         lib.g_error_free(err)
     lib.g_hash_table_unref(attrs)
+
+
+def _decode_libsecret_ptr(ptr: int | None, err: ctypes.c_void_p) -> str:
+    if not ptr or err.value:
+        return ""
+    return ctypes.string_at(int(ptr)).decode("utf-8", errors="ignore").strip()
 
 
 def libsecret_read() -> str:
@@ -278,14 +257,12 @@ def libsecret_read() -> str:
         return ""
     lib, schema, attrs, _keep = ctx
     err = ctypes.c_void_p()
-    ptr = lib.secret_password_lookupv_sync(schema, attrs, None, ctypes.byref(err))
+    ptr: int | None = None
     try:
-        valid = bool(ptr) and not err.value
-        return ctypes.string_at(int(ptr)).decode("utf-8", errors="ignore").strip() if valid else ""
+        ptr = lib.secret_password_lookupv_sync(schema, attrs, None, ctypes.byref(err))
+        return _decode_libsecret_ptr(ptr, err)
     finally:
-        if ptr:
-            lib.secret_password_free(ptr)
-        _cleanup_libsecret(lib, attrs, err)
+        _cleanup_libsecret(lib, attrs, err, ptr)
 
 
 def libsecret_write(secret: str) -> bool:
@@ -294,12 +271,12 @@ def libsecret_write(secret: str) -> bool:
         return False
     lib, schema, attrs, _keep = ctx
     err = ctypes.c_void_p()
-    ok = int(
-        lib.secret_password_storev_sync(
-            schema, attrs, _LIBSECRET_DEFAULT_COLLECTION, _LABEL_BYTES, secret.encode("utf-8"), None, ctypes.byref(err),
-        )
-    )
     try:
+        ok = int(
+            lib.secret_password_storev_sync(
+                schema, attrs, _LIBSECRET_DEFAULT_COLLECTION, _LABEL_BYTES, secret.encode("utf-8"), None, ctypes.byref(err),
+            )
+        )
         return bool(ok) and not err.value
     finally:
         _cleanup_libsecret(lib, attrs, err)
