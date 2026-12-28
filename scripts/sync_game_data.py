@@ -32,7 +32,6 @@ _LOCK_POLL_INTERVAL_S = 0.02
 class SyncOptions:
     dry_run: bool = False
     allow_dirty: bool = False
-    update_reference: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,13 +342,10 @@ def _verify_only_data_changed(root: Path) -> None:
         raise RuntimeError(f"Unexpected non-data files modified: {bad}")
 
 
-def _run_post_sync_checks(root: Path, opts: SyncOptions, changed: list[str]) -> None:
+def _run_post_sync_checks(root: Path, opts: SyncOptions) -> None:
     if opts.dry_run:
         return
     _verify_only_data_changed(root)
-    if opts.update_reference and changed:
-        gen_script = root / "scripts" / "gen_reference.py"
-        subprocess.run([sys.executable, str(gen_script), "--root", str(root), "--write"], check=True)
 
 
 def sync_data(
@@ -367,7 +363,7 @@ def sync_data(
         try:
             candidates = _fetch_valid_candidates(root)
             changed, unchanged = _sync_candidates(root, candidates, dry_run=opts.dry_run)
-            _run_post_sync_checks(root, opts, changed)
+            _run_post_sync_checks(root, opts)
             return {
                 "dry_run": opts.dry_run,
                 "source_ref": source_ref,
@@ -387,13 +383,11 @@ def main() -> int:
     parser.add_argument("--source-ref", default="main")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-dirty", action="store_true")
-    parser.add_argument("--update-reference", action="store_true")
     args = parser.parse_args()
 
     opts = SyncOptions(
         dry_run=bool(args.dry_run),
         allow_dirty=bool(args.allow_dirty),
-        update_reference=bool(args.update_reference),
     )
     try:
         summary = sync_data(

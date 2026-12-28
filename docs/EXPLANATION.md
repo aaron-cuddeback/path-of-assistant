@@ -2,7 +2,7 @@
 
 This document explains how the hardened fork protects your computer while keeping Path of Exile 2 item comparisons, passive-tree lookups, overlay updates, and Windows packaging working.
 
-For the auto-generated file, table, hook, and domain inventory, see [REFERENCE.md](REFERENCE.md).
+For the auto-generated file, table, hook, and domain inventory, download the `reference-inventory` CI build artifact or generate it locally with `python scripts/gen_reference.py --write`.
 
 ## Four trust boundaries
 
@@ -46,7 +46,7 @@ The Path of Building 2 helper (`backend/app/pob_engine/worker.py`) now runs insi
 
 ## Continuous checks and manual data updates
 
-`scripts/fitness_checks.py` verifies ten architectural invariants in under 2 seconds on both Linux and Windows CI. `scripts/gen_reference.py --check --check-frontend-out` fails CI if `docs/REFERENCE.md` drifts or built frontend chunks regain online font or raw `EventSource` references. `scripts/check_diagnostic_ratchet.py` prevents new Python suppressions, `Any` escapes, or TypeScript unsafe casts.
+`scripts/fitness_checks.py` verifies architectural invariants in under 2 seconds on both Linux and Windows CI. `scripts/gen_reference.py --write --output dist/REFERENCE.md --check --check-frontend-out` generates the `reference-inventory` CI build artifact, validates `backend/data/*.json` syntax, forbids committing `docs/REFERENCE.md`, and fails CI if built frontend chunks regain online font or raw `EventSource` references. `scripts/check_diagnostic_ratchet.py` prevents new Python suppressions, `Any` escapes, or TypeScript unsafe casts.
 
 Application code is frozen against upstream feature changes. To pull newer Path of Exile 2 patch data, run `scripts/sync_game_data.py` locally or trigger the manual `sync-game-data.yml` workflow button in GitHub Actions. That workflow copies strictly validated `backend/data/*.json` files and opens a pull request on this fork for manual review.
 

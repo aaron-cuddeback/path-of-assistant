@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-DEFAULT_OUT = ROOT / "docs" / "REFERENCE.md"
+DEFAULT_OUT = ROOT / "dist" / "REFERENCE.md"
 
 NATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ctypes", re.compile(r"\bctypes\.(?:CDLL|WinDLL|windll|Structure|create_unicode_buffer)\b")),
@@ -36,9 +36,7 @@ _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "0.0.0.0"})
 
 
 def _is_top_level_data_json(rel: str) -> bool:
-    if not rel.startswith("backend/data/") or not rel.endswith(".json"):
-        return False
-    return "/" not in rel[len("backend/data/") :]
+    return rel.startswith("backend/data/") and rel.endswith(".json") and "/" not in rel[13:]
 
 
 def _add_untracked_data_files(root: Path, git_bin: str, base_files: set[str]) -> None:
@@ -113,11 +111,7 @@ def _build_data_table_row(rel: str, raw_orig: bytes) -> tuple[str, int, str, str
     return rel, len(raw), count_desc, sha
 
 
-def _collect_data_tables(
-    root: Path,
-    tracked: list[str],
-    raw_map: Mapping[str, bytes] | None = None,
-) -> list[tuple[str, int, str, str]]:
+def _collect_data_tables(root: Path, tracked: list[str], raw_map: Mapping[str, bytes] | None = None) -> list[tuple[str, int, str, str]]:
     targets = sorted(r for r in tracked if _is_top_level_data_json(r))
     source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     rows: list[tuple[str, int, str, str]] = []
@@ -137,11 +131,7 @@ def _native_hits_for_bytes(raw: bytes) -> list[str]:
     return [label for label, rx in NATIVE_PATTERNS if rx.search(text)]
 
 
-def _collect_native_hooks(
-    root: Path,
-    tracked: list[str],
-    raw_map: Mapping[str, bytes] | None = None,
-) -> list[tuple[str, list[str]]]:
+def _collect_native_hooks(root: Path, tracked: list[str], raw_map: Mapping[str, bytes] | None = None) -> list[tuple[str, list[str]]]:
     targets = [r for r in tracked if _is_backend_source(r)]
     source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     rows: list[tuple[str, list[str]]] = []
@@ -175,16 +165,7 @@ def _scan_text_domains(rel: str, text: str, by_domain: dict[str, set[str]]) -> N
                 by_domain.setdefault(host, set()).add(f"{rel}:{lineno}")
 
 
-def _format_domain_row(host: str, refs: set[str]) -> tuple[str, str, list[str]]:
-    kind = "active-api" if host in _ACTIVE_API_HOSTS else "link-or-metadata"
-    return host, kind, sorted(refs)[:4]
-
-
-def _collect_domains(
-    root: Path,
-    tracked: list[str],
-    raw_map: Mapping[str, bytes] | None = None,
-) -> list[tuple[str, str, list[str]]]:
+def _collect_domains(root: Path, tracked: list[str], raw_map: Mapping[str, bytes] | None = None) -> list[tuple[str, str, list[str]]]:
     targets = [r for r in tracked if _is_domain_source(r)]
     source_bytes = _load_bytes_map(root, targets) if raw_map is None else raw_map
     by_domain: dict[str, set[str]] = {}
@@ -192,7 +173,10 @@ def _collect_domains(
         raw = source_bytes.get(rel)
         if raw is not None:
             _scan_text_domains(rel, raw.decode("utf-8", errors="ignore"), by_domain)
-    return [_format_domain_row(host, by_domain[host]) for host in sorted(by_domain)]
+    return [
+        (host, "active-api" if host in _ACTIVE_API_HOSTS else "link-or-metadata", sorted(by_domain[host])[:4])
+        for host in sorted(by_domain)
+    ]
 
 
 def _string_sequence_from_assign(node: ast.Assign, target_name: str) -> list[str]:
@@ -245,13 +229,6 @@ def _frontend_inventory(root: Path) -> tuple[list[str], list[str], list[str]]:
     return fe_configs, fe_pages, fe_fonts
 
 
-def _count_area_groups(tracked: list[str]) -> Counter[str]:
-    groups: Counter[str] = Counter()
-    for rel in tracked:
-        groups[rel.split("/", 1)[0] if "/" in rel else "(root)"] += 1
-    return groups
-
-
 def _append_data_and_frontend_sections(
     lines: list[str],
     data_rows: list[tuple[str, int, str, str]],
@@ -291,19 +268,16 @@ def _append_security_sections(
     lines.append("")
 
 
-def _needs_ref_preload(rel: str) -> bool:
-    return _is_top_level_data_json(rel) or _is_backend_source(rel) or _is_domain_source(rel)
-
-
 def generate_markdown(root: Path) -> str:
     tracked = _tracked_files(root)
-    raw_map = _load_bytes_map(root, [r for r in tracked if _needs_ref_preload(r)])
-    groups = _count_area_groups(tracked)
+    preload = [r for r in tracked if _is_top_level_data_json(r) or _is_backend_source(r) or _is_domain_source(r)]
+    raw_map = _load_bytes_map(root, preload)
+    groups = Counter(rel.split("/", 1)[0] if "/" in rel else "(root)" for rel in tracked)
     lines: list[str] = [
         "# Path of Assistant Reference",
         "",
-        "Generated deterministically by `scripts/gen_reference.py`. Do not edit by hand.",
-        "Run `python scripts/gen_reference.py --check` to detect drift.",
+        "Generated deterministically by `scripts/gen_reference.py` as a build artifact. Do not commit to git.",
+        "Run `python scripts/gen_reference.py --write` to generate locally.",
         "",
         "## Tracked file counts",
         "",
@@ -337,20 +311,23 @@ def _check_out_asset_text(rel: str, text: str) -> str | None:
     return None
 
 
-def _is_out_asset_path(p: Path) -> bool:
-    return p.is_file() and p.suffix in (".js", ".css", ".html")
-
-
 def check_frontend_out(root: Path) -> str | None:
     out_dir = root / "frontend" / "out"
     if not out_dir.is_dir():
         return f"missing built frontend output directory: {out_dir}"
-    asset_paths = [p for p in sorted(out_dir.rglob("*")) if _is_out_asset_path(p)]
+    asset_paths = [p for p in sorted(out_dir.rglob("*")) if p.is_file() and p.suffix in (".js", ".css", ".html")]
     for rel, text in list(map(functools.partial(_read_out_asset, root), asset_paths)):
         err = _check_out_asset_text(rel, text)
         if err is not None:
             return err
     return None
+
+
+def _is_reference_tracked(root: Path) -> bool:
+    git_bin = shutil.which("git")
+    if not git_bin or not (root / ".git").exists():
+        return False
+    return subprocess.run([git_bin, "-C", str(root), "ls-files", "--error-unmatch", "docs/REFERENCE.md"], capture_output=True, text=True, check=False).returncode == 0
 
 
 def _check_drift(out_path: Path, generated: str, target_root: Path) -> int:
@@ -359,17 +336,24 @@ def _check_drift(out_path: Path, generated: str, target_root: Path) -> int:
         return 1
     existing = out_path.read_text(encoding="utf-8")
     if existing != generated:
-        diff = "".join(
-            difflib.unified_diff(
-                existing.splitlines(keepends=True),
-                generated.splitlines(keepends=True),
-                fromfile=str(out_path),
-                tofile="generated",
-            )
-        )
-        print("DRIFT detected in docs/REFERENCE.md:\n" + diff, file=sys.stderr)
+        diff = "".join(difflib.unified_diff(existing.splitlines(keepends=True), generated.splitlines(keepends=True), fromfile=str(out_path), tofile="generated"))
+        print(f"DRIFT detected in {out_path.name}:\n" + diff, file=sys.stderr)
         return 1
-    print(f"REFERENCE_OK {out_path.relative_to(target_root).as_posix()}")
+    shown = out_path.relative_to(target_root).as_posix() if out_path.is_relative_to(target_root) else str(out_path)
+    print(f"REFERENCE_OK {shown}")
+    return 0
+
+
+def _run_check(out_path: Path, generated: str, target_root: Path, *, check_drift: bool) -> int:
+    if _is_reference_tracked(target_root):
+        print("FORBIDDEN_TRACKED: docs/REFERENCE.md must not be committed (git rm docs/REFERENCE.md; CI publishes dist/REFERENCE.md)", file=sys.stderr)
+        return 1
+    if "| invalid-json |" in generated:
+        print("INVALID_DATA_JSON: one or more backend/data/*.json files failed JSON parsing", file=sys.stderr)
+        return 1
+    if check_drift:
+        return _check_drift(out_path, generated, target_root)
+    print("REFERENCE_OK")
     return 0
 
 
@@ -395,14 +379,14 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     args = _parse_args()
     target_root = args.root.resolve()
-    out_path = args.output.resolve() if args.output else (target_root / "docs" / "REFERENCE.md")
+    out_path = args.output.resolve() if args.output else (target_root / "dist" / "REFERENCE.md")
     generated = generate_markdown(target_root)
 
     if args.write:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(generated, encoding="utf-8", newline="\n")
         print(f"WROTE {out_path}")
-    if args.check and _check_drift(out_path, generated, target_root) != 0:
+    if args.check and _run_check(out_path, generated, target_root, check_drift=any((args.output is not None, args.write))) != 0:
         return 1
     if args.check_frontend_out and _run_frontend_out_check(target_root) != 0:
         return 1

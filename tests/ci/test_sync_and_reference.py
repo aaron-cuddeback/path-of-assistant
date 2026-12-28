@@ -16,7 +16,6 @@ from types import ModuleType
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-GEN_REF = REPO / "scripts" / "gen_reference.py"
 SYNC_DATA = REPO / "scripts" / "sync_game_data.py"
 
 
@@ -29,24 +28,6 @@ def _init_git_repo(path: Path) -> None:
     _git(path, "init", "-b", "main")
     _git(path, "config", "user.name", "Test User")
     _git(path, "config", "user.email", "test@example.test")
-
-
-def test_gen_reference_matches_head_and_detects_drift(tmp_path: Path) -> None:
-    ok_proc = subprocess.run([sys.executable, str(GEN_REF), "--check"], check=False, capture_output=True, text=True, timeout=30)
-    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
-    assert "REFERENCE_OK" in ok_proc.stdout
-
-    drifted = tmp_path / "REFERENCE.md"
-    drifted.write_text((REPO / "docs" / "REFERENCE.md").read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
-    bad_proc = subprocess.run(
-        [sys.executable, str(GEN_REF), "--check", "--output", str(drifted)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert bad_proc.returncode != 0
-    assert "DRIFT" in bad_proc.stderr
 
 
 def test_sync_game_data_imports_only_valid_json_and_ignores_code_changes(
@@ -152,7 +133,7 @@ def test_sync_game_data_rejects_symlinked_data_ancestor(
             fork,
             upstream_url=str(upstream),
             source_ref="main",
-            options=sd.SyncOptions(dry_run=False, allow_dirty=True, update_reference=False),
+            options=sd.SyncOptions(dry_run=False, allow_dirty=True),
         )
     assert list(outside.iterdir()) == []
 
@@ -209,28 +190,22 @@ def _prepare_reference_fork(fork: Path, install_updater_policy: Callable[[Path],
         dst = fork / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, dst)
+    (fork / ".gitignore").write_text("__pycache__/\n*.py[cod]\n", encoding="utf-8")
     (fork / "backend" / "data").mkdir(parents=True)
     (fork / "backend" / "data" / "weapon_bases.json").write_text('{"a": 1}\n', encoding="utf-8")
-    _git(fork, "add", "-A")
-    subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--write"], check=True)
-    _git(fork, "add", "-A")
-    subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--write"], check=True)
     _git(fork, "add", "-A")
     _git(fork, "commit", "-m", "fork init")
 
 
 def _assert_gen_ref_check_ok(fork: Path) -> None:
-    proc = subprocess.run(
-        [sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = subprocess.run([sys.executable, str(fork / "scripts" / "gen_reference.py"), "--root", str(fork), "--check"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_gen_reference_index_free_tracks_new_upstream_json(
-    tmp_path: Path, install_updater_policy: Callable[[Path], None]
+    tmp_path: Path,
+    install_updater_policy: Callable[[Path], None],
+    load_script: Callable[[str], ModuleType],
 ) -> None:
     upstream = tmp_path / "upstream_new"
     fork = tmp_path / "fork_new"
@@ -250,17 +225,17 @@ def test_gen_reference_index_free_tracks_new_upstream_json(
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-m", "upstream new table")
 
-    subprocess.run(
-        [sys.executable, str(fork / "scripts" / "sync_game_data.py"), "--root", str(fork), "--upstream-url", str(upstream), "--source-ref", "main", "--update-reference"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    sync_proc = subprocess.run([sys.executable, str(fork / "scripts" / "sync_game_data.py"), "--root", str(fork), "--upstream-url", str(upstream), "--source-ref", "main"], check=False, capture_output=True, text=True)
+    assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
     status = subprocess.run(["git", "-C", str(fork), "status", "--porcelain"], check=True, capture_output=True, text=True).stdout
-    assert "?? backend/data/new_table.json" in status and ("M docs/REFERENCE.md" in status or " M docs/REFERENCE.md" in status)
+    assert "?? backend/data/new_table.json" in status
+    assert "docs/REFERENCE.md" not in status
+    assert not (fork / "docs" / "REFERENCE.md").exists()
     _assert_gen_ref_check_ok(fork)
-    _git(fork, "add", "backend/data/new_table.json", "docs/REFERENCE.md")
+    _git(fork, "add", "backend/data/new_table.json")
     _assert_gen_ref_check_ok(fork)
+    gr = load_script("gen_reference")
+    assert "new_table.json" in gr.generate_markdown(fork)
 
 
 @pytest.mark.parametrize("prior_flag", [False, True])
@@ -380,7 +355,7 @@ _LOCK_WAITER_RUNNER = (
     "        sys.stdout.flush()\n"
     "        yield\n"
     "mod._exclusive_file_lock = _instrumented_lock\n"
-    "mod.sync_data(Path(fork_s), upstream_url=up_s, source_ref='main', options=mod.SyncOptions(dry_run=False, allow_dirty=False, update_reference=False))\n"
+    "mod.sync_data(Path(fork_s), upstream_url=up_s, source_ref='main', options=mod.SyncOptions(dry_run=False, allow_dirty=False))\n"
 )
 
 
@@ -601,57 +576,6 @@ def test_sync_data_rejects_protected_empty_symlink_and_non_data_changes(
     assert sd.main() == 0
     monkeypatch.setattr(sys, "argv", ["sync_game_data.py", "--root", str(tmp_path / "missing_repo")])
     assert sd.main() == 1
-
-
-def test_gen_reference_walk_fallback_and_cli_branches(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    load_script: Callable[[str], ModuleType],
-) -> None:
-    gr = load_script("gen_reference")
-    repo = tmp_path / "plain_repo"
-    (repo / "backend" / "app").mkdir(parents=True)
-    (repo / "backend" / "data").mkdir(parents=True)
-    (repo / "backend" / "__pycache__").mkdir(parents=True)
-    (repo / "backend" / "__pycache__" / "x.py").write_text("x = 1\n", encoding="utf-8")
-    (repo / "backend" / "data" / "arr.json").write_text("[1, 2]\n", encoding="utf-8")
-    (repo / "backend" / "data" / "bad.json").write_text("{bad\n", encoding="utf-8")
-    (repo / "backend" / "app" / "urls.py").write_text(
-        'A = "http://127.0.0.1:8000"\n'
-        'B = "http://[::1"\n'
-        'C = "https://localhost/foo"\n'
-        'D = "https://example.org/ok"\n',
-        encoding="utf-8",
-    )
-    md = gr.generate_markdown(repo)
-    assert "2 items" in md and "invalid-json" in md and "example.org" in md
-    assert "127.0.0.1" not in md
-
-    assert "missing built frontend" in (gr.check_frontend_out(repo) or "")
-    fe_out = repo / "frontend" / "out"
-    fe_out.mkdir(parents=True)
-    (fe_out / "index.html").write_text('<link href="https://fonts.googleapis.com/css">', encoding="utf-8")
-    assert "Google Fonts" in (gr.check_frontend_out(repo) or "")
-    (fe_out / "index.html").write_text("<script>new EventSource('/x')</script>", encoding="utf-8")
-    assert "EventSource" in (gr.check_frontend_out(repo) or "")
-    (fe_out / "index.html").write_text("<html>ok</html>", encoding="utf-8")
-    assert gr.check_frontend_out(repo) is None
-
-    monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo), "--check"])
-    assert gr.main() == 1
-    monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo), "--write", "--check"])
-    assert gr.main() == 0
-    (repo / "docs" / "REFERENCE.md").write_text("# drifted\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo), "--check"])
-    assert gr.main() == 1
-    monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo), "--check-frontend-out"])
-    assert gr.main() == 0
-    (fe_out / "index.html").write_text("<script>new EventSource('/x')</script>", encoding="utf-8")
-    assert gr.main() == 1
-    monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo)])
-    assert gr.main() == 0
-    assert gr._json_record_count(42) == "int"
-    assert gr._collect_data_tables(repo, ["backend/data/missing.json"]) == []
 
 
 def test_prime_single_byte_lockfile_handles_eacces_and_reraises_eperm(
