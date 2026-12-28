@@ -23,6 +23,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = _SCRIPT_DIR.parent
 _EscapeCollector = Callable[..., Counter[str]]
 _F13Checker = Callable[[object, Path, dict[tuple[str, str], ast.Module]], str | None]
+_F14Checker = Callable[[object, Path], str | None]
 __all__ = ["RULES", "RepoSnapshot", "_count_exec_call_sites", "main"]
 
 
@@ -31,6 +32,10 @@ def _is_escape_collector(obj: object) -> TypeGuard[_EscapeCollector]:
 
 
 def _is_f13_checker(obj: object) -> TypeGuard[_F13Checker]:
+    return callable(obj)
+
+
+def _is_f14_checker(obj: object) -> TypeGuard[_F14Checker]:
     return callable(obj)
 
 
@@ -65,8 +70,17 @@ def _load_check_f13() -> _F13Checker:
     return fn
 
 
+def _load_check_f14() -> _F14Checker:
+    mod = _load_sibling_mod("_fitness_file_size.py", "_poa_fitness_file_size")
+    fn: object = getattr(mod, "check_f14", None)
+    if not _is_f14_checker(fn):
+        raise RuntimeError("Missing callable check_f14 in _fitness_file_size.py")
+    return fn
+
+
 collect_escapes = _load_collect_escapes()
 _check_f13 = _load_check_f13()
+_check_f14 = _load_check_f14()
 
 TCB_PYTHON_FILES: tuple[str, ...] = (
     "backend/app/ai/__init__.py",
@@ -2841,6 +2855,10 @@ def _check_f13_code_shape_and_signature_ceilings(root: Path) -> str | None:
     return _check_f13(_get_snapshot(root), root.resolve(), _AST_CACHE)
 
 
+def _check_f14_file_line_ratchet(root: Path) -> str | None:
+    return _check_f14(_get_snapshot(root), root.resolve())
+
+
 RULES = (
     ("F01_routes_auth", _check_f01_routes_auth),
     ("F02_cors_strict", _check_f02_cors_strict),
@@ -2855,6 +2873,7 @@ RULES = (
     ("F11_ci_no_exit_masking", _check_f11_ci_no_exit_masking),
     ("F12_no_unreferenced_ai_security_exports", _check_f12_no_unreferenced_ai_security_exports),
     ("F13_code_shape_and_signature_ceilings", _check_f13_code_shape_and_signature_ceilings),
+    ("F14_file_line_ratchet", _check_f14_file_line_ratchet),
 )
 
 

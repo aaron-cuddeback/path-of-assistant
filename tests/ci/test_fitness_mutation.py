@@ -42,7 +42,7 @@ def _copy_repo_light(dst: Path) -> None:
 def test_fitness_checks_pass_under_two_seconds_on_head():
     rc, out, elapsed = _run_fitness(REPO)
     assert rc == 0, out
-    assert "FITNESS_PASSED rules=13" in out
+    assert "FITNESS_PASSED rules=14" in out
     assert elapsed < 2.0, f"fitness_checks.py exceeded 2.0s budget: {elapsed:.3f}s"
 
 

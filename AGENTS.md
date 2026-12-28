@@ -19,6 +19,10 @@ This fork (`aaron-cuddeback/path-of-assistant`) keeps every enforceable rule in 
 | Monotonic diagnostic and escape-hatch debt ratchet | `scripts/check_diagnostic_ratchet.py --check`; `policy/diagnostic-baseline.json`; `scripts/fitness_checks.py` (`F10`) | 2 CI |
 | No unreferenced public exports in `app.ai` or `app.security` | `scripts/fitness_checks.py` (`F12_no_unreferenced_ai_security_exports`); `tests/ci/test_fitness_mutation.py` | 2 CI |
 | Function CCN (`<= 8`), nesting (`<= 3`), code-line (`<= 59`), and positional scalar parameter (`<= 4`) ceilings | `scripts/fitness_checks.py` (`F13_code_shape_and_signature_ceilings`); `tests/ci/test_fitness_mutation.py` | 2 CI |
+| Frontend TypeScript AST shape ceilings and mutation gate | `frontend/package.json` (`npm run check:shape`, `npm run test:mutate`); `frontend/scripts/check-ts-shape.mjs`; `tests/ci/test_ts_shape_mutation.py` | 2 CI |
+| Protected path ownership and zero-PII public cloud-swarm policy | `.github/CODEOWNERS`; `.agystack-cloud-policy.json`; `installer/build_release.py` (`EXCLUDED_EXACT`) | 1 Architecture + 2 Policy |
+| Cross-module positional call-contract and export integrity under `backend/app` | `scripts/check_call_contracts.py`; `scripts/_fitness_shape.py` (`F13` bare-`*` warning); `tests/ci/test_call_contracts.py`; `.github/workflows/ci.yml` | 2 CI |
+| Monotonic Python file-line ratchet (`<= 400` lines on new files, legacy files frozen at baseline) | `scripts/fitness_checks.py` (`F14_file_line_ratchet`); `scripts/_fitness_file_size.py`; `policy/file-size-baseline.json`; `tests/ci/test_file_size_ratchet.py` | 2 CI |
 | Never open pull requests on upstream `ariftahab/path-of-assistant` | Operator review (external forge policy) | 4 Prose |
 | Keep `backend/data/*.json` unchanged outside explicit manual game-data syncs | Operator review and `git diff upstream-base -- backend/data/` | 4 Prose |
 | Land pull requests manually with zero auto-merge or unapproved releases | Operator authority (single-maintainer branch protection on `main`) | 4 Prose |
