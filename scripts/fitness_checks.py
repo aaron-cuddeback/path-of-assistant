@@ -74,9 +74,11 @@ TCB_PYTHON_FILES: tuple[str, ...] = (
     "backend/app/pob_engine/__init__.py",
     "backend/app/pob_engine/worker.py",
     "backend/app/security/__init__.py",
+    "backend/app/security/_os_keyrings.py",
     "backend/app/security/env_scrub.py",
     "backend/app/security/http_guard.py",
     "backend/app/security/pob_sandbox.py",
+    "backend/app/security/secret_store.py",
     "backend/app/security/updater_guard.py",
     "installer/build_release.py",
     "scripts/fitness_checks.py",
@@ -930,6 +932,8 @@ def _check_f05_frontend_sse_and_fonts(root: Path) -> str | None:
             return f"raw EventSource found in {rel}"
         if "next/font/google" in src:
             return f"online next/font/google import found in {rel}"
+        if "sendBeacon(" in src:
+            return f"unauthenticated sendBeacon call found in {rel}"
     return None
 
 
@@ -1012,7 +1016,11 @@ _F08_MUST_EXCLUDE = (
     "CLAUDE.md",
     "AGENTS.md",
     "backend/data/server_token",
+    "backend/data/.server_token.123.tmp",
     "backend/data/app_settings.json",
+    "backend/data/.app_settings.json.123.tmp",
+    "backend/data/gemini_key",
+    "backend/data/.gemini_key.123.tmp",
     "backend/.env",
     "tests/security/test_exploits.py",
     "backend/tests/test_pob_sandbox.py",

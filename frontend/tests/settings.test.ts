@@ -188,8 +188,11 @@ test("registerAutoUpdateOnClose prunes 60s stale tabs, uses 20s heartbeat, and n
   t.mock.timers.tick(60_000);
   env.emit("pagehide");
   env.emit("beforeunload");
-  assert.deepStrictEqual(beacons, ["/api/update/on-close"]);
-  assert.strictEqual(env.calls.length, 0);
+  assert.deepStrictEqual(beacons, []);
+  assert.strictEqual(env.calls.length, 1);
+  assert.strictEqual(env.calls[0].url, "/api/update/on-close");
+  assert.strictEqual(env.calls[0].init?.method, "POST");
+  assert.strictEqual(env.calls[0].init?.keepalive, true);
   stop1();
   assert.strictEqual(env.clearedCount(), 1);
 });

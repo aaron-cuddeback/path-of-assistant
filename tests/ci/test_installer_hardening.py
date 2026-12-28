@@ -174,3 +174,15 @@ def test_f08_installer_helpers_in_process() -> None:
     assert "Antigravity sign-in" in (fc._check_f08_installer_file("installer/PathOfAssistant.iss", "Antigravity sign-in") or "")
     snap = fc._get_snapshot(REPO)
     assert fc._check_f08_setup_scripts(snap) is None
+
+
+def test_f05_rejects_send_beacon(tmp_path: Path) -> None:
+    if str(REPO / "scripts") not in sys.path:
+        sys.path.insert(0, str(REPO / "scripts"))
+    import fitness_checks as fc
+
+    fe_src = tmp_path / "frontend" / "src"
+    fe_src.mkdir(parents=True)
+    (fe_src / "beacon.ts").write_text("navigator.sendBeacon('/api/update/on-close');\n", encoding="utf-8")
+    err = fc._check_f05_frontend_sse_and_fonts(tmp_path)
+    assert err is not None and "sendBeacon" in err

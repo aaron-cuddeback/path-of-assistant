@@ -7,8 +7,6 @@ them (``scripts/poe2_tool.py``, ``mcp_server.py``) run as separate processes.
 from __future__ import annotations
 
 import json
-import logging
-import os
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -17,14 +15,13 @@ from pydantic import BaseModel, TypeAdapter, field_validator
 
 from app.ai.mcp_chat import (
     ALLOWED_GEMINI_MODEL_IDS,
-    GEMINI_API_KEY_SETTING,
     gemini_key_source,
     resolve_gemini_api_key,
 )
 from app.config import CliProvider, get_settings
+from app.security.secret_store import save_gemini_api_key, write_owner_only_bytes
 from app.tools import trade_price
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 _DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
@@ -56,26 +53,14 @@ def _read(path: Path) -> dict[str, object]:
 
 
 def save_setting(key: str, value: object, path: Path | None = None) -> None:
-    """Merge one value into the settings file (atomic replace, 0600 perms on POSIX)."""
+    """Merge one value into the settings file (atomic replace, owner-only permissions)."""
     target = path or trade_price.SETTINGS_FILE
     data = _read(target)
     if value is None:
         data.pop(key, None)
     else:
         data[key] = value
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    encoded = json.dumps(data, indent=2).encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(str(tmp), 0o600)
-    except OSError as exc:
-        logger.debug("chmod 0600 skipped on %s: %s", tmp, exc)
-    os.replace(str(tmp), str(target))
+    write_owner_only_bytes(target, json.dumps(data, indent=2).encode("utf-8"))
 
 
 def _saved_models(saved: dict[str, object]) -> dict[str, str]:
@@ -189,6 +174,13 @@ def _update_cli_model_setting(choice: CliModelChoice | None) -> None:
         apply_saved_cli_choices()
 
 
+def _save_gemini_key_or_raise(api_key: str) -> None:
+    try:
+        save_gemini_api_key(api_key, trade_price.SETTINGS_FILE)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save the setting: {exc}") from exc
+
+
 @router.get("/api/settings")
 async def get_settings_endpoint() -> dict[str, object]:
     return current_settings()
@@ -202,6 +194,6 @@ async def update_settings_endpoint(patch: SettingsPatch) -> dict[str, object]:
     if patch.ui_language is not None:
         _save_or_raise(UI_LANGUAGE_KEY, patch.ui_language)
     if patch.gemini_api_key is not None:
-        _save_or_raise(GEMINI_API_KEY_SETTING, patch.gemini_api_key.strip() or None)
+        _save_gemini_key_or_raise(patch.gemini_api_key)
     _update_cli_model_setting(patch.cli_model)
     return current_settings()

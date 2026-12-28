@@ -281,12 +281,20 @@ def _build_worker_args(install_resolved: Path, lib_resolved: str | None, user_di
     return worker_args
 
 
+def _worker_python_executable() -> str:
+    if sys.platform == "win32":
+        base_exe: object = getattr(sys, "_base_executable", "")
+        if isinstance(base_exe, str) and base_exe and Path(base_exe).is_file():
+            return base_exe
+    return sys.executable
+
+
 def _spawn_worker(install: Path, user_dir: Path) -> subprocess.Popen[str]:
     install_resolved = install.resolve()
     lib_path = find_luajit_library(install_resolved)
     lib_resolved = str(Path(lib_path).resolve()) if lib_path else None
     worker_args = _build_worker_args(install_resolved, lib_resolved, user_dir)
-    spec = sandbox_spawn_spec(sys.executable, worker_args)
+    spec = sandbox_spawn_spec(_worker_python_executable(), worker_args)
     return subprocess.Popen(
         spec.cmd,
         cwd=str(BACKEND_DIR),

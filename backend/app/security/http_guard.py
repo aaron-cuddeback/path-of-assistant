@@ -14,6 +14,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.security.secret_store import write_owner_only_bytes
+
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -50,21 +52,12 @@ def get_server_token() -> str:
 
 
 def write_server_token() -> str:
-    """Persist the server bearer token atomically with 0600 permissions."""
-    tok = get_server_token()
-    tf = token_file_path()
-    tf.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tf.with_name(f".{tf.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, tok.encode("ascii"))
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(str(tmp), 0o600)
-    except OSError as exc:
-        logger.debug("chmod 0600 skipped on %s: %s", tmp, exc)
-    os.replace(str(tmp), str(tf))
+    """Generate (unless overridden by env) and persist the launch token atomically with owner-only permissions."""
+    global _cached_token
+    env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
+    tok = env_tok or secrets.token_hex(32)
+    _cached_token = tok
+    write_owner_only_bytes(token_file_path(), tok.encode("ascii"))
     return tok
 
 

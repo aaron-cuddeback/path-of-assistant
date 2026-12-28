@@ -610,6 +610,25 @@ def test_token_lifecycle_and_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert verify_token_header(f"  {TEST_TOKEN}  ") is True
 
 
+def test_write_server_token_rotates_stale_file_after_crash(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tf = tmp_path / "server_token"
+    stale = "a" * 64
+    tf.write_text(stale, encoding="utf-8")
+    monkeypatch.setenv("POA_TOKEN_FILE", str(tf))
+    monkeypatch.delenv("POA_SERVER_TOKEN", raising=False)
+    monkeypatch.setattr(http_guard, "_cached_token", None)
+
+    rotated = write_server_token()
+    assert len(rotated) == 64
+    assert rotated != stale
+    assert tf.read_text(encoding="utf-8") == rotated
+    assert http_guard._cached_token == rotated
+
+    monkeypatch.setenv("POA_SERVER_TOKEN", TEST_TOKEN)
+    assert write_server_token() == TEST_TOKEN
+    assert tf.read_text(encoding="utf-8") == TEST_TOKEN
+
+
 def test_require_auth_and_install_middleware_exact_origins_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("POA_ALLOW_TESTCLIENT", "1")
     app = FastAPI()
