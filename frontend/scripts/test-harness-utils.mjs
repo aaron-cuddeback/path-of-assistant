@@ -39,6 +39,7 @@ export function buildNodePathEnv(frontendDir) {
   return {
     ...process.env,
     NODE_PATH: current ? `${nodeModules}${path.delimiter}${current}` : nodeModules,
+    POA_FRONTEND_DIR: frontendDir,
   };
 }
 

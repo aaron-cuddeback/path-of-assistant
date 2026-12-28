@@ -716,7 +716,6 @@ const ChatInterfaceComposer = React.memo(
         if (isStreaming) return;
         const trimmed = resolveSendText(input, attachedElements, attachedImages);
         if (trimmed === null) return;
-        setInput("");
         onSend(trimmed);
       }, [attachedElements, attachedImages, input, isStreaming, onSend]);
 

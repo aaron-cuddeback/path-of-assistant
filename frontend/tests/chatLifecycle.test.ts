@@ -20,6 +20,14 @@ import {
 } from "../src/lib/chatWorkbenchReducer";
 import { LANG_ORDER, MESSAGES } from "../src/lib/messages";
 import { registerAutoUpdateOnClose } from "../src/lib/settings";
+import {
+  createFakeFileReaderController,
+  createRepoLoader,
+  findTextareaNode,
+  installRealDomEnv,
+  makeDefaultTranslateMock,
+  readReactProps,
+} from "./_realChatHarness";
 
 type KeyDownListener = (event: FakeKeyEvent) => void;
 
@@ -885,91 +893,372 @@ interface RenderCounts {
   modals: number;
 }
 
-interface ProbeComposerHandle {
-  typeChar: (ch: string) => void;
+interface RealTreeHooksApi {
+  usePassiveTreeFocus: (opts: Record<string, unknown>) => {
+    passivePlan: PassivePlan | null;
+    dismissPassivePlan: () => void;
+    passiveRespec: { run: () => Promise<void> };
+    markPlanOnTree: (plan: PassivePlan) => void;
+    pinnedPassive: unknown;
+    handleClearPassiveHighlight: () => void;
+    activeVariant: unknown;
+    planIsStale: boolean;
+    treeKey: string;
+    treeClass: string;
+    treeAscendancy: string;
+    selectedPassiveIds: number[];
+    treeLayout: unknown;
+    activePassiveHighlight: unknown;
+    handleHoverPassiveNode: () => void;
+    handleClickPassiveNode: () => void;
+  };
+  useChatModalControls: () => Record<string, unknown>;
+  useDismissalLayer: (opts: Record<string, unknown>) => void;
 }
 
-function mountRenderIsolationProbe(t: test.TestContext) {
-  const counts: RenderCounts = { root: 0, sidebar: 0, workspace: 0, messages: 0, composer: 0, modals: 0 };
-  let composerRef: React.RefObject<ProbeComposerHandle | null> | null = null;
-  let streamToken: (text: string) => void = () => {};
-
-  const Sidebar = React.memo(function Sidebar(_props: { onAction: () => void }) {
-    counts.sidebar += 1;
-    return null;
-  });
-  const Workspace = React.memo(function Workspace(_props: { respec: { plan: null }; onAction: () => void }) {
-    counts.workspace += 1;
-    return null;
-  });
-  const Messages = React.memo(function Messages(_props: { count: number }) {
-    counts.messages += 1;
-    return null;
-  });
-  const Modals = React.memo(function Modals(_props: { onClose: () => void }) {
-    counts.modals += 1;
-    return null;
-  });
-  const Composer = React.memo(
-    React.forwardRef<ProbeComposerHandle, { onSend: (text: string) => void }>(
-      function Composer(_props, ref) {
-        counts.composer += 1;
-        const [, setInput] = React.useState("");
-        React.useImperativeHandle(ref, () => ({ typeChar: (ch: string) => setInput((p) => p + ch) }), []);
-        return null;
-      }
-    )
-  );
-
-  function Shell() {
-    counts.root += 1;
-    const [state, dispatch] = React.useReducer(chatWorkbenchReducer, INITIAL_CHAT_WORKBENCH_STATE);
-    const ref = React.useRef<ProbeComposerHandle | null>(null);
-    const latestRef = React.useRef(state);
-    latestRef.current = state;
-    const handlers = React.useMemo(
-      () => ({
-        onAction: () => void latestRef.current.activeSessionId,
-        onSend: (text: string) =>
-          dispatch({
-            type: "stream_started",
-            userMsg: { id: "u1", role: "user", content: text },
-            assistantPlaceholder: { id: "a1", role: "assistant", content: "", isStreaming: true },
-          }),
-        onClose: () => {},
-      }),
-      []
-    );
-    const respec = React.useMemo(() => ({ plan: null }), []);
-    composerRef = ref;
-    streamToken = (text: string) =>
-      dispatch({ type: "stream_event", assistantId: "a1", event: { type: "token", text } });
-    return React.createElement(
-      React.Fragment,
-      null,
-      React.createElement(Sidebar, { onAction: handlers.onAction }),
-      React.createElement(Workspace, { respec, onAction: handlers.onAction }),
-      React.createElement(Messages, { count: state.messages.reduce((n, m) => n + m.content.length, 0) }),
-      React.createElement(Composer, { ref, onSend: handlers.onSend }),
-      React.createElement(Modals, { onClose: handlers.onClose })
-    );
-  }
-
-  mountComponent(t, Shell, {});
-  return {
-    counts,
-    typeChar: (ch: string) => React.act(() => composerRef?.current?.typeChar(ch)),
-    emitToken: (text: string) => React.act(() => streamToken(text)),
+interface RealChatHooksApi {
+  useWorkbenchLayout: () => Record<string, unknown>;
+  useComposerAttachments: (opts: Record<string, unknown>) => {
+    attachedElements: unknown[];
+    attachedImages: string[];
+    imageNotice: string | null;
+    lightboxImage: string | null;
+    isDragOver: boolean;
+    attachImageFiles: (files: Array<{ name: string; type: string }>) => void;
+    clearAttachments: () => void;
+    clearAttachedElements: () => void;
+    setLightboxImage: (img: string | null) => void;
+    attachElement: () => void;
+    removePastedElement: () => void;
+    removeBuildElement: () => void;
+    removeImage: (idx: number) => void;
+    dismissImageNotice: () => void;
+    attachPastedItemText: () => void;
+  };
+  useChatSessionController: (opts: Record<string, unknown>) => {
+    state: typeof INITIAL_CHAT_WORKBENCH_STATE;
+    dispatch: React.Dispatch<Record<string, unknown>>;
+    envGroups: unknown[];
+    activeSessionIdRef: React.RefObject<string | null>;
+    followChatRef: React.RefObject<boolean>;
+    stepVisibleCount: (n: number) => void;
+    sendMessage: (text?: string) => Promise<void>;
+    handleStop: () => void;
+    handleUndoLocalChanges: () => Promise<void>;
+    handleNewSessionInEnv: () => Promise<void>;
+    loadSession: (sid: string) => Promise<void>;
+    handleDeleteSession: () => Promise<void>;
+    setMobaUrl: () => void;
+    handleLoadMobalytics: () => Promise<void>;
+    handleSyncLocalPoB: () => Promise<void>;
+    handleLaunchOverlay: () => Promise<void>;
+    setActiveVariantIdx: () => void;
+    handleItemEquipped: () => void;
+    handleAskAboutItem: () => Promise<void>;
+    handleSaveMemory: () => Promise<void>;
+  };
+  useChatScroll: (opts: Record<string, unknown>) => { visibleMessages: unknown[] };
+  useOverlayAndUpdateSync: (opts: Record<string, unknown>) => {
+    clientLog: Record<string, unknown> | null;
+    updateBadge: string | null;
   };
 }
 
-test("CD-2 render isolation: typing 5 chars triggers 0 renders on root, sidebar, workspace, messages, and modals", (t) => {
-  const probe = mountRenderIsolationProbe(t);
+interface RealComposerHandle {
+  focus: () => void;
+  insertText: (raw: string) => void;
+  clearInput: () => void;
+}
+
+interface RealActionsApi {
+  sendMessageAction: (
+    deps: Record<string, unknown>,
+    textOverride?: string
+  ) => Promise<void>;
+}
+
+const EMPTY_BUILD_ID_A = "a".repeat(40);
+const EMPTY_BUILD_ID_B = "b".repeat(40);
+const EMPTY_BUILD_ID_C = "c".repeat(40);
+
+function makeDefaultMocks(apiOverrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    "@/lib/api": {
+      listSessions: async () => [],
+      getSession: async () => ({}),
+      createSession: async () => ({
+        id: "s-new",
+        title: "New",
+        messages: [],
+        env_key: "general",
+        env_title: "General",
+      }),
+      deleteSession: async () => {},
+      updateSession: async () => ({}),
+      getOverlayState: async () => ({ client_log: null }),
+      getOverlayEventsUrl: () => "/api/overlay/events",
+      streamChat: async () => {},
+      stopChatTurn: async () => {},
+      parseMobalyticsBuild: async () => ({ title: "B", variants: [] }),
+      importPoB2Build: async () => ({ title: "B", variants: [] }),
+      syncLocalPoB2Build: async () => ({}),
+      undoOverlayLocalChanges: async () => ({}),
+      launchInGameOverlay: async () => ({}),
+      parsePoE2Items: async () => [],
+      askAboutComparison: () => ({ prompt: "", element: {} }),
+      findPassivePlan: async () => ({ ok: false, error: "no_build", message: "" }),
+      localizeGameText: async () => ({ names: {}, stats: {} }),
+      ...apiOverrides,
+    },
+    "@/lib/settings": {
+      checkForUpdates: async () => ({ state: "up_to_date" }),
+      registerAutoUpdateOnClose: () => () => {},
+    },
+    "@/lib/sse": { connectOverlayEvents: () => ({ close() {} }) },
+    "@/lib/passiveTreeLookup": {
+      getCachedPassiveTreeLayout: () => null,
+      loadPassiveTreeLayout: async () => null,
+      buildPassiveNodeLookup: () => null,
+      computeDistancesFromAllocated: () => undefined,
+    },
+    "@/lib/translate": makeDefaultTranslateMock(),
+    "./MobalyticsPanel": { DRAG_MIME: "application/x-poa" },
+    "./ItemPasteModal": { __esModule: true, default: () => null },
+  };
+}
+
+function getTreeHooks(apiOverrides: Record<string, unknown> = {}): RealTreeHooksApi {
+  return createRepoLoader(makeDefaultMocks(apiOverrides)).load(
+    "src/components/_ChatInterfaceTreeHooks.ts"
+  ) as unknown as RealTreeHooksApi;
+}
+
+function getChatHooks(apiOverrides: Record<string, unknown> = {}): RealChatHooksApi {
+  return createRepoLoader(makeDefaultMocks(apiOverrides)).load(
+    "src/components/_ChatInterfaceHooks.ts"
+  ) as unknown as RealChatHooksApi;
+}
+
+function mountRealRenderProbe(t: test.TestContext) {
+  const dom = installRealDomEnv();
+  const loader = createRepoLoader(makeDefaultMocks());
+  const hooks = loader.load("src/components/_ChatInterfaceHooks.ts") as unknown as RealChatHooksApi;
+  const treeHooks = loader.load("src/components/_ChatInterfaceTreeHooks.ts") as unknown as RealTreeHooksApi;
+  const helpers = loader.load("src/components/_ChatInterfaceHelpers.ts") as Record<string, (...args: unknown[]) => unknown>;
+  const RealComposer = loader.load("src/components/_ChatInterfaceComposer.tsx").default as React.ComponentType<Record<string, unknown>>;
+
+  const counts: RenderCounts = { root: 0, sidebar: 0, workspace: 0, messages: 0, composer: 0, modals: 0 };
+  const tFn = (k: string) => k;
+  const tsFn = (s: string) => s;
+
+  const SidebarSpy = React.memo(function SidebarSpy(_p: Record<string, unknown>) {
+    counts.sidebar += 1;
+    return null;
+  });
+  const WorkspaceSpy = React.memo(function WorkspaceSpy(_p: Record<string, unknown>) {
+    counts.workspace += 1;
+    return null;
+  });
+  const MessagesSpy = React.memo(function MessagesSpy(_p: Record<string, unknown>) {
+    counts.messages += 1;
+    return null;
+  });
+  const ModalsSpy = React.memo(function ModalsSpy(_p: Record<string, unknown>) {
+    counts.modals += 1;
+    return null;
+  });
+  const ComposerSpy = React.memo(
+    React.forwardRef<RealComposerHandle, Record<string, unknown>>(function ComposerSpy(p, ref) {
+      counts.composer += 1;
+      return React.createElement(RealComposer, { ...p, ref });
+    })
+  );
+
+  let composerRefHandle: React.RefObject<RealComposerHandle | null> | null = null;
+  let dispatchFn: React.Dispatch<Record<string, unknown>> = () => {};
+  let setBuildStageOpenFn: (open: boolean) => void = () => {};
+
+  function RealShell() {
+    counts.root += 1;
+    const composerRef = React.useRef<RealComposerHandle | null>(null);
+    const imageInputRef = React.useRef<HTMLInputElement | null>(null);
+    const markPlanRef = React.useRef<(p: PassivePlan) => void>(() => {});
+    const subtitleRef = React.useRef<(s: string) => string>((s) => s);
+    const markPlanOnTree = React.useCallback((p: PassivePlan) => markPlanRef.current(p), []);
+    const shownSubtitle = React.useCallback((s: string) => subtitleRef.current(s), []);
+
+    const layout = hooks.useWorkbenchLayout();
+    const modals = treeHooks.useChatModalControls();
+    const attachments = hooks.useComposerAttachments({ composerRef, t: tFn });
+    const session = hooks.useChatSessionController({
+      composerRef,
+      attachedElements: attachments.attachedElements,
+      attachedImages: attachments.attachedImages,
+      clearAttachedElements: attachments.clearAttachedElements,
+      clearAttachments: attachments.clearAttachments,
+      setBuildStageOpen: layout.setBuildStageOpen,
+      setWorkspaceTab: layout.setWorkspaceTab,
+      markPlanOnTree,
+      shownSubtitle,
+      t: tFn,
+    });
+    const scroll = hooks.useChatScroll({
+      activeSessionId: session.state.activeSessionId,
+      messages: session.state.messages,
+      visibleCount: session.state.visibleCount,
+      followChatRef: session.followChatRef,
+      onStepVisibleCount: session.stepVisibleCount,
+    });
+    const tree = treeHooks.usePassiveTreeFocus({
+      activeSessionId: session.state.activeSessionId,
+      loadedBuild: session.state.loadedBuild,
+      activeMemory: session.state.activeMemory,
+      activeVariantIdx: session.state.activeVariantIdx,
+      lang: "en",
+      messages: session.state.messages,
+      setBuildStageOpen: layout.setBuildStageOpen,
+      setWorkspaceTab: layout.setWorkspaceTab,
+    });
+    markPlanRef.current = tree.markPlanOnTree;
+    const sync = hooks.useOverlayAndUpdateSync({
+      settingsOpen: modals.settingsOpen,
+      activeSessionIdRef: session.activeSessionIdRef,
+      dispatch: session.dispatch,
+    });
+    const closeLightbox = React.useCallback(() => attachments.setLightboxImage(null), [attachments.setLightboxImage]);
+    const locName = React.useCallback((n: string) => n, []);
+    const locStat = React.useCallback((s: string) => s, []);
+    const memSummary = helpers.summarizeMemory(session.state.activeMemory, tFn, locName);
+    const zoneChip = React.useMemo(() => sync.clientLog?.zone ?? null, [sync.clientLog]);
+    const composerPlaceholder = helpers.resolveComposerPlaceholder(
+      attachments.attachedImages.length,
+      attachments.attachedElements.length,
+      layout.buildStageOpen,
+      tFn
+    );
+    const composer = React.useMemo(
+      () => ({
+        buildStageOpen: layout.buildStageOpen,
+        loadedBuild: session.state.loadedBuild,
+        undoingLocal: session.state.undoingLocal,
+        isStreaming: session.state.isStreaming,
+        settingsOpen: modals.settingsOpen,
+        isDragOver: attachments.isDragOver,
+        attachedElements: attachments.attachedElements,
+        attachedImages: attachments.attachedImages,
+        imageNotice: attachments.imageNotice,
+        composerPlaceholder,
+        imageInputRef,
+        onOpenItemModal: modals.openItemModal,
+        onUndoLocalChanges: session.handleUndoLocalChanges,
+        onOpenUsageSettings: modals.openUsageSettings,
+        onRemovePastedElement: attachments.removePastedElement,
+        onRemoveBuildElement: attachments.removeBuildElement,
+        onOpenLightbox: attachments.setLightboxImage,
+        onRemoveImage: attachments.removeImage,
+        onDismissImageNotice: attachments.dismissImageNotice,
+        onAttachImageFiles: attachments.attachImageFiles,
+        onAttachPastedItemText: attachments.attachPastedItemText,
+        onStop: session.handleStop,
+        onSend: session.sendMessage,
+        shownSubtitle,
+        locName,
+        locStat,
+        t: tFn,
+      }),
+      [
+        layout.buildStageOpen, session.state.loadedBuild, session.state.undoingLocal,
+        session.state.isStreaming, modals.settingsOpen, attachments.isDragOver,
+        attachments.attachedElements, attachments.attachedImages, attachments.imageNotice,
+        composerPlaceholder, modals.openItemModal, session.handleUndoLocalChanges,
+        modals.openUsageSettings, attachments.removePastedElement, attachments.removeBuildElement,
+        attachments.setLightboxImage, attachments.removeImage, attachments.dismissImageNotice,
+        attachments.attachImageFiles, attachments.attachPastedItemText, session.handleStop,
+        session.sendMessage, shownSubtitle, locName, locStat,
+      ]
+    );
+    composerRefHandle = composerRef;
+    dispatchFn = session.dispatch;
+    setBuildStageOpenFn = layout.setBuildStageOpen as (open: boolean) => void;
+    return React.createElement(
+      React.Fragment,
+      null,
+      Boolean(layout.sidebarOpen) ? React.createElement(SidebarSpy, {
+        envGroups: session.envGroups, activeEnvKey: session.state.activeEnvKey,
+        activeSessionId: session.state.activeSessionId, onNewSession: session.handleNewSessionInEnv,
+        onLoadSession: session.loadSession, onDeleteSession: session.handleDeleteSession, locName, t: tFn,
+      }) : null,
+      Boolean(layout.buildStageOpen) ? React.createElement(WorkspaceSpy, {
+        mobaUrl: session.state.mobaUrl, mobaLoading: session.state.mobaLoading,
+        mobaError: session.state.mobaError, overlayLaunching: session.state.overlayLaunching,
+        overlayStatus: session.state.overlayStatus, memSummary, updateBadge: sync.updateBadge,
+        workspaceTab: layout.workspaceTab, activeSessionId: session.state.activeSessionId,
+        activeVariant: tree.activeVariant, activeVariantIdx: session.state.activeVariantIdx,
+        loadedBuild: session.state.loadedBuild, undoingLocal: session.state.undoingLocal,
+        zoneChip, passiveRespec: tree.passiveRespec, planIsStale: tree.planIsStale,
+        treeKey: tree.treeKey, treeClass: tree.treeClass, treeAscendancy: tree.treeAscendancy,
+        selectedPassiveIds: tree.selectedPassiveIds, treeLayout: tree.treeLayout,
+        activePassiveHighlight: tree.activePassiveHighlight, passivePlan: tree.passivePlan,
+        onToggleSidebar: layout.toggleSidebar, onMobaUrlChange: session.setMobaUrl,
+        onLoadMobalytics: session.handleLoadMobalytics, onSyncLocalPoB: session.handleSyncLocalPoB,
+        onLaunchOverlay: session.handleLaunchOverlay, onOpenMemory: modals.openMemory,
+        onOpenSettings: modals.openSettings, onHideBuildStage: layout.hideBuildStage,
+        onSelectTab: layout.setWorkspaceTab, onSelectVariant: session.setActiveVariantIdx,
+        onSelectElement: attachments.attachElement, onClearPassiveHighlight: tree.handleClearPassiveHighlight,
+        onUndoLocalChanges: session.handleUndoLocalChanges, locName, locStat, t: tFn, ts: tsFn,
+      }) : null,
+      React.createElement(MessagesSpy, { visibleMessages: scroll.visibleMessages }),
+      React.createElement(ComposerSpy, { ...composer, ref: composerRef }),
+      React.createElement(ModalsSpy, {
+        itemModalOpen: modals.itemModalOpen, onCloseItemModal: modals.closeItemModal,
+        onInsertItem: attachments.attachPastedItemText,
+        buildSessionId: session.state.loadedBuild ? session.state.activeSessionId : null,
+        onEquipped: session.handleItemEquipped, onAskAI: session.handleAskAboutItem,
+        askAIDisabled: session.state.isStreaming, settingsOpen: modals.settingsOpen,
+        settingsAtUsage: modals.settingsAtUsage, onCloseSettings: modals.closeSettings,
+        memoryModalOpen: modals.memoryModalOpen, activeSessionId: session.state.activeSessionId,
+        activeTitle: session.state.activeTitle, activeMemory: session.state.activeMemory,
+        onCloseMemory: modals.closeMemory, onSaveMemory: session.handleSaveMemory,
+        lightboxImage: attachments.lightboxImage, onCloseLightbox: closeLightbox, t: tFn,
+      })
+    );
+  }
+
+  const root = createRoot(dom.container as unknown as Element);
+  t.after(() => {
+    React.act(() => root.unmount());
+    dom.restore();
+  });
+  React.act(() => root.render(React.createElement(RealShell)));
+  React.act(() => setBuildStageOpenFn(true));
+  return {
+    counts,
+    container: dom.container,
+    typeChar: (ch: string) => React.act(() => composerRefHandle?.current?.insertText(ch)),
+    startStream: () =>
+      React.act(() =>
+        dispatchFn({
+          type: "stream_started",
+          userMsg: { id: "u1", role: "user", content: "hi" },
+          assistantPlaceholder: { id: "a1", role: "assistant", content: "", isStreaming: true },
+        })
+      ),
+    emitToken: (tok: string) =>
+      React.act(() =>
+        dispatchFn({ type: "stream_event", assistantId: "a1", event: { type: "token", text: tok } })
+      ),
+  };
+}
+
+test("CD-3 real-hook render isolation: typing 5 chars updates textarea and triggers 0 sibling renders", (t) => {
+  const probe = mountRealRenderProbe(t);
   const before = { ...probe.counts };
   for (const ch of ["h", "e", "l", "l", "o"]) {
     probe.typeChar(ch);
   }
-  assert.strictEqual(probe.counts.composer - before.composer, 5);
+  const textarea = findTextareaNode(probe.container);
+  assert.ok(textarea);
+  assert.strictEqual(readReactProps(textarea)?.value, "h\n\ne\n\nl\n\nl\n\no");
   assert.strictEqual(probe.counts.root - before.root, 0);
   assert.strictEqual(probe.counts.sidebar - before.sidebar, 0);
   assert.strictEqual(probe.counts.workspace - before.workspace, 0);
@@ -977,15 +1266,348 @@ test("CD-2 render isolation: typing 5 chars triggers 0 renders on root, sidebar,
   assert.strictEqual(probe.counts.modals - before.modals, 0);
 });
 
-test("CD-2 render isolation: streaming 5 tokens triggers 0 renders on sidebar, workspace, composer, and modals", (t) => {
-  const probe = mountRenderIsolationProbe(t);
-  probe.emitToken("seed");
+test("CD-3 real-hook render isolation: streaming 5 tokens renders messages 5 times and siblings 0 times", (t) => {
+  const probe = mountRealRenderProbe(t);
+  probe.startStream();
   const before = { ...probe.counts };
   for (const tok of ["a", "b", "c", "d", "e"]) {
     probe.emitToken(tok);
   }
+  assert.strictEqual(probe.counts.messages - before.messages, 5);
   assert.strictEqual(probe.counts.sidebar - before.sidebar, 0);
   assert.strictEqual(probe.counts.workspace - before.workspace, 0);
   assert.strictEqual(probe.counts.composer - before.composer, 0);
   assert.strictEqual(probe.counts.modals - before.modals, 0);
 });
+
+test("CD-3 E17: StrictMode restore, delayed loadedBuildId, Escape dismiss, session switch, and respec run()", async (t) => {
+  const dom = installRealDomEnv();
+  t.after(() => dom.restore());
+  const planA = makePlan(EMPTY_BUILD_ID_A);
+  const planB = makePlan(EMPTY_BUILD_ID_B);
+  const planC = makePlan(EMPTY_BUILD_ID_C);
+  const d1 = createDeferred<PassivePlan>();
+  const d2 = createDeferred<PassivePlan>();
+  let runCount = 0;
+  const { usePassiveTreeFocus } = getTreeHooks({
+    findPassivePlan: () => {
+      runCount += 1;
+      return runCount === 1 ? d1.promise : d2.promise;
+    },
+  });
+
+  function mountTree(strict: boolean, initial: Record<string, unknown>) {
+    let latest: ReturnType<typeof usePassiveTreeFocus> | null = null;
+    let setProps: React.Dispatch<React.SetStateAction<Record<string, unknown>>> = () => {};
+    function Harness() {
+      const [props, update] = React.useState(initial);
+      setProps = update;
+      latest = usePassiveTreeFocus({
+        ...props,
+        activeMemory: EMPTY_CHARACTER_MEMORY,
+        activeVariantIdx: 0,
+        lang: "en",
+        setBuildStageOpen: () => {},
+        setWorkspaceTab: () => {},
+      });
+      return null;
+    }
+    const root = createRoot(dom.container as unknown as Element);
+    const node = React.createElement(Harness);
+    React.act(() => root.render(strict ? React.createElement(React.StrictMode, null, node) : node));
+    return {
+      get: () => {
+        assert.ok(latest);
+        return latest;
+      },
+      update: (patch: Record<string, unknown>) => React.act(() => setProps((p) => ({ ...p, ...patch }))),
+      unmount: () => React.act(() => root.unmount()),
+    };
+  }
+
+  const s1 = mountTree(true, {
+    activeSessionId: "s1",
+    loadedBuild: { pob_xml_path: `/x/${EMPTY_BUILD_ID_A}.xml` },
+    messages: [{ id: "m1", role: "assistant", content: "hi", passivePlan: planA }],
+  });
+  assert.strictEqual(s1.get().passivePlan?.build_id, EMPTY_BUILD_ID_A);
+  s1.update({
+    activeSessionId: "s2",
+    loadedBuild: { pob_xml_path: `/x/${EMPTY_BUILD_ID_B}.xml` },
+    messages: [{ id: "m2", role: "assistant", content: "hi", passivePlan: planB }],
+  });
+  assert.strictEqual(s1.get().passivePlan?.build_id, EMPTY_BUILD_ID_B);
+  s1.update({
+    activeSessionId: "s1",
+    loadedBuild: { pob_xml_path: `/x/${EMPTY_BUILD_ID_A}.xml` },
+    messages: [{ id: "m1", role: "assistant", content: "hi", passivePlan: planA }],
+  });
+  assert.strictEqual(s1.get().passivePlan?.build_id, EMPTY_BUILD_ID_A);
+  React.act(() => s1.get().dismissPassivePlan());
+  s1.update({
+    messages: [
+      { id: "m1", role: "assistant", content: "hi", passivePlan: planA },
+      { id: "m2", role: "user", content: "follow up" },
+    ],
+  });
+  assert.strictEqual(s1.get().passivePlan, null);
+  s1.unmount();
+
+  const delayed = mountTree(true, { activeSessionId: "s3", loadedBuild: null, messages: [] });
+  delayed.update({
+    loadedBuild: { pob_xml_path: `/x/${EMPTY_BUILD_ID_A}.xml` },
+    messages: [{ id: "m3", role: "assistant", content: "hi", passivePlan: planA }],
+  });
+  assert.strictEqual(delayed.get().passivePlan?.build_id, EMPTY_BUILD_ID_A);
+  delayed.unmount();
+
+  const inflight = mountTree(false, {
+    activeSessionId: "s4",
+    loadedBuild: { pob_xml_path: `/x/${EMPTY_BUILD_ID_C}.xml` },
+    messages: [],
+  });
+  React.act(() => void inflight.get().passiveRespec.run());
+  inflight.update({ activeSessionId: "s5", messages: [] });
+  await React.act(async () => {
+    d1.resolve(planC);
+    await Promise.resolve();
+  });
+  assert.strictEqual(inflight.get().passivePlan, null);
+  await React.act(async () => {
+    const p = inflight.get().passiveRespec.run();
+    d2.resolve(planC);
+    await p;
+  });
+  assert.strictEqual(inflight.get().passivePlan?.build_id, EMPTY_BUILD_ID_C);
+  inflight.update({ messages: [{ id: "m9", role: "user", content: "new msg" }] });
+  assert.strictEqual(inflight.get().passivePlan?.build_id, EMPTY_BUILD_ID_C);
+  inflight.unmount();
+});
+
+test("CD-3 handleSend preserves failed/busy build URLs and blocks double-Enter duplicate sessions", async (t) => {
+  const dom = installRealDomEnv();
+  t.after(() => dom.restore());
+  let createCalls = 0;
+  let streamCalls = 0;
+  let importShouldSucceed = false;
+  let pendingCreate: Deferred<Record<string, unknown>> | null = null;
+  const loader = createRepoLoader(
+    makeDefaultMocks({
+      createSession: async () => {
+        createCalls += 1;
+        return pendingCreate
+          ? pendingCreate.promise
+          : { id: "s-new", title: "New", messages: [], env_key: "general", env_title: "General" };
+      },
+      streamChat: async () => {
+        streamCalls += 1;
+      },
+      parseMobalyticsBuild: async () => {
+        if (!importShouldSucceed) throw new Error("import failed");
+        return { title: "B", variants: [] };
+      },
+    })
+  );
+  const Composer = loader.load("src/components/_ChatInterfaceComposer.tsx").default as React.ComponentType<Record<string, unknown>>;
+  const { sendMessageAction } = loader.load("src/components/_ChatInterfaceActions.ts") as unknown as RealActionsApi;
+
+  async function mountSendCase(opts: { sid: string | null; mobaLoading?: boolean; ok?: boolean; pending?: Deferred<Record<string, unknown>> | null }) {
+    createCalls = 0;
+    streamCalls = 0;
+    importShouldSucceed = Boolean(opts.ok);
+    pendingCreate = opts.pending ?? null;
+    const composerRef = { current: null as RealComposerHandle | null };
+    const sendingRef = { current: false };
+    let rootRenders = 0;
+    function Host() {
+      rootRenders += 1;
+      const deps: Record<string, unknown> = {
+        activeSessionId: opts.sid, loadedBuild: null, mobaLoading: Boolean(opts.mobaLoading),
+        dispatch: () => {}, setBuildStageOpen: () => {}, setWorkspaceTab: () => {},
+        clearAttachedElements: () => {}, t: (k: string) => k, activeEnvKey: "general",
+        activeEnvTitle: "General", activeVariantIdx: 0, messages: [], input: "",
+        mode: "auto", sourcesMode: "full", isStreaming: false, attachedElements: [],
+        attachedImages: [], abortRef: { current: null }, turnIdRef: { current: null },
+        followChatRef: { current: true }, activeSessionIdRef: { current: opts.sid },
+        composerRef, sendingRef, clearComposer: () => composerRef.current?.clearInput(),
+        markPlanOnTree: () => {}, shownSubtitle: (s: string) => s,
+      };
+      const onSend = React.useCallback((text: string) => sendMessageAction(deps, text), []);
+      return React.createElement(Composer, {
+        ref: composerRef, buildStageOpen: false, loadedBuild: null, undoingLocal: false,
+        isStreaming: false, settingsOpen: false, isDragOver: false, attachedElements: [],
+        attachedImages: [], imageNotice: null, composerPlaceholder: "Ask...",
+        imageInputRef: { current: null }, onOpenItemModal: () => {}, onUndoLocalChanges: () => {},
+        onOpenUsageSettings: () => {}, onRemovePastedElement: () => {}, onRemoveBuildElement: () => {},
+        onOpenLightbox: () => {}, onRemoveImage: () => {}, onDismissImageNotice: () => {},
+        onAttachImageFiles: () => {}, onAttachPastedItemText: () => {}, onStop: () => {},
+        onSend, shownSubtitle: (s: string) => s, locName: (s: string) => s, locStat: (s: string) => s, t: (k: string) => k,
+      });
+    }
+    const root = createRoot(dom.container as unknown as Element);
+    React.act(() => root.render(React.createElement(Host)));
+    const getTextareaProps = () => {
+      const node = findTextareaNode(dom.container);
+      assert.ok(node);
+      return readReactProps(node) as { value: string; onChange: (e: unknown) => void; onKeyDown: (e: unknown) => void };
+    };
+    return {
+      setText: (txt: string) => React.act(() => getTextareaProps().onChange({ target: { value: txt } })),
+      pressEnter: async () => {
+        await React.act(async () => {
+          getTextareaProps().onKeyDown({
+            key: "Enter", shiftKey: false, isComposing: false,
+            nativeEvent: { isComposing: false }, preventDefault() {},
+          });
+          await Promise.resolve();
+        });
+      },
+      value: () => getTextareaProps().value,
+      rootRenders: () => rootRenders,
+      unmount: () => React.act(() => root.unmount()),
+    };
+  }
+
+  const url = "https://mobalytics.gg/poe-2/builds/test";
+  const failed = await mountSendCase({ sid: "s1", ok: false });
+  failed.setText(url);
+  await failed.pressEnter();
+  assert.strictEqual(failed.value(), url);
+  failed.unmount();
+
+  const busy = await mountSendCase({ sid: "s1", mobaLoading: true, ok: true });
+  busy.setText(url);
+  await busy.pressEnter();
+  assert.strictEqual(busy.value(), url);
+  busy.unmount();
+
+  const ok = await mountSendCase({ sid: "s1", ok: true });
+  ok.setText(url);
+  await ok.pressEnter();
+  assert.strictEqual(ok.value(), "");
+  ok.unmount();
+
+  const d = createDeferred<Record<string, unknown>>();
+  const dbl = await mountSendCase({ sid: null, pending: d });
+  dbl.setText("hello world");
+  const beforeRenders = dbl.rootRenders();
+  await dbl.pressEnter();
+  await dbl.pressEnter();
+  assert.strictEqual(dbl.rootRenders() - beforeRenders, 0);
+  assert.strictEqual(createCalls, 1);
+  await React.act(async () => {
+    d.resolve({ id: "s-new", title: "New", messages: [], env_key: "general", env_title: "General" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.strictEqual(createCalls, 1);
+  assert.strictEqual(streamCalls, 1);
+  assert.strictEqual(dbl.value(), "");
+  dbl.unmount();
+});
+
+test("CD-3 async hooks: E05/E08 cancel on unmount and FileReader preserves 4 overlapping valid images", async (t) => {
+  const dom = installRealDomEnv();
+  t.after(() => dom.restore());
+  const listDef = createDeferred<SessionSummary[]>();
+  const overlayDef = createDeferred<{ client_log: { zone: string } }>();
+  let getSessionCalls = 0;
+  const hooks = getChatHooks({
+    listSessions: () => listDef.promise,
+    getSession: async () => {
+      getSessionCalls += 1;
+      return {};
+    },
+    getOverlayState: () => overlayDef.promise,
+  });
+
+  function UnmountHarness() {
+    hooks.useChatSessionController({
+      composerRef: { current: null }, attachedElements: [], attachedImages: [],
+      clearAttachedElements: () => {}, clearAttachments: () => {}, setBuildStageOpen: () => {},
+      setWorkspaceTab: () => {}, markPlanOnTree: () => {}, shownSubtitle: (s: string) => s, t: (k: string) => k,
+    });
+    hooks.useOverlayAndUpdateSync({ settingsOpen: false, activeSessionIdRef: { current: null }, dispatch: () => {} });
+    return null;
+  }
+  const r1 = createRoot(dom.container as unknown as Element);
+  React.act(() => r1.render(React.createElement(UnmountHarness)));
+  React.act(() => r1.unmount());
+  await React.act(async () => {
+    listDef.resolve([makeSessionSummary("s1")]);
+    overlayDef.resolve({ client_log: { zone: "Clearfell" } });
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.strictEqual(getSessionCalls, 0);
+
+  const fr = createFakeFileReaderController();
+  dom.defineGlobal("FileReader", fr.ctor);
+  function mountAtt() {
+    fr.reset();
+    let att: ReturnType<RealChatHooksApi["useComposerAttachments"]> | null = null;
+    function AttHarness() {
+      att = hooks.useComposerAttachments({ composerRef: { current: null }, t: (k: string) => k });
+      return null;
+    }
+    const root = createRoot(dom.container as unknown as Element);
+    React.act(() => root.render(React.createElement(AttHarness)));
+    return {
+      get: () => {
+        assert.ok(att);
+        return att;
+      },
+      unmount: () => React.act(() => root.unmount()),
+    };
+  }
+  const mk = (name: string) => ({ name, type: "image/png" });
+
+  const overlap = mountAtt();
+  React.act(() => {
+    overlap.get().attachImageFiles([mk("1"), mk("2"), mk("3")]);
+    overlap.get().attachImageFiles([mk("4"), mk("5"), mk("6")]);
+  });
+  assert.strictEqual(fr.instances.length, 4);
+  assert.strictEqual(overlap.get().imageNotice, "chat.img_some");
+  React.act(() => {
+    for (const reader of fr.instances) reader.emitLoad("data:image/png;base64,OK");
+  });
+  assert.strictEqual(overlap.get().attachedImages.length, 4);
+  overlap.unmount();
+
+  const stale = mountAtt();
+  React.act(() => stale.get().attachImageFiles([mk("slow-big")]));
+  const slowBig = fr.instances[0];
+  React.act(() => stale.get().attachImageFiles([mk("fast-ok")]));
+  const fastOk = fr.instances[1];
+  React.act(() => {
+    fastOk.emitLoad("data:image/png;base64,OK");
+    slowBig.emitLoad(`data:image/png;base64,${"x".repeat(13_000_000)}`);
+  });
+  assert.strictEqual(stale.get().imageNotice, null);
+  assert.strictEqual(stale.get().attachedImages.length, 1);
+  stale.unmount();
+
+  const ghost = mountAtt();
+  React.act(() => ghost.get().attachImageFiles([mk("ghost")]));
+  const ghostReader = fr.instances[0];
+  React.act(() => ghost.get().clearAttachments());
+  assert.strictEqual(ghostReader.aborted, true);
+  React.act(() => ghostReader.emitLoad("data:image/png;base64,GHOST"));
+  assert.strictEqual(ghost.get().attachedImages.length, 0);
+  ghost.unmount();
+
+  const errCase = mountAtt();
+  React.act(() => errCase.get().attachImageFiles([mk("bad")]));
+  React.act(() => fr.instances[0].emitError());
+  assert.strictEqual(errCase.get().imageNotice, "chat.img_read_error");
+  errCase.unmount();
+
+  const unm = mountAtt();
+  React.act(() => unm.get().attachImageFiles([mk("late")]));
+  const lateReader = fr.instances[0];
+  unm.unmount();
+  assert.strictEqual(lateReader.aborted, true);
+});
+

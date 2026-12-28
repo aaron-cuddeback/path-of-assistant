@@ -153,14 +153,16 @@ function useSessionPlanRestore(
 ): void {
   const restoredPlanSessionRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!activeSessionId) {
+    return () => {
       restoredPlanSessionRef.current = null;
-      return;
-    }
-    if (restoredPlanSessionRef.current === activeSessionId) return;
-    restoredPlanSessionRef.current = activeSessionId;
+    };
+  }, [activeSessionId]);
+  useEffect(() => {
+    if (!activeSessionId || restoredPlanSessionRef.current === activeSessionId) return;
     const last = messages.findLast((m) => m.passivePlan)?.passivePlan;
-    if (last?.build_id && last.build_id === loadedBuildId) showPassivePlan(last);
+    if (!last?.build_id || last.build_id !== loadedBuildId) return;
+    restoredPlanSessionRef.current = activeSessionId;
+    showPassivePlan(last);
   }, [activeSessionId, messages, loadedBuildId, showPassivePlan]);
 }
 
