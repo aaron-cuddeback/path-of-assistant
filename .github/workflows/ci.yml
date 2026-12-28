@@ -61,6 +61,9 @@ jobs:
       - name: Run fast CI fitness checks
         run: python scripts/fitness_checks.py
 
+      - name: Check cross-module positional call contracts and exports
+        run: python scripts/check_call_contracts.py
+
       - name: Generate reference inventory artifact and verify invariants
         run: python scripts/gen_reference.py --write --output dist/REFERENCE.md --check --check-frontend-out
 
@@ -160,6 +163,10 @@ jobs:
       - name: Run fast CI fitness checks
         shell: pwsh
         run: python scripts/fitness_checks.py
+
+      - name: Check cross-module positional call contracts and exports
+        shell: pwsh
+        run: python scripts/check_call_contracts.py
 
       - name: Generate reference inventory and verify invariants
         shell: pwsh
