@@ -19,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from app.config import get_settings
 from app.security.env_scrub import scrub_env
+from app.security.secret_store import load_gemini_api_key
 from app.tools import trade_price
 
 logger = logging.getLogger(__name__)
@@ -79,13 +80,7 @@ def _as_int(val: object) -> int:
 
 
 def _read_saved_gemini_key() -> str:
-    try:
-        raw = json.loads(trade_price.SETTINGS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    data = _as_str_dict(raw)
-    val = data.get(GEMINI_API_KEY_SETTING)
-    return val.strip() if isinstance(val, str) else ""
+    return load_gemini_api_key(trade_price.SETTINGS_FILE)
 
 
 def gemini_key_source() -> str:

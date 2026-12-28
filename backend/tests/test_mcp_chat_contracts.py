@@ -36,6 +36,7 @@ def test_gemini_key_source_and_resolution_precedence(monkeypatch: pytest.MonkeyP
     settings_file.write_text(json.dumps({"gemini_api_key": "  saved-key  "}), encoding="utf-8")
     assert mcp_chat.gemini_key_source() == "settings"
     assert mcp_chat.resolve_gemini_api_key() == "saved-key"
+    assert "gemini_api_key" not in json.loads(settings_file.read_text(encoding="utf-8"))
 
     monkeypatch.setenv("GEMINI_API_KEY", "  env-key  ")
     assert mcp_chat.gemini_key_source() == "environment"

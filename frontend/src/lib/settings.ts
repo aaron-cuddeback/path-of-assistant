@@ -195,15 +195,9 @@ function writeOpenTabs(tabs: Record<string, number>): void {
   }
 }
 
-function canSendBeacon(): boolean {
-  return typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function";
-}
-
 function notifyUpdateOnClose(): void {
   const url = `${API_BASE}/api/update/on-close`;
-  const useBeacon = canSendBeacon();
   try {
-    if (useBeacon && navigator.sendBeacon(url)) return;
     void authFetch(url, { method: "POST", keepalive: true });
   } catch {
     return;

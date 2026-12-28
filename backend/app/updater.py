@@ -22,6 +22,7 @@ PROTECTED_EXACT = frozenset(
         "backend/data/overlay_settings.json",
         "backend/data/overlay_prefs.json",
         "backend/data/server_token",
+        "backend/data/gemini_key",
     }
 )
 PROTECTED_PREFIXES = (
@@ -41,10 +42,14 @@ PROTECTED_PREFIXES = (
 PROTECTED_DATA_PREFIXES = (
     "sessions.db",
     "app_settings.json",
+    ".app_settings.json.",
     "trade_price_state.",
     "trade_data_cache.json",
     "update_pending.txt",
     "server_token",
+    ".server_token.",
+    "gemini_key",
+    ".gemini_key.",
 )
 
 

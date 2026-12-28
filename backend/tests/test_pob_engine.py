@@ -1148,6 +1148,27 @@ def test_build_worker_args_includes_luajit_and_windows_flag(
     assert "--windows-job-sandbox" in args
 
 
+def test_worker_python_executable_prefers_base_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    import app.pob_engine as engine_mod
+
+    base_py = tmp_path / "base_python.exe"
+    base_py.write_bytes(b"")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "_base_executable", str(base_py), raising=False)
+    assert engine_mod._worker_python_executable() == str(base_py)
+
+    monkeypatch.setattr(sys, "_base_executable", str(tmp_path / "missing.exe"), raising=False)
+    assert engine_mod._worker_python_executable() == sys.executable
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "_base_executable", str(base_py), raising=False)
+    assert engine_mod._worker_python_executable() == sys.executable
+
+
 def test_try_mods_normalizes_results_and_rejects_invalid_shapes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

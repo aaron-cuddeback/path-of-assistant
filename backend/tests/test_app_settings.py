@@ -85,7 +85,7 @@ def test_open_in_app_window_defaults_true_and_persists(client):
     assert client.put("/api/settings", json={"open_in_app_window": True}).json()["open_in_app_window"] is True
 
 
-def test_gemini_api_key_is_write_only_and_saved_with_0600_perms(client):
+def test_gemini_api_key_is_write_only_and_stored_outside_settings_json(client):
     initial = client.get("/api/settings").json()
     assert initial["gemini"] == {"configured": False, "source": "none"}
 
@@ -99,13 +99,22 @@ def test_gemini_api_key_is_write_only_and_saved_with_0600_perms(client):
     assert secret not in get_res.text
     assert get_res.json()["gemini"] == {"configured": True, "source": "settings"}
 
-    if sys.platform != "win32":
-        mode = trade_price.SETTINGS_FILE.stat().st_mode & 0o777
-        assert mode == 0o600
+    if trade_price.SETTINGS_FILE.exists():
+        assert secret not in trade_price.SETTINGS_FILE.read_text(encoding="utf-8")
+
+    key_file = trade_price.SETTINGS_FILE.parent / "gemini_key"
+    assert key_file.is_file()
+    if sys.platform == "win32":
+        raw = key_file.read_bytes()
+        assert raw.startswith(b"dpapi-v1:")
+        assert secret.encode("utf-8") not in raw
+    else:
+        assert (key_file.stat().st_mode & 0o777) == 0o600
 
     cleared = client.put("/api/settings", json={"gemini_api_key": ""})
     assert cleared.status_code == 200
     assert cleared.json()["gemini"] == {"configured": False, "source": "none"}
+    assert not key_file.exists()
 
 
 def test_gemini_model_allowlist_is_enforced(client):

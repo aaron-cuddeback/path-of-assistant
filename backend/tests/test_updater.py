@@ -15,6 +15,10 @@ def test_is_protected_path_covers_secrets_tokens_and_quarantine() -> None:
     assert updater.is_protected_path("backend/.env") is True
     assert updater.is_protected_path("backend/data/sessions.db") is True
     assert updater.is_protected_path("backend/data/server_token") is True
+    assert updater.is_protected_path("backend/data/.server_token.1234.tmp") is True
+    assert updater.is_protected_path("backend/data/.app_settings.json.1234.tmp") is True
+    assert updater.is_protected_path("backend/data/gemini_key") is True
+    assert updater.is_protected_path("backend/data/.gemini_key.1234.tmp") is True
     assert updater.is_protected_path(".quarantine/agent-configs/CLAUDE.md") is True
     assert updater.is_protected_path(".agents/skills/verify-path-of-assistant/SKILL.md") is True
     assert updater.is_protected_path(".claude/skills/poe2-oracle/SKILL.md") is True
