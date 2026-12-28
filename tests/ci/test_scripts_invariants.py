@@ -87,7 +87,7 @@ def test_sync_game_data_rejects_symlink_destination(
             dest_repo,
             upstream_url=str(upstream),
             source_ref="HEAD",
-            options=sd.SyncOptions(dry_run=False, allow_dirty=True, update_reference=False),
+            options=sd.SyncOptions(dry_run=False, allow_dirty=True),
         )
 
 

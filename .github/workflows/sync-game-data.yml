@@ -48,7 +48,7 @@ jobs:
           if [ "$DRY_RUN" = "true" ]; then
             python scripts/sync_game_data.py --source-ref "$UPSTREAM_REF" --dry-run
           else
-            python scripts/sync_game_data.py --source-ref "$UPSTREAM_REF" --update-reference
+            python scripts/sync_game_data.py --source-ref "$UPSTREAM_REF"
           fi
 
       - name: Run safety checks and backend tests
@@ -62,7 +62,7 @@ jobs:
           fi
           while IFS= read -r changed_path; do
             case "$changed_path" in
-              backend/data/*.json|docs/REFERENCE.md) ;;
+              backend/data/*.json) ;;
               *) echo "Unexpected file changed: $changed_path" >&2; exit 1 ;;
             esac
           done <<< "$CHANGED"
@@ -86,7 +86,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add backend/data/*.json docs/REFERENCE.md
+          git add backend/data/*.json
           git commit -m "data: sync backend/data/*.json from upstream $UPSTREAM_REF"
           git push origin "$BRANCH"
           gh pr create \
@@ -94,4 +94,4 @@ jobs:
             --base main \
             --head "$BRANCH" \
             --title "data: sync upstream PoE 2 game data ($UPSTREAM_REF)" \
-            --body "Automated data-only sync triggered manually from \`workflow_dispatch\`. Only \`backend/data/*.json\` and \`docs/REFERENCE.md\` changed. Awaiting manual review and merge."
+            --body "Automated data-only sync triggered manually from \`workflow_dispatch\`. Only \`backend/data/*.json\` changed. Awaiting manual review and merge."
