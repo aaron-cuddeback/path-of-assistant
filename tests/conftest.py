@@ -31,12 +31,7 @@ _SUPPORT = _load_support()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption(
-        "--run-exploits",
-        action="store_true",
-        default=False,
-        help="Run exploit reproduction tests without xfail so unpatched bugs fail loudly.",
-    )
+    _SUPPORT.register_run_exploits_option(parser)
 
 
 def pytest_configure(config: pytest.Config) -> None:

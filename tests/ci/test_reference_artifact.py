@@ -154,3 +154,107 @@ def test_gen_reference_cli_check_and_drift_branches(
     assert gr.main() == 1
     monkeypatch.setattr(sys, "argv", ["gen_reference.py", "--root", str(repo)])
     assert gr.main() == 0
+
+
+def test_gen_reference_warns_on_untracked_files_and_clears_when_staged(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    gr = load_script("gen_reference")
+    assert gr._git_ls_files(tmp_path / "no_git") is None
+    assert gr._list_untracked_source_files(tmp_path / "no_git") == []
+
+    repo = _create_tracked_ref_repo(tmp_path / "untracked_repo")
+    subprocess.run(["git", "-C", str(repo), "rm", "-qf", "docs/REFERENCE.md"], check=True)
+    (repo / "backend" / "app").mkdir(parents=True)
+    (repo / "backend" / "app" / "base.py").write_text("BASE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "backend/app/base.py"], check=True)
+
+    (repo / "dist").mkdir()
+    (repo / "dist" / "ignored.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "backend" / "data" / "extra.json").write_text('{"ok": true}\n', encoding="utf-8")
+    for idx in range(6):
+        (repo / "backend" / "app" / f"u_{idx}.py").write_text(f"V = {idx}\n", encoding="utf-8")
+
+    gr._warn_untracked_files(repo)
+    warn_err = capsys.readouterr().err
+    assert "WARN_UNTRACKED: 6" in warn_err
+    assert "(+1 more)" in warn_err
+    assert "ignored.py" not in warn_err
+    assert "extra.json" not in warn_err
+
+    cli_warn = _run_gen_ref("--root", str(repo), "--check")
+    assert cli_warn.returncode == 0, cli_warn.stdout + cli_warn.stderr
+    assert "WARN_UNTRACKED:" in cli_warn.stderr
+
+    assert gr._run_check(repo / "dist" / "REFERENCE.md", "# ok\n", repo, check_drift=False) == 0
+    assert "WARN_UNTRACKED:" in capsys.readouterr().err
+
+    subprocess.run(["git", "-C", str(repo), "add", "backend/app"], check=True)
+    assert gr._run_check(repo / "dist" / "REFERENCE.md", "# ok\n", repo, check_drift=False) == 0
+    assert "WARN_UNTRACKED" not in capsys.readouterr().err
+    cli_clean = _run_gen_ref("--root", str(repo), "--check")
+    assert cli_clean.returncode == 0, cli_clean.stdout + cli_clean.stderr
+    assert "WARN_UNTRACKED" not in cli_clean.stderr
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gr.shutil, "which", lambda _cmd: None)
+        assert gr._git_ls_files(repo) is None
+        assert gr._list_untracked_source_files(repo) == []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            gr.subprocess,
+            "run",
+            lambda *_a, **_k: types.SimpleNamespace(returncode=1, stdout="", stderr="err"),
+        )
+        assert gr._git_ls_files(repo) is None
+        assert gr._list_untracked_source_files(repo) == []
+
+
+def test_combined_pytest_collect_only_and_register_run_exploits_option() -> None:
+    import importlib.util
+
+    support_path = REPO / "tests" / "_support.py"
+    spec = importlib.util.spec_from_file_location("_poa_support_cov_test", support_path)
+    assert spec is not None and spec.loader is not None
+    support = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(support)
+
+    class _DupParser:
+        def addoption(self, *_args: object, **_kwargs: object) -> None:
+            raise ValueError("option names {'--run-exploits'} already added")
+
+    class _BadParser:
+        def addoption(self, *_args: object, **_kwargs: object) -> None:
+            raise ValueError("invalid option")
+
+    support.register_run_exploits_option(_DupParser())
+    with pytest.raises(ValueError, match="invalid option"):
+        support.register_run_exploits_option(_BadParser())
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-q",
+            "--collect-only",
+            "tests/ci/test_reference_artifact.py",
+            "backend/tests/test_secret_store.py",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    assert "already added" not in combined
+

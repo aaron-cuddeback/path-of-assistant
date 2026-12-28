@@ -34,7 +34,7 @@ def release_stage_factory(
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--run-exploits", action="store_true", default=False)
+    _backend_test_support().register_run_exploits_option(parser)
 
 
 def _swap_env(updates: dict[str, str | None]) -> dict[str, str | None]:
