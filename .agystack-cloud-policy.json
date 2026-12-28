@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "cloud_swarm_allowed": true,
+  "privacy_tier": "zero-pii",
+  "public_repo_clone": true,
+  "max_tasks": 16,
+  "allowed_repos": [
+    "aaron-cuddeback/path-of-assistant"
+  ]
+}

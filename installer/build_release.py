@@ -76,6 +76,7 @@ EXCLUDED_EXACT = frozenset(
     {
         ".gitignore",
         ".gitattributes",
+        ".agystack-cloud-policy.json",
         "AGENTS.md",
         "CLAUDE.md",
         "Dockerfile",
