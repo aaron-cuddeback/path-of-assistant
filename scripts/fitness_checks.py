@@ -1030,6 +1030,26 @@ _F08_BANNED_SETUP_PATHS = (
 )
 
 
+_F08_INSTALLER_FILES = (
+    "installer/setup.sh",
+    "installer/setup.ps1",
+    "installer/install-linux.sh",
+    "installer/install-macos.sh",
+    "installer/PathOfAssistant.iss",
+)
+_F08_BANNED_SETUP_TOKENS = (
+    "antigravity.google",
+    "Google.AntigravityCLI",
+    "CLI_PROVIDER=agy",
+)
+_F08_WRAPPER_REQUIRED_EXCLUDES = (
+    ".quarantine",
+    ".agents",
+    ".claude",
+    "server_token",
+)
+
+
 def _check_one_setup_script(rel: str, text: str) -> str | None:
     if "ariftahab/path-of-assistant" in text:
         return (
@@ -1039,13 +1059,49 @@ def _check_one_setup_script(rel: str, text: str) -> str | None:
     for banned in _F08_BANNED_SETUP_PATHS:
         if banned in text:
             return f"{rel} leaks quarantined/agent-config path {banned!r} (remove non-shipped path from setup script)"
+    for token in _F08_BANNED_SETUP_TOKENS:
+        if token in text:
+            return f"{rel} still references removed CLI token {token!r}"
+    if "--require-hashes" not in text or "requirements.lock.txt" not in text:
+        return f"{rel} must install hash-locked dependencies from requirements.lock.txt with --require-hashes"
     return None
 
 
+def _check_one_installer_wrapper(rel: str, text: str) -> str | None:
+    if "ariftahab/path-of-assistant" in text:
+        return (
+            f"{rel} references upstream 'ariftahab/path-of-assistant' "
+            "(use fork slug 'aaron-cuddeback/path-of-assistant')"
+        )
+    for req in _F08_WRAPPER_REQUIRED_EXCLUDES:
+        if req not in text:
+            return f"{rel} missing required preserve/exclude pattern {req!r}"
+    return None
+
+
+def _check_inno_script(rel: str, text: str) -> str | None:
+    if "ariftahab/path-of-assistant" in text:
+        return (
+            f"{rel} references upstream 'ariftahab/path-of-assistant' "
+            "(use fork slug 'aaron-cuddeback/path-of-assistant')"
+        )
+    if "Antigravity sign-in" in text:
+        return f"{rel} still mentions removed 'Antigravity sign-in'"
+    return None
+
+
+def _check_f08_installer_file(rel: str, text: str) -> str | None:
+    if rel in ("installer/setup.sh", "installer/setup.ps1"):
+        return _check_one_setup_script(rel, text)
+    if rel in ("installer/install-linux.sh", "installer/install-macos.sh"):
+        return _check_one_installer_wrapper(rel, text)
+    return _check_inno_script(rel, text)
+
+
 def _check_f08_setup_scripts(snap: RepoSnapshot) -> str | None:
-    for rel in ("installer/setup.sh", "installer/setup.ps1"):
+    for rel in _F08_INSTALLER_FILES:
         if snap.has_file(rel):
-            err = _check_one_setup_script(rel, snap.text(rel))
+            err = _check_f08_installer_file(rel, snap.text(rel))
             if err:
                 return err
     return None

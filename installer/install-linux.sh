@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # One-command Linux installer for Path of Assistant:
-#   curl -fsSL https://raw.githubusercontent.com/ariftahab/path-of-assistant/main/installer/install-linux.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/aaron-cuddeback/path-of-assistant/main/installer/install-linux.sh | bash
 #
 # Safe to re-run for updates: never overwrites backend/.env, backend/data/sessions.db,
 # backend/data/app_settings.json, backend/data/pob_builds/, or backend/.venv/.
 set -euo pipefail
 
-REPO="ariftahab/path-of-assistant"
+REPO="aaron-cuddeback/path-of-assistant"
 INSTALL_DIR="${POA_INSTALL_DIR:-$HOME/.local/share/PathOfAssistant}"
 ASSET_NAME="PathOfAssistant-linux.tar.gz"
 VERSION=""
@@ -82,16 +82,26 @@ if [ -d "${SRC_DIR}/frontend/out" ] && [ -d "${INSTALL_DIR}/frontend/out" ]; the
     rm -rf "${INSTALL_DIR}/frontend/out"
 fi
 
-# Copy app files without touching protected user data (.env, .venv, sessions.db, settings, pob_builds)
+# Copy app files without touching protected user data (.env, .venv, sessions.db, settings, tokens, agent files)
 if command -v rsync >/dev/null 2>&1; then
     rsync -a \
         --exclude='.env' \
         --exclude='backend/.env' \
         --exclude='frontend/.env' \
         --exclude='frontend/.env.local' \
+        --exclude='.quarantine' \
+        --exclude='.agents' \
+        --exclude='.claude' \
+        --exclude='CLAUDE.md' \
+        --exclude='AGENTS.md' \
         --exclude='backend/.venv' \
         --exclude='backend/data/sessions.db*' \
         --exclude='backend/data/app_settings.json*' \
+        --exclude='backend/data/.app_settings.json.*' \
+        --exclude='backend/data/server_token*' \
+        --exclude='backend/data/.server_token.*' \
+        --exclude='backend/data/gemini_key*' \
+        --exclude='backend/data/.gemini_key.*' \
         --exclude='backend/data/pob_builds' \
         --exclude='backend/data/tmp_uploads' \
         --exclude='backend/data/*.log' \
@@ -105,8 +115,10 @@ else
             clean="${rel#./}"
             case "$clean" in
                 .env|backend/.env|frontend/.env|frontend/.env.local) continue ;;
-                backend/.venv/*|backend/data/sessions.db*|backend/data/app_settings.json*) continue ;;
-                backend/data/pob_builds/*|backend/data/tmp_uploads/*|backend/data/*.log) continue ;;
+                .quarantine|.quarantine/*|.agents|.agents/*|.claude|.claude/*|CLAUDE.md|AGENTS.md) continue ;;
+                backend/.venv/*|backend/data/sessions.db*|backend/data/app_settings.json*|backend/data/.app_settings.json.*) continue ;;
+                backend/data/server_token*|backend/data/.server_token.*|backend/data/gemini_key*|backend/data/.gemini_key.*) continue ;;
+                backend/data/pob_builds/*|backend/data/tmp_uploads/*|backend/data/*.log|backend/data/trade_price_state.*) continue ;;
             esac
             mkdir -p "${INSTALL_DIR}/$(dirname "$clean")"
             cp -p "$clean" "${INSTALL_DIR}/${clean}"

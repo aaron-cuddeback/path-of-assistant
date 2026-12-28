@@ -20,9 +20,9 @@ AppName=Path of Assistant
 AppVersion={#MyAppVersion}
 AppVerName=Path of Assistant {#MyAppVersion}
 AppPublisher=Arif Taha
-AppPublisherURL=https://pathofassistant.ariftahab.dev/
-AppSupportURL=https://github.com/ariftahab/path-of-assistant/issues
-AppUpdatesURL=https://github.com/ariftahab/path-of-assistant/releases
+AppPublisherURL=https://github.com/aaron-cuddeback/path-of-assistant
+AppSupportURL=https://github.com/aaron-cuddeback/path-of-assistant/issues
+AppUpdatesURL=https://github.com/aaron-cuddeback/path-of-assistant/releases
 DefaultDirName={localappdata}\PathOfAssistant
 DefaultGroupName=Path of Assistant
 PrivilegesRequired=lowest
@@ -57,7 +57,7 @@ Name: "{autoprograms}\Path of Assistant\Uninstall Path of Assistant"; Filename: 
 Name: "{autodesktop}\Path of Assistant"; Filename: "wscript.exe"; Parameters: """{app}\launch_app.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\assets\poe2-oracle.ico"; Comment: "Path of Assistant - Path of Exile 2 Build & Mechanics Companion"; Tasks: desktopicon
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\setup.ps1"" -SkipShortcuts"; Description: "Finish setup (Python, Antigravity sign-in, and launch)"; Flags: skipifsilent nowait
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\setup.ps1"" -SkipShortcuts"; Description: "Finish setup (Python and dependencies, and launch)"; Flags: skipifsilent nowait
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\stop_app.ps1"""; Flags: runhidden; RunOnceId: "StopPoAServer"
