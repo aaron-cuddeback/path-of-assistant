@@ -36,6 +36,10 @@ jobs:
         working-directory: frontend
         run: npm test
 
+      - name: Run frontend offline TypeScript shape gate
+        working-directory: frontend
+        run: npm run check:shape
+
       - name: Run frontend AST mutation tests
         working-directory: frontend
         run: npm run test:mutate
@@ -127,6 +131,11 @@ jobs:
         working-directory: frontend
         shell: pwsh
         run: npm test
+
+      - name: Run frontend offline TypeScript shape gate
+        working-directory: frontend
+        shell: pwsh
+        run: npm run check:shape
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
