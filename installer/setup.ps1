@@ -5,7 +5,7 @@ param(
     [switch]$NoPause
 )
 
-# Keep Continue so native tools writing warnings to stderr (pip, winget, agy)
+# Keep Continue so native tools writing warnings to stderr (pip, winget)
 # never trigger false terminating errors in Windows PowerShell 5.1.
 $ErrorActionPreference = "Continue"
 
@@ -24,7 +24,7 @@ $BackendDir = Join-Path $RootDir "backend"
 $DataDir = Join-Path $BackendDir "data"
 $VenvDir = Join-Path $BackendDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
-$RequirementsFile = Join-Path $BackendDir "requirements.txt"
+$RequirementsLockFile = Join-Path $BackendDir "requirements.lock.txt"
 $EnvExampleFile = Join-Path $BackendDir ".env.example"
 $EnvFile = Join-Path $BackendDir ".env"
 
@@ -94,13 +94,6 @@ function Update-SessionPath {
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311"),
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\Scripts")
     )
-    $wgPkgs = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
-    if (Test-Path $wgPkgs) {
-        $agyDirs = Get-ChildItem -Path $wgPkgs -Directory -Filter "Google.AntigravityCLI*" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -ExpandProperty FullName
-        if ($agyDirs) { $extra += $agyDirs }
-    }
     $parts = @($userPath, $machinePath) + $extra + @($env:PATH) |
         Where-Object { $_ } |
         ForEach-Object { $_ -split ';' } |
@@ -211,48 +204,6 @@ function Install-Python312 {
     return Find-PythonExe
 }
 
-function Find-AgyExe {
-    $cmd = Get-Command agy -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source -PathType Leaf)) {
-        return $cmd.Source
-    }
-
-    $linkPath = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\agy.exe"
-    if (Test-Path $linkPath -PathType Leaf) {
-        return $linkPath
-    }
-
-    $wgPkgs = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
-    if (Test-Path $wgPkgs) {
-        $found = Get-ChildItem -Path $wgPkgs -Directory -Filter "Google.AntigravityCLI*" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            ForEach-Object { Join-Path $_.FullName "agy.exe" } |
-            Where-Object { Test-Path $_ -PathType Leaf } |
-            Select-Object -First 1
-        if ($found) { return $found }
-    }
-
-    $userBin = Join-Path $env:USERPROFILE ".antigravity\bin\agy.exe"
-    if (Test-Path $userBin -PathType Leaf) {
-        return $userBin
-    }
-
-    return $null
-}
-
-function Install-AgyCli {
-    $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if (-not $winget) {
-        return $null
-    }
-    Write-Info "Installing Antigravity CLI (free Google AI engine)..."
-    Write-Log "Running winget install Google.AntigravityCLI"
-    # Out-Host keeps winget text on screen and out of the return value
-    & $winget.Source install --id Google.AntigravityCLI -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
-    Update-SessionPath
-    return Find-AgyExe
-}
-
 function Write-DefaultEnvFile {
     if (Test-Path $EnvFile) {
         Write-Ok "Keeping your existing backend/.env settings."
@@ -262,13 +213,9 @@ function Write-DefaultEnvFile {
         Stop-WithError "Missing backend/.env.example." "Re-run the Path of Assistant installer to restore the app files."
     }
     $content = [System.IO.File]::ReadAllText($EnvExampleFile, [System.Text.Encoding]::UTF8)
-    $content = $content -replace '(?m)^CLI_PROVIDER=.*$', 'CLI_PROVIDER=agy'
-    $content = $content -replace '(?m)^AGY_FAST_MODEL=.*$', 'AGY_FAST_MODEL=gemini-4-hydrogen-low'
-    $content = $content -replace '(?m)^AGY_AUTO_MODEL=.*$', 'AGY_AUTO_MODEL=gemini-4-hydrogen-medium'
-    $content = $content -replace '(?m)^AGY_DEEP_MODEL=.*$', 'AGY_DEEP_MODEL=gemini-4-hydrogen-high'
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($EnvFile, $content, $utf8NoBom)
-    Write-Ok "Created backend/.env with free Google (Antigravity) defaults."
+    Write-Ok "Created backend/.env (configure GEMINI_API_KEY here or in the in-app Settings dialog)."
 }
 
 function New-AppShortcuts {
@@ -304,8 +251,8 @@ Write-Log "Starting setup in $RootDir"
 
 Update-SessionPath
 
-# [1/5] Python 3.11+
-Write-Step "1/5" "Checking Python..."
+# [1/3] Python 3.11+
+Write-Step "1/3" "Checking Python..."
 $venvHealthy = $false
 if (Test-Path $VenvPython) {
     $venvCheck = Test-PythonCandidate $VenvPython
@@ -329,20 +276,8 @@ if (-not $venvHealthy) {
     Write-Ok "Python $($pythonInfo.Version) found."
 }
 
-# [2/5] Antigravity CLI (agy)
-Write-Step "2/5" "Checking Antigravity CLI (AI engine)..."
-$agyExe = Find-AgyExe
-if (-not $agyExe) {
-    $agyExe = Install-AgyCli
-}
-if (-not $agyExe) {
-    Stop-WithError "Antigravity CLI (agy) could not be installed automatically." `
-        "Please install 'App Installer' from the Microsoft Store (or download Antigravity CLI from https://antigravity.google/), then run Path of Assistant Setup again."
-}
-Write-Ok "Antigravity CLI found."
-
-# [3/5] Python venv, packages & .env
-Write-Step "3/5" "Setting up app environment..."
+# [2/3] Python venv, packages & .env
+Write-Step "2/3" "Setting up app environment..."
 if (-not $venvHealthy) {
     if (Test-Path $VenvDir) {
         Write-Info "Recreating virtual environment..."
@@ -358,7 +293,11 @@ if (-not $venvHealthy) {
 
 Write-Info "Installing app packages (first time takes 1-2 minutes)..."
 & $VenvPython -m pip install --upgrade pip --disable-pip-version-check --quiet 2>&1 | Out-Null
-& $VenvPython -m pip install --disable-pip-version-check -r $RequirementsFile
+if (-not (Test-Path $RequirementsLockFile)) {
+    Stop-WithError "Missing backend/requirements.lock.txt." `
+        "Re-run the Path of Assistant installer to restore hash-locked dependencies."
+}
+& $VenvPython -m pip install --disable-pip-version-check --require-hashes -r $RequirementsLockFile
 if ($LASTEXITCODE -ne 0) {
     Stop-WithError "Could not install Python packages." `
         "Check your internet connection and run Path of Assistant Setup again."
@@ -367,68 +306,8 @@ Write-Ok "App packages installed."
 
 Write-DefaultEnvFile
 
-# [4/5] Google Sign-In
-Write-Step "4/5" "Sign in with Google..."
-$signedIn = $false
-try {
-    & $agyExe login --status 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { $signedIn = $true }
-} catch {}
-
-if ($signedIn) {
-    Write-Ok "Already signed in to Google."
-} else {
-    Write-Host ""
-    Write-Host "  A browser window will open so you can sign in with your free Google account." -ForegroundColor Cyan
-    Write-Host "  No paid AI subscription or API key is needed." -ForegroundColor Gray
-    Write-Host ""
-    $loginArgs = @("login")
-    while (-not $signedIn) {
-        & $agyExe @loginArgs
-        try {
-            & $agyExe login --status 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { $signedIn = $true }
-        } catch {}
-        if ($signedIn) {
-            Write-Ok "Signed in to Google."
-            break
-        }
-        if ($NoPause) {
-            Write-WarnLine "Google sign-in was not completed. You can sign in later by running 'agy login'."
-            break
-        }
-        Write-Host ""
-        Write-Host "  Sign-in did not finish. What would you like to do?" -ForegroundColor Yellow
-        Write-Host "    [Enter] Try again in the browser"
-        Write-Host "    [C]     Sign in with a code (open a link yourself, then paste the code here)"
-        Write-Host "    [N]     Skip for now"
-        $answer = Read-Host "  Your choice"
-        if ($answer -match '^[nN]') {
-            Write-WarnLine "Skipped sign-in for now. The overlay still works, and you can sign in later by running 'agy login' (or 'agy login --no-browser')."
-            break
-        }
-        # Re-chosen on every failure, so Enter goes back to the browser after a code attempt
-        $loginArgs = @("login")
-        if ($answer -match '^\s*[cC]') { $loginArgs += "--no-browser" }
-    }
-}
-
-# Verify agy models quietly so any first-run issue is logged
-if ($signedIn) {
-    try {
-        $modelsOut = & $agyExe models 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log "agy models check succeeded."
-        } else {
-            Write-Log "agy models returned exit code ${LASTEXITCODE}: $modelsOut"
-        }
-    } catch {
-        Write-Log "agy models check error: $($_.Exception.Message)"
-    }
-}
-
-# [5/5] Shortcuts & Launch
-Write-Step "5/5" "Finishing up..."
+# [3/3] Shortcuts & Launch
+Write-Step "3/3" "Finishing up..."
 if (-not $SkipShortcuts) {
     New-AppShortcuts
 }
@@ -453,6 +332,7 @@ if (-not $SkipLaunch) {
     Write-Host ""
     if ($ready) {
         Write-Host "All done! Path of Assistant is open." -ForegroundColor Green
+        Write-Host "Configure GEMINI_API_KEY in the in-app Settings dialog or backend/.env to enable AI chat." -ForegroundColor White
         Write-Host "You can open it anytime from the Path of Assistant icon on your Desktop." -ForegroundColor White
     } else {
         Write-Host "Setup finished! Open Path of Assistant from your Desktop icon." -ForegroundColor Green

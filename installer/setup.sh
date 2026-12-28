@@ -3,15 +3,11 @@ set -uo pipefail
 
 SKIP_SHORTCUTS=0
 SKIP_LAUNCH=0
-SKIP_LOGIN=0
-NON_INTERACTIVE=0
-
 for arg in "$@"; do
     case "$arg" in
         --skip-shortcuts) SKIP_SHORTCUTS=1 ;;
         --skip-launch) SKIP_LAUNCH=1 ;;
-        --skip-login) SKIP_LOGIN=1 ;;
-        --non-interactive) NON_INTERACTIVE=1 ;;
+        --skip-login|--non-interactive) ;;
     esac
 done
 
@@ -22,7 +18,6 @@ DATA_DIR="${BACKEND_DIR}/data"
 VENV_DIR="${BACKEND_DIR}/.venv"
 VENV_PYTHON="${VENV_DIR}/bin/python"
 REQUIREMENTS_LOCK_FILE="${BACKEND_DIR}/requirements.lock.txt"
-REQUIREMENTS_FILE="${BACKEND_DIR}/requirements.txt"
 ENV_EXAMPLE_FILE="${BACKEND_DIR}/.env.example"
 ENV_FILE="${BACKEND_DIR}/.env"
 
@@ -192,40 +187,6 @@ find_luajit() {
     find_linux_luajit
 }
 
-configured_provider() {
-    if [ -f "$ENV_FILE" ]; then
-        local p
-        p="$(grep -E '^CLI_PROVIDER=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '[:space:]')"
-        if [ -n "$p" ]; then
-            echo "$p"
-            return 0
-        fi
-    fi
-    echo "agy"
-}
-
-find_agy() {
-    local path_cand p
-    path_cand="$(command -v agy 2>/dev/null)"
-    for p in "$path_cand" "$HOME/.local/bin/agy" "$HOME/.antigravity/bin/agy"; do
-        if [ -x "$p" ]; then
-            echo "$p"
-            return 0
-        fi
-    done
-    return 1
-}
-
-install_agy() {
-    if ! command -v curl >/dev/null 2>&1; then
-        warn_msg "curl is not installed; cannot auto-install Antigravity CLI (agy)."
-        return 1
-    fi
-    info_msg "Installing Antigravity CLI (free Google AI engine)..."
-    log_msg "Running official Antigravity CLI installer"
-    curl -fsSL https://antigravity.google/cli/install.sh | bash >>"$LOG_FILE" 2>&1
-}
-
 write_default_env() {
     if [ -f "$ENV_FILE" ]; then
         ok_msg "Keeping your existing backend/.env settings."
@@ -234,17 +195,9 @@ write_default_env() {
     if [ ! -f "$ENV_EXAMPLE_FILE" ]; then
         die_msg "Missing backend/.env.example." "Re-extract Path of Assistant to restore the app files."
     fi
-    "$VENV_PYTHON" -c '
-import re, sys
-src, dst = sys.argv[1], sys.argv[2]
-text = open(src, encoding="utf-8").read()
-text = re.sub(r"(?m)^CLI_PROVIDER=.*$", "CLI_PROVIDER=agy", text)
-text = re.sub(r"(?m)^AGY_FAST_MODEL=.*$", "AGY_FAST_MODEL=gemini-4-hydrogen-low", text)
-text = re.sub(r"(?m)^AGY_AUTO_MODEL=.*$", "AGY_AUTO_MODEL=gemini-4-hydrogen-medium", text)
-text = re.sub(r"(?m)^AGY_DEEP_MODEL=.*$", "AGY_DEEP_MODEL=gemini-4-hydrogen-high", text)
-open(dst, "w", encoding="utf-8", newline="\n").write(text)
-' "$ENV_EXAMPLE_FILE" "$ENV_FILE"
-    ok_msg "Created backend/.env with free Google (Antigravity) defaults."
+    cp "$ENV_EXAMPLE_FILE" "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    ok_msg "Created backend/.env (configure GEMINI_API_KEY here or in the in-app Settings dialog)."
 }
 
 populate_iconset_sizes() {
@@ -363,8 +316,8 @@ echo "=================================================="
 info_msg "Install folder: ${ROOT_DIR}"
 log_msg "Starting ${OS_LABEL} setup in ${ROOT_DIR}"
 
-# [1/5] Python 3.11+
-step_msg "1/5" "Checking Python 3.11+..."
+# [1/4] Python 3.11+
+step_msg "1/4" "Checking Python 3.11+..."
 VENV_HEALTHY=0
 if check_python_candidate "$VENV_PYTHON"; then
     VENV_VER="$("$VENV_PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
@@ -383,26 +336,8 @@ if [ "$VENV_HEALTHY" -eq 0 ]; then
     ok_msg "Python ${PY_VER} found (${PYTHON_EXE})."
 fi
 
-# [2/5] AI CLI & optional LuaJIT for PoB2 calc engine
-step_msg "2/5" "Checking AI CLI & PoB2 calc runtime..."
-PROVIDER="$(configured_provider)"
-AGY_BIN=""
-if [ "$PROVIDER" = "agy" ]; then
-    AGY_BIN="$(find_agy || true)"
-    if [ -z "$AGY_BIN" ]; then
-        install_agy || true
-        AGY_BIN="$(find_agy || true)"
-    fi
-    if [ -n "$AGY_BIN" ]; then
-        ok_msg "Antigravity CLI found (${AGY_BIN})."
-    else
-        warn_msg "Antigravity CLI (agy) could not be installed automatically."
-        info_msg "Install it manually with: curl -fsSL https://antigravity.google/cli/install.sh | bash"
-        info_msg "Or switch to another local CLI (codex, opencode, cursor, claude, etc.) in Settings."
-    fi
-else
-    ok_msg "Keeping configured CLI provider: ${PROVIDER}"
-fi
+# [2/4] Optional LuaJIT for PoB2 calc engine
+step_msg "2/4" "Checking PoB2 calc runtime..."
 
 if find_luajit; then
     ok_msg "LuaJIT (libluajit-5.1) found — PoB2 calc engine ready (Item Ratings, Upgrades, exact DPS swaps)."
@@ -412,8 +347,8 @@ else
     info_msg "  ${LUA_HINT}"
 fi
 
-# [3/5] Python venv, packages & .env
-step_msg "3/5" "Setting up app environment..."
+# [3/4] Python venv, packages & .env
+step_msg "3/4" "Setting up app environment..."
 if [ "$VENV_HEALTHY" -eq 0 ]; then
     if [ -d "$VENV_DIR" ]; then
         info_msg "Recreating virtual environment..."
@@ -443,13 +378,11 @@ fi
 
 info_msg "Installing Python packages (first time takes 1-2 minutes)..."
 "$VENV_PYTHON" -m pip install --upgrade pip --disable-pip-version-check --quiet >>"$LOG_FILE" 2>&1 || true
-if [ -f "$REQUIREMENTS_LOCK_FILE" ]; then
-    PIP_INSTALL_OK=0
-    "$VENV_PYTHON" -m pip install --disable-pip-version-check --require-hashes -r "$REQUIREMENTS_LOCK_FILE" && PIP_INSTALL_OK=1
-else
-    PIP_INSTALL_OK=0
-    "$VENV_PYTHON" -m pip install --disable-pip-version-check -r "$REQUIREMENTS_FILE" && PIP_INSTALL_OK=1
+if [ ! -f "$REQUIREMENTS_LOCK_FILE" ]; then
+    die_msg "Missing backend/requirements.lock.txt." "Re-extract Path of Assistant to restore hash-locked dependencies."
 fi
+PIP_INSTALL_OK=0
+"$VENV_PYTHON" -m pip install --disable-pip-version-check --require-hashes -r "$REQUIREMENTS_LOCK_FILE" && PIP_INSTALL_OK=1
 if [ "$PIP_INSTALL_OK" -eq 0 ]; then
     die_msg "Could not install Python packages." "Check your internet connection and re-run ${SCRIPT_DIR}/setup.sh."
 fi
@@ -464,7 +397,7 @@ if [ ! -f "${ROOT_DIR}/frontend/out/index.html" ]; then
         (
             cd "${ROOT_DIR}/frontend"
             if [ ! -d "node_modules" ]; then
-                npm ci --no-audit --no-fund
+                npm ci --ignore-scripts --no-audit --no-fund
             fi
             NEXT_PUBLIC_API_URL="" npm run build
         ) || die_msg "Frontend build failed." "Run 'cd frontend && npm install && NEXT_PUBLIC_API_URL=\"\" npm run build' manually."
@@ -475,55 +408,8 @@ if [ ! -f "${ROOT_DIR}/frontend/out/index.html" ]; then
     fi
 fi
 
-# [4/5] Google Sign-In (only when using agy)
-step_msg "4/5" "Checking AI sign-in..."
-if [ "$PROVIDER" != "agy" ] || [ -z "$AGY_BIN" ]; then
-    info_msg "Skipping Antigravity sign-in (provider=${PROVIDER})."
-elif [ "$SKIP_LOGIN" -eq 1 ]; then
-    info_msg "Skipping sign-in (--skip-login). Run 'agy login' whenever ready."
-else
-    SIGNED_IN=0
-    if "$AGY_BIN" login --status >/dev/null 2>&1; then
-        SIGNED_IN=1
-        ok_msg "Already signed in to Google."
-    elif [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
-        warn_msg "Not signed in to Antigravity yet. Run 'agy login' in a terminal to enable AI chat."
-    else
-        echo ""
-        echo "  A browser window will open so you can sign in with your free Google account."
-        echo "  No paid AI subscription or API key is needed."
-        echo ""
-        LOGIN_ARGS=(login)
-        while [ "$SIGNED_IN" -eq 0 ]; do
-            "$AGY_BIN" "${LOGIN_ARGS[@]}" || true
-            if "$AGY_BIN" login --status >/dev/null 2>&1; then
-                SIGNED_IN=1
-                ok_msg "Signed in to Google."
-                break
-            fi
-            echo ""
-            echo "  Sign-in did not finish. What would you like to do?"
-            echo "    [Enter] Try again in the browser"
-            echo "    [C]     Sign in with a code (open a link yourself, then paste the code here)"
-            echo "    [N]     Skip for now"
-            printf '  Your choice: '
-            read -r answer || answer="n"
-            if [[ "$answer" =~ ^[nN] ]]; then
-                warn_msg "Skipped sign-in for now. You can sign in later by running 'agy login' (or 'agy login --no-browser')."
-                break
-            fi
-            # Re-chosen on every failure, so Enter goes back to the browser after a code attempt
-            if [[ "$answer" =~ ^[[:space:]]*[cC] ]]; then
-                LOGIN_ARGS=(login --no-browser)
-            else
-                LOGIN_ARGS=(login)
-            fi
-        done
-    fi
-fi
-
-# [5/5] Shortcuts & Launch
-step_msg "5/5" "Finishing up..."
+# [4/4] Shortcuts & Launch
+step_msg "4/4" "Finishing up..."
 if [ "$SKIP_SHORTCUTS" -eq 0 ]; then
     install_shortcuts
 fi
@@ -533,6 +419,7 @@ if [ "$SKIP_LAUNCH" -eq 0 ]; then
     "${ROOT_DIR}/launch_app.sh"
     echo ""
     echo "All done! Path of Assistant is ready at http://127.0.0.1:8765"
+    echo "Configure GEMINI_API_KEY in the in-app Settings dialog or backend/.env to enable AI chat."
     echo "Launch anytime from your Applications menu or by running: path-of-assistant"
     log_msg "Setup finished."
 else

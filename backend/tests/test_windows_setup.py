@@ -31,7 +31,6 @@ function Write-Log {}
 function Write-WarnLine {}
 function Update-SessionPath {}
 function Invoke-WebRequest { throw "no network in tests" }
-function Find-AgyExe { if ($env:POA_FOUND) { return "C:\fake\agy.exe" }; return $null }
 function Find-PythonExe { if ($env:POA_FOUND) { return @{ Path = "C:\fake\python.exe"; Version = "3.12.10" } }; return $null }
 $result = & $env:POA_FUNCTION
 $type = if ($null -eq $result) { "null" } else { $result.GetType().Name }
@@ -68,17 +67,26 @@ def run_install(tmp_path, function, found):
     return json.loads(result.read_text())
 
 
-def test_agy_install_returns_only_the_path(tmp_path):
-    assert run_install(tmp_path, "Install-AgyCli", found=True) == {
-        "type": "String",
-        "text": r"C:\fake\agy.exe",
-    }
-
-
 def test_python_install_returns_only_the_python_info(tmp_path):
     assert run_install(tmp_path, "Install-Python312", found=True)["type"] == "Hashtable"
 
 
-@pytest.mark.parametrize("function", ["Install-AgyCli", "Install-Python312"])
-def test_failed_install_returns_null(tmp_path, function):
-    assert run_install(tmp_path, function, found=False)["type"] == "null"
+def test_failed_install_returns_null(tmp_path):
+    assert run_install(tmp_path, "Install-Python312", found=False)["type"] == "null"
+
+
+def test_setup_ps1_parses_cleanly_in_powershell():
+    cmd = (
+        "$errs = $null; "
+        "[System.Management.Automation.Language.Parser]::ParseFile($env:POA_SETUP, [ref]$null, [ref]$errs) | Out-Null; "
+        "if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+        env={**os.environ, "POA_SETUP": str(SETUP_PS1)},
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
