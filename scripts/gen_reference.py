@@ -39,52 +39,34 @@ def _is_top_level_data_json(rel: str) -> bool:
     return rel.startswith("backend/data/") and rel.endswith(".json") and "/" not in rel[13:]
 
 
-def _add_untracked_data_files(root: Path, git_bin: str, base_files: set[str]) -> None:
-    extra = subprocess.run(
-        [git_bin, "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", "backend/data/*.json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if extra.returncode != 0:
-        return
-    for line in extra.stdout.splitlines():
-        rel = line.strip()
-        if _is_top_level_data_json(rel):
-            base_files.add(rel)
+def _git_ls_files(root: Path, *args: str) -> list[str] | None:
+    git_bin = shutil.which("git")
+    if not git_bin or not (root / ".git").exists():
+        return None
+    proc = subprocess.run([git_bin, "-C", str(root), "ls-files", *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 def _git_tracked_files(root: Path) -> list[str] | None:
-    git_bin = shutil.which("git")
-    if not git_bin or not (root / ".git").exists():
+    tracked = _git_ls_files(root)
+    if tracked is None:
         return None
-    proc = subprocess.run([git_bin, "-C", str(root), "ls-files"], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        return None
-    base_files = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    _add_untracked_data_files(root, git_bin, base_files)
+    base_files = set(tracked)
+    for rel in _git_ls_files(root, "--others", "--exclude-standard", "--", "backend/data/*.json") or ():
+        if _is_top_level_data_json(rel):
+            base_files.add(rel)
     return sorted(base_files)
 
 
-def _is_skipped_untracked(rel: str) -> bool:
-    if not rel or _is_top_level_data_json(rel):
-        return True
-    return any(part in SKIP_DIRS for part in rel.split("/"))
-
-
 def _list_untracked_source_files(root: Path) -> list[str]:
-    git_bin = shutil.which("git")
-    if not git_bin or not (root / ".git").exists():
-        return []
-    proc = subprocess.run(
-        [git_bin, "-C", str(root), "ls-files", "--others", "--exclude-standard"],
-        capture_output=True,
-        text=True,
-        check=False,
+    untracked = _git_ls_files(root, "--others", "--exclude-standard") or []
+    return sorted(
+        rel
+        for rel in untracked
+        if not _is_top_level_data_json(rel) and not any(part in SKIP_DIRS for part in rel.split("/"))
     )
-    if proc.returncode != 0:
-        return []
-    return sorted(rel for line in proc.stdout.splitlines() if not _is_skipped_untracked(rel := line.strip()))
 
 
 def _walk_repo_files(root: Path) -> list[str]:
@@ -258,14 +240,7 @@ def _append_data_and_frontend_sections(
     fe_configs, fe_pages, fe_fonts = fe_inv
     lines.extend(["", "## Game data tables (`backend/data/*.json`)", "", "| File | Bytes | Shape | SHA-256 (16 hex) |", "| --- | ---: | --- | --- |"])
     lines.extend(f"| `{rel}` | {size} | {count_desc} | `{sha}` |" for rel, size, count_desc, sha in data_rows)
-    lines.extend([
-        "",
-        "## Frontend static export inventory",
-        "",
-        f"- Config files `{', '.join(fe_configs) or 'none'}`",
-        f"- App routes `{', '.join(fe_pages) or 'none'}`",
-        f"- Vendored fonts `{', '.join(fe_fonts) or 'none'}`",
-    ])
+    lines.extend(["", "## Frontend static export inventory", "", f"- Config files `{', '.join(fe_configs) or 'none'}`", f"- App routes `{', '.join(fe_pages) or 'none'}`", f"- Vendored fonts `{', '.join(fe_fonts) or 'none'}`"])
 
 
 def _append_security_sections(
@@ -294,29 +269,11 @@ def generate_markdown(root: Path) -> str:
     preload = [r for r in tracked if _is_top_level_data_json(r) or _is_backend_source(r) or _is_domain_source(r)]
     raw_map = _load_bytes_map(root, preload)
     groups = Counter(rel.split("/", 1)[0] if "/" in rel else "(root)" for rel in tracked)
-    lines: list[str] = [
-        "# Path of Assistant Reference",
-        "",
-        "Generated deterministically by `scripts/gen_reference.py` as a build artifact. Do not commit to git.",
-        "Run `python scripts/gen_reference.py --write` to generate locally.",
-        "",
-        "## Tracked file counts",
-        "",
-        f"Total tracked files `{len(tracked)}`.",
-        "",
-        "| Area | Files |",
-        "| --- | ---: |",
-    ]
+    lines: list[str] = ["# Path of Assistant Reference", "", "Generated deterministically by `scripts/gen_reference.py` as a build artifact. Do not commit to git.", "Run `python scripts/gen_reference.py --write` to generate locally.", "", "## Tracked file counts", "", f"Total tracked files `{len(tracked)}`.", "", "| Area | Files |", "| --- | ---: |"]
     lines.extend(f"| `{area}` | {groups[area]} |" for area in sorted(groups))
     _append_data_and_frontend_sections(lines, _collect_data_tables(root, tracked, raw_map), _frontend_inventory(root))
     excluded, protected = _collect_release_exclusions(root)
-    _append_security_sections(
-        lines,
-        _collect_native_hooks(root, tracked, raw_map),
-        _collect_domains(root, tracked, raw_map),
-        excluded=excluded,
-        protected=protected,
-    )
+    _append_security_sections(lines, _collect_native_hooks(root, tracked, raw_map), _collect_domains(root, tracked, raw_map), excluded=excluded, protected=protected)
     return "\n".join(lines)
 
 
@@ -345,10 +302,7 @@ def check_frontend_out(root: Path) -> str | None:
 
 
 def _is_reference_tracked(root: Path) -> bool:
-    git_bin = shutil.which("git")
-    if not git_bin or not (root / ".git").exists():
-        return False
-    return subprocess.run([git_bin, "-C", str(root), "ls-files", "--error-unmatch", "docs/REFERENCE.md"], capture_output=True, text=True, check=False).returncode == 0
+    return _git_ls_files(root, "--error-unmatch", "docs/REFERENCE.md") is not None
 
 
 def _check_drift(out_path: Path, generated: str, target_root: Path) -> int:
