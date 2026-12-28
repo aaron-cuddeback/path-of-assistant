@@ -278,7 +278,8 @@ def _check_fn_signature_ceiling(rel: str, fn: _FuncNode) -> str | None:
     counted, scalars, typed = counts
     return (
         f"{rel}:{fn.lineno}: {fn.name} takes {counted} > ceiling {limit} positional parameters "
-        f"({scalars}/{typed} scalar/str; group related scalars into a frozen @dataclass or make trailing flags keyword-only after '*')"
+        f"({scalars}/{typed} scalar/str; group related scalars into a frozen @dataclass; "
+        "do NOT insert bare '*' for keyword-only params on functions/methods with positional callers — check scripts/check_call_contracts.py)"
     )
 
 
