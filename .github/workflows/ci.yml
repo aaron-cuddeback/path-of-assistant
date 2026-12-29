@@ -1,4 +1,4 @@
-name: Hardened CI (Linux & Windows)
+name: Hardened CI (Linux, Windows & macOS)
 
 on:
   push:
@@ -55,6 +55,13 @@ jobs:
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
+      - name: Install LuaJIT runtime and verify version
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y luajit libluajit-5.1-2
+          luajit -v
+
       - name: Check shell script syntax
         run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-linux.sh
 
@@ -85,7 +92,7 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run backend test suite
-        run: python -m pytest -q -rs backend/tests
+        run: python -m pytest -q -rs backend/tests --junitxml "${RUNNER_TEMP}/junit-backend.xml"
 
       - name: Cache TLC (tla2tools v1.7.4)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,7 +123,10 @@ jobs:
           TLA2TOOLS="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar" JAVA="$(command -v java)" python scripts/verify_token_tla.py
 
       - name: Run security, characterization, differential, and CI mutation suites
-        run: python -m pytest -v -rs tests/security tests/characterization tests/differential tests/ci
+        run: python -m pytest -v -rs --junitxml "${RUNNER_TEMP}/junit-suites.xml" tests/security tests/characterization tests/differential tests/ci
+
+      - name: Enforce unwaived-skip gate on Linux
+        run: python scripts/check_unwaived_skips.py --os linux --junitxml "${RUNNER_TEMP}/junit-backend.xml" --junitxml "${RUNNER_TEMP}/junit-suites.xml"
 
   windows:
     runs-on: windows-latest
@@ -165,6 +175,24 @@ jobs:
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
+      - name: Build LuaJIT 2.1 from pinned commit with MSVC and verify version
+        shell: pwsh
+        run: |
+          $ljRoot = Join-Path $env:RUNNER_TEMP "luajit-src"
+          git clone https://github.com/LuaJIT/LuaJIT.git $ljRoot
+          git -C $ljRoot checkout b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $ljSrc = Join-Path $ljRoot "src"
+          cmd /c "call `"$vcvars`" && cd /d `"$ljSrc`" && msvcbuild.bat"
+          if ($LASTEXITCODE -ne 0) { throw "LuaJIT msvcbuild.bat failed with exit $LASTEXITCODE" }
+          $ljSrc | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "POA_LUAJIT_LIB=$(Join-Path $ljSrc 'lua51.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $ljSrc "luajit.exe") -v
+          if ($LASTEXITCODE -ne 0) { throw "luajit.exe -v failed" }
+
       - name: Run fast CI fitness checks
         shell: pwsh
         run: python scripts/fitness_checks.py
@@ -183,14 +211,125 @@ jobs:
 
       - name: Run backend tests on Windows
         shell: pwsh
-        run: python -m pytest -q -rs backend/tests
+        run: python -m pytest -q -rs backend/tests --junitxml "$env:RUNNER_TEMP\junit-backend.xml"
 
       - name: Run security, characterization, differential, and CI suites on Windows
         shell: pwsh
-        run: python -m pytest -v -rs tests/security tests/characterization tests/differential tests/ci
+        run: python -m pytest -v -rs --junitxml "$env:RUNNER_TEMP\junit-suites.xml" tests/security tests/characterization tests/differential tests/ci
+
+      - name: Enforce unwaived-skip gate on Windows
+        shell: pwsh
+        run: python scripts/check_unwaived_skips.py --os windows --junitxml "$env:RUNNER_TEMP\junit-backend.xml" --junitxml "$env:RUNNER_TEMP\junit-suites.xml"
 
       - name: Smoke-test Windows zip bundle exclusions and allowlist
         shell: pwsh
         run: |
           python installer/build_release.py --platform windows
           python installer/build_release.py --verify-archive dist/PathOfAssistant-win.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build static frontend offline (no lifecycle scripts, no retries)
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx tsc --noEmit
+          NEXT_PUBLIC_API_URL="" npm run build
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Run frontend offline TypeScript shape gate
+        working-directory: frontend
+        run: npm run check:shape
+
+      - name: Run frontend AST mutation tests
+        working-directory: frontend
+        run: npm run test:mutate
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.lock.txt
+
+      - name: Install hash-locked runtime dependencies and pinned dev checks
+        run: |
+          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
+
+      - name: Install LuaJIT via Homebrew and verify version
+        run: |
+          set -euo pipefail
+          brew install luajit
+          luajit -v
+          LJ_DYLIB="$(find "$(brew --prefix luajit)/lib" -maxdepth 1 -name 'libluajit-5.1*.dylib' | head -n 1)"
+          test -n "$LJ_DYLIB"
+          echo "POA_LUAJIT_LIB=$LJ_DYLIB" >> "$GITHUB_ENV"
+
+      - name: Check macOS shell script syntax
+        run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-macos.sh
+
+      - name: Run fast CI fitness checks
+        run: python scripts/fitness_checks.py
+
+      - name: Check cross-module positional call contracts and exports
+        run: python scripts/check_call_contracts.py
+
+      - name: Generate reference inventory artifact and verify invariants
+        run: python scripts/gen_reference.py --write --output dist/REFERENCE.md --check --check-frontend-out
+
+      - name: Enforce diagnostic baseline ratchet
+        run: python scripts/check_diagnostic_ratchet.py --check --python "$(which python)"
+
+      - name: Run backend test suite on macOS
+        run: python -m pytest -q -rs backend/tests --junitxml "${RUNNER_TEMP}/junit-backend.xml"
+
+      - name: Cache TLC (tla2tools v1.7.4)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/tlaplus/tla2tools-v1.7.4.jar
+          key: tla2tools-v1.7.4-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+      - name: Download and verify TLC jar on macOS
+        run: |
+          set -euo pipefail
+          JAR="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar"
+          mkdir -p "$(dirname "$JAR")"
+          if [ ! -f "$JAR" ]; then
+            curl -fsSL --retry 3 -o "$JAR" "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          fi
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $JAR" | shasum -a 256 -c -
+          echo "TLA2TOOLS=$JAR" >> "$GITHUB_ENV"
+
+      - name: Verify PoBEngine TLA+ model and live traces with TLC on macOS
+        run: |
+          set -euo pipefail
+          java -version
+          TLA2TOOLS="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar" JAVA="$(command -v java)" python scripts/verify_pob_tla_traces.py
+
+      - name: Verify TokenSecretStore TLA+ model and negative mutants with TLC on macOS
+        run: |
+          set -euo pipefail
+          TLA2TOOLS="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar" JAVA="$(command -v java)" python scripts/verify_token_tla.py
+
+      - name: Run security, characterization, differential, and CI mutation suites on macOS
+        run: python -m pytest -v -rs --junitxml "${RUNNER_TEMP}/junit-suites.xml" tests/security tests/characterization tests/differential tests/ci
+
+      - name: Enforce unwaived-skip gate on macOS
+        run: python scripts/check_unwaived_skips.py --os macos --junitxml "${RUNNER_TEMP}/junit-backend.xml" --junitxml "${RUNNER_TEMP}/junit-suites.xml"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import re
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -18,16 +17,25 @@ else:
         raise RuntimeError("Missing _fitness_common.py")
     _FC = importlib.util.module_from_spec(_FC_SPEC)
     _FC_SPEC.loader.exec_module(_FC)
-_is_obj_dict = _FC.is_obj_dict
 _push_ast_children = _FC.push_ast_children
 
 _IMP = _FC.load_sib(__file__, "_fitness_f12_imports.py", "_poa_fitness_f12_imports")
-_module_from_rel = _IMP._module_from_rel
+_WAV = _FC.load_sib(__file__, "_fitness_f12_waves.py", "_poa_fitness_f12_waves")
 _collect_f12_candidates = _IMP._collect_f12_candidates
 _collect_py_files_and_mods = _IMP._collect_py_files_and_mods
-_extract_file_imports = _IMP._extract_file_imports
 _propagate_reexports = _IMP._propagate_reexports
+_is_test_py_file = _IMP._is_test_py_file
+_format_unused_exports = _IMP._format_unused_exports
+_propagate_mod_reexports = _IMP._propagate_mod_reexports
+_resolve_mod_chain = _IMP._resolve_mod_chain
+_mod_reaches = _WAV._mod_reaches
+_build_f12_non_test_re = _WAV._build_f12_non_test_re
+_parse_f12_trees = _WAV._parse_f12_trees
+_select_f12_non_test_batch = _WAV._select_f12_non_test_batch
+_add_mod_parts = _WAV._add_mod_parts
+_activate_reexp_mods = _WAV._activate_reexp_mods
 _ParseFn = Callable[[str, str], ast.Module]
+
 
 def _attr_chain(expr: ast.expr) -> str | None:
     parts: list[str] = []
@@ -41,16 +49,19 @@ def _attr_chain(expr: ast.expr) -> str | None:
     return None
 
 
-def _resolve_attr_candidate(cur: ast.Attribute, alias_map: dict[str, str], resolved_sym: dict[tuple[str, str], tuple[str, str]]) -> tuple[str, str] | None:
+def _resolve_attr_candidate(
+    cur: ast.Attribute,
+    alias_map: dict[str, str],
+    resolved_sym: dict[tuple[str, str], tuple[str, str]],
+    sym_map: dict[str, tuple[str, str]] | None = None,
+    resolved_mods: dict[tuple[str, str], str] | None = None,
+) -> tuple[str, str] | None:
     chain = _attr_chain(cur.value)
     if chain is None:
         return None
-    chain = chain.removeprefix("backend.")
-    resolved_mod = alias_map.get(chain)
-    if resolved_mod is None and "." in chain:
-        head, rest = chain.split(".", 1)
-        if head in alias_map:
-            resolved_mod = f"{alias_map[head]}.{rest}"
+    resolved_mod = _resolve_mod_chain(
+        chain.removeprefix("backend."), sym_map or {}, alias_map, resolved_mods or {},
+    )
     return resolved_sym.get((resolved_mod, cur.attr)) if resolved_mod is not None else None
 
 
@@ -63,15 +74,22 @@ def _record_candidate_edge(target_cand: tuple[str, str] | None, owner: tuple[str
         edges.setdefault(owner, set()).add(target_cand)
 
 
-type _F12Ctx = tuple[dict[tuple[str, str], tuple[str, int]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], tuple[str, str]], set[str]]
+type _F12Ctx = tuple[
+    dict[tuple[str, str], tuple[str, int]],
+    dict[str, tuple[str, str]],
+    dict[str, str],
+    dict[tuple[str, str], tuple[str, str]],
+    set[str],
+    dict[tuple[str, str], str],
+]
 type _F12State = tuple[dict[tuple[str, str], tuple[str, int]], dict[str, dict[str, tuple[str, str]]], dict[str, dict[str, str]], dict[tuple[str, str], tuple[str, str]]]
 type _F12Graph = tuple[set[tuple[str, str]], dict[tuple[str, str], set[tuple[str, str]]]]
 
 
 def _resolve_load_candidate(cur: ast.Name | ast.Attribute, mod: str, context: _F12Ctx) -> tuple[str, str] | None:
-    candidates, sym_map, alias_map, resolved_sym, local_priv = context
+    candidates, sym_map, alias_map, resolved_sym, local_priv, resolved_mods = context
     if isinstance(cur, ast.Attribute):
-        return _resolve_attr_candidate(cur, alias_map, resolved_sym)
+        return _resolve_attr_candidate(cur, alias_map, resolved_sym, sym_map, resolved_mods)
     if (mod, cur.id) in candidates or cur.id in local_priv:
         return (mod, cur.id)
     mapped = sym_map.get(cur.id)
@@ -107,13 +125,56 @@ def _scan_scope(node: ast.AST, scope: tuple[str, tuple[str, str] | None], contex
         _push_ast_children(cur, stack, _F12_AST_FIELDS)
 
 
-def _priv_assign_name(stmt: ast.stmt) -> str | None:
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-        return None
-    tgt = stmt.targets[0]
-    if not isinstance(tgt, ast.Name) or not tgt.id.startswith("_"):
-        return None
-    return None if isinstance(stmt.value, ast.Call) else tgt.id
+def _priv_assign_names(stmt: ast.stmt) -> list[str]:
+    if isinstance(stmt, ast.Assign):
+        return _priv_plain_assign_names(stmt)
+    if isinstance(stmt, ast.AnnAssign):
+        return _priv_ann_assign_names(stmt)
+    return []
+
+
+def _priv_plain_assign_names(stmt: ast.Assign) -> list[str]:
+    if isinstance(stmt.value, ast.Call) or not stmt.targets:
+        return []
+    if all(isinstance(t, ast.Name) and t.id.startswith("_") for t in stmt.targets):
+        return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+    return []
+
+
+def _priv_ann_assign_names(stmt: ast.AnnAssign) -> list[str]:
+    if stmt.value is None or isinstance(stmt.value, ast.Call):
+        return []
+    if isinstance(stmt.target, ast.Name) and stmt.target.id.startswith("_"):
+        return [stmt.target.id]
+    return []
+
+
+def _iter_branch_stmts(stmt: ast.If | ast.Try | ast.TryStar) -> list[ast.stmt]:
+    if isinstance(stmt, ast.If):
+        out: list[ast.stmt] = []
+        if not _is_f12_bool_const(stmt.test, False):
+            out.extend(stmt.body)
+        if not _is_f12_bool_const(stmt.test, True):
+            out.extend(stmt.orelse)
+        return out
+    out = list(stmt.body)
+    for h in stmt.handlers:
+        out.extend(h.body)
+    out.extend(stmt.orelse)
+    out.extend(stmt.finalbody)
+    return out
+
+
+def _iter_top_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    found: list[ast.stmt] = []
+    stack = list(reversed(stmts))
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.If, ast.Try, ast.TryStar)):
+            stack.extend(reversed(_iter_branch_stmts(stmt)))
+        else:
+            found.append(stmt)
+    return found
 
 
 def _file_may_reference_candidates(
@@ -121,14 +182,16 @@ def _file_may_reference_candidates(
     mod_sets: tuple[set[str], set[str]],
     maps: tuple[dict[str, tuple[str, str]], dict[str, str]],
     resolved_sym: dict[tuple[str, str], tuple[str, str]],
+    resolved_mods: dict[tuple[str, str], str],
 ) -> bool:
     cand_mods, target_mods = mod_sets
     if mod in cand_mods:
         return True
     sym_map, alias_map = maps
-    if any(tgt in resolved_sym for tgt in sym_map.values()):
+    if any(tgt in resolved_sym or tgt in resolved_mods for tgt in sym_map.values()):
         return True
-    return any(tm == vm or tm.startswith(vm + ".") for vm in alias_map.values() for tm in target_mods)
+    all_targets = target_mods | {owner for (owner, _name), tgt in resolved_mods.items() if _mod_reaches(tgt, target_mods)}
+    return any(_mod_reaches(vm, all_targets) for vm in alias_map.values())
 
 
 def _scan_cand_def_stmt(stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
@@ -148,25 +211,47 @@ def _scan_cand_def_stmt(stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.Class
         _scan_scope(child, owner_scope, context, graph)
 
 
-def _scan_assign_stmt(stmt: ast.Assign, mod: str, context: _F12Ctx, graph: _F12Graph) -> bool:
-    if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
-        return False
-    name = stmt.targets[0].id
-    if (mod, name) in context[0] or _priv_assign_name(stmt) is not None:
-        _scan_scope(stmt.value, (mod, (mod, name)), context, graph)
+def _cand_assign_target(stmt: ast.Assign | ast.AnnAssign, mod: str, candidates: dict[tuple[str, str], tuple[str, int]]) -> str | None:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        name = stmt.targets[0].id
+        return name if (mod, name) in candidates else None
+    return None
+
+
+def _scan_assign_like_stmt(stmt: ast.Assign | ast.AnnAssign, mod: str, context: _F12Ctx, graph: _F12Graph) -> bool:
+    priv_names = _priv_assign_names(stmt)
+    if priv_names and stmt.value is not None:
+        if isinstance(stmt, ast.AnnAssign):
+            _scan_scope(stmt.annotation, (mod, None), context, graph)
+        for name in priv_names:
+            _scan_scope(stmt.value, (mod, (mod, name)), context, graph)
+        return True
+    cand_name = _cand_assign_target(stmt, mod, context[0])
+    if cand_name is not None and stmt.value is not None:
+        _scan_scope(stmt.value, (mod, (mod, cand_name)), context, graph)
         return True
     return False
 
 
-def _scan_file_tree(tree: ast.Module, mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
-    candidates = context[0]
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            continue
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and (mod, stmt.name) in candidates:
-            _scan_cand_def_stmt(stmt, mod, context, graph)
-        elif not (isinstance(stmt, ast.Assign) and _scan_assign_stmt(stmt, mod, context, graph)):
-            _scan_scope(stmt, (mod, None), context, graph)
+def _scan_single_top_stmt(stmt: ast.stmt, mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return
+    if isinstance(stmt, ast.If):
+        _scan_scope(stmt.test, (mod, None), context, graph)
+        _scan_stmt_list(_iter_branch_stmts(stmt), mod, context, graph)
+    elif isinstance(stmt, (ast.Try, ast.TryStar)):
+        _scan_stmt_list(_iter_branch_stmts(stmt), mod, context, graph)
+    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and (mod, stmt.name) in context[0]:
+        _scan_cand_def_stmt(stmt, mod, context, graph)
+    elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and _scan_assign_like_stmt(stmt, mod, context, graph):
+        return
+    else:
+        _scan_scope(stmt, (mod, None), context, graph)
+
+
+def _scan_stmt_list(stmts: list[ast.stmt], mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
+    for stmt in stmts:
+        _scan_single_top_stmt(stmt, mod, context, graph)
 
 
 def _reachable_candidates(
@@ -186,102 +271,6 @@ def _reachable_candidates(
     return live
 
 
-def _is_test_py_file(rel: str, p: Path) -> bool:
-    return p.name.startswith("test_") and "/tests/" in f"/{rel}"
-
-
-def _build_f12_non_test_re(mods: set[str]) -> tuple[re.Pattern[bytes], re.Pattern[bytes]]:
-    parts = b"|".join(re.escape(m.encode("utf-8")) for m in sorted(mods))
-    wave_re = re.compile(
-        rb"(?m)^[ \t]*(?:from\s+\.+\s+import\s*\(|from\s+(?:\.+|(?:backend\.)?app(?:\.(?:"
-        + parts
-        + rb"))?)\s+import\s*\(|(?:from|import)\b[^\n]*\b(?:"
-        + parts
-        + rb")\b)"
-    )
-    token_re = re.compile(rb"\b(?:" + parts + rb")\b|import\s+\*")
-    return wave_re, token_re
-
-
-
-def _decoded_f12_source(rel: str, raw: bytes, snap: object = None) -> str:
-    raw_files: object = getattr(snap, "raw_files", None)
-    text_fn: object = getattr(snap, "text", None)
-    if _is_obj_dict(raw_files) and callable(text_fn) and raw_files.get(rel) is raw:
-        txt = text_fn(rel)
-        if isinstance(txt, str):
-            return txt
-    return raw.decode("utf-8", errors="ignore")
-
-
-def _parse_f12_trees(
-    py_files: list[tuple[str, Path, bytes]], known_mods: set[str], parse_fn: _ParseFn, snap: object = None,
-) -> tuple[list[tuple[str, str, ast.Module]], dict[str, dict[str, tuple[str, str]]], dict[str, dict[str, str]]]:
-    file_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
-    file_aliases: dict[str, dict[str, str]] = {}
-    parsed_trees: list[tuple[str, str, ast.Module]] = []
-    for rel, p, raw in py_files:
-        mod = _module_from_rel(rel)
-        tree = parse_fn(_decoded_f12_source(rel, raw, snap), str(p))
-        parsed_trees.append((rel, mod, tree))
-        file_sym_imports[rel], file_aliases[rel] = _extract_file_imports(tree, mod, rel.endswith("/__init__.py"), known_mods)
-    return parsed_trees, file_sym_imports, file_aliases
-
-
-def _format_unused_exports(
-    candidates: dict[tuple[str, str], tuple[str, int]],
-    live: set[tuple[str, str]],
-) -> str | None:
-    unused = sorted((rel, lineno, key[1]) for key, (rel, lineno) in candidates.items() if key not in live)
-    if not unused:
-        return None
-    return "; ".join(
-        f"{rel}:{lineno}: {rel}::{name} is unreferenced "
-        "(delete the unused helper or add it to ALLOWED_EXPORT_HELPERS with a caller justification)"
-        for rel, lineno, name in unused
-    )
-
-
-_REL_FROM_RE = re.compile(rb"(?m)^[ \t]*from\s+(?:\.+|(?:backend\.)?app)\s+import\b")
-
-
-def _batch_wants_file(
-    mod: str,
-    raw: bytes,
-    sets: tuple[set[str], set[str]],
-    patterns: tuple[re.Pattern[bytes], re.Pattern[bytes]],
-) -> bool:
-    cand_mods, active_pkgs = sets
-    wave_re, token_re = patterns
-    if mod in cand_mods:
-        return True
-    if wave_re.search(raw) is not None and token_re.search(raw) is not None:
-        return True
-    return any(mod == p or mod.startswith(p + ".") for p in active_pkgs) and _REL_FROM_RE.search(raw) is not None
-
-
-def _select_f12_non_test_batch(
-    non_test_files: list[tuple[str, Path, bytes]],
-    parsed_rels: set[str],
-    sets: tuple[set[str], set[str]],
-    patterns: tuple[re.Pattern[bytes], re.Pattern[bytes]],
-) -> list[tuple[str, Path, bytes]]:
-    return [
-        item
-        for item in non_test_files
-        if item[0] not in parsed_rels and _batch_wants_file(_module_from_rel(item[0]), item[2], sets, patterns)
-    ]
-
-
-def _add_mod_parts(mod: str, active_mods: set[str], active_pkgs: set[str]) -> None:
-    if not mod:
-        return
-    active_mods.update(p for p in mod.split(".") if p and p not in ("app", "backend"))
-    active_pkgs.add(mod)
-    if "." in mod:
-        active_pkgs.add(mod.rsplit(".", 1)[0])
-
-
 def _parse_non_test_waves(
     candidates: dict[tuple[str, str], tuple[str, int]], non_test_files: list[tuple[str, Path, bytes]],
     cand_mods: set[str], known_mods: set[str], parse_fn: _ParseFn, snap: object = None,
@@ -296,20 +285,20 @@ def _parse_non_test_waves(
     file_aliases: dict[str, dict[str, str]] = {}
     resolved_sym: dict[tuple[str, str], tuple[str, str]] = {}
     priv_state: tuple[set[tuple[str, str]], dict[str, set[str]]] = (set(), {})
-    while True:
-        batch = _select_f12_non_test_batch(non_test_files, parsed_rels, (cand_mods, active_pkgs), _build_f12_non_test_re(active_mods))
-        if not batch:
-            break
+    while batch := _select_f12_non_test_batch(non_test_files, parsed_rels, (cand_mods, active_pkgs), _build_f12_non_test_re(active_mods)):
         parsed_rels.update(it[0] for it in batch)
         b_trees, b_sym, b_alias = _parse_f12_trees(batch, known_mods, parse_fn, snap)
         parsed_trees.extend(b_trees)
         file_sym_imports.update(b_sym)
         file_aliases.update(b_alias)
         resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports, priv_state[0])
-        if _add_active_priv_mods(parsed_trees, (candidates, file_sym_imports, file_aliases, resolved_sym), (active_mods, active_pkgs), priv_state):
+        resolved_mods = _propagate_mod_reexports(parsed_trees, file_sym_imports, file_aliases)
+        if _add_active_priv_mods(parsed_trees, (candidates, file_sym_imports, file_aliases, resolved_sym), resolved_mods, (active_mods, active_pkgs), priv_state):
             resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports, priv_state[0])
-        for m, _ in resolved_sym:
+        target_mods = set(cand_mods) | {m for m, _ in resolved_sym}
+        for m in target_mods:
             _add_mod_parts(m, active_mods, active_pkgs)
+        _activate_reexp_mods(resolved_mods, target_mods, active_mods, active_pkgs)
     return parsed_trees, file_sym_imports, file_aliases, resolved_sym
 
 
@@ -324,32 +313,34 @@ def _expr_refs_active(expr: ast.AST, mod: str, ctx: _F12Ctx) -> bool:
 
 
 def _record_active_priv_from_tree(
-    item: tuple[str, str, ast.Module], state: _F12State, active_sets: tuple[set[str], set[str]], priv_state: tuple[set[tuple[str, str]], dict[str, set[str]]],
+    item: tuple[str, str, ast.Module], state: _F12State, resolved_mods: dict[tuple[str, str], str],
+    active_sets: tuple[set[str], set[str]], priv_state: tuple[set[tuple[str, str]], dict[str, set[str]]],
 ) -> bool:
     rel, mod, tree = item
     candidates, file_sym_imports, file_aliases, resolved_sym = state
     active_mods, active_pkgs = active_sets
     active_priv, local_defs = priv_state
     rel_defs = local_defs.setdefault(rel, set())
-    ctx: _F12Ctx = (candidates, file_sym_imports.get(rel, {}), file_aliases.get(rel, {}), resolved_sym, rel_defs)
+    ctx: _F12Ctx = (candidates, file_sym_imports.get(rel, {}), file_aliases.get(rel, {}), resolved_sym, rel_defs, resolved_mods)
     changed = False
-    for stmt in tree.body:
-        name = _priv_assign_name(stmt)
-        if name is None or not isinstance(stmt, ast.Assign) or (mod, name) in candidates or name in rel_defs:
+    for stmt in _iter_top_stmts(tree.body):
+        names = [n for n in _priv_assign_names(stmt) if (mod, n) not in candidates and n not in rel_defs]
+        if not names or not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
             continue
         if _expr_refs_active(stmt.value, mod, ctx):
-            rel_defs.add(name)
-            active_priv.add((mod, name))
+            rel_defs.update(names)
+            active_priv.update((mod, n) for n in names)
             _add_mod_parts(mod, active_mods, active_pkgs)
             changed = True
     return changed
 
 
 def _add_active_priv_mods(
-    trees: list[tuple[str, str, ast.Module]], state: _F12State, active_sets: tuple[set[str], set[str]], priv_state: tuple[set[tuple[str, str]], dict[str, set[str]]],
+    trees: list[tuple[str, str, ast.Module]], state: _F12State, resolved_mods: dict[tuple[str, str], str],
+    active_sets: tuple[set[str], set[str]], priv_state: tuple[set[tuple[str, str]], dict[str, set[str]]],
 ) -> bool:
     ever = False
-    while any(_record_active_priv_from_tree(it, state, active_sets, priv_state) for it in trees):
+    while any(_record_active_priv_from_tree(it, state, resolved_mods, active_sets, priv_state) for it in trees):
         ever = True
     return ever
 
@@ -360,7 +351,7 @@ def _collect_local_priv_defs(
     local_defs: dict[str, set[str]] = {}
     owners: set[tuple[str, str]] = set()
     for rel, mod, tree in trees_to_scan:
-        names = {n for stmt in tree.body if (n := _priv_assign_name(stmt)) is not None and (mod, n) not in candidates}
+        names = {n for stmt in _iter_top_stmts(tree.body) for n in _priv_assign_names(stmt) if (mod, n) not in candidates}
         if names:
             local_defs[rel] = names
             owners.update((mod, n) for n in names)
@@ -371,12 +362,12 @@ def _scan_f12_trees(trees_to_scan: list[tuple[str, str, ast.Module]], cand_mods:
     candidates, file_sym_imports, file_aliases, _resolved_sym = state
     local_defs, priv_owners = _collect_local_priv_defs(trees_to_scan, candidates)
     resolved_sym = _propagate_reexports(candidates, trees_to_scan, file_sym_imports, priv_owners)
+    resolved_mods = _propagate_mod_reexports(trees_to_scan, file_sym_imports, file_aliases)
     target_mods = {m for m, _ in resolved_sym}
     for rel, mod, tree in trees_to_scan:
         maps = (file_sym_imports.get(rel, {}), file_aliases.get(rel, {}))
-        if _file_may_reference_candidates(mod, (cand_mods, target_mods), maps, resolved_sym):
-            _scan_file_tree(tree, mod, (candidates, maps[0], maps[1], resolved_sym, local_defs.get(rel, set())), graph)
-
+        if _file_may_reference_candidates(mod, (cand_mods, target_mods), maps, resolved_sym, resolved_mods):
+            _scan_stmt_list(tree.body, mod, (candidates, maps[0], maps[1], resolved_sym, local_defs.get(rel, set()), resolved_mods), graph)
 
 
 def check_f12(root: Path, parse_fn: _ParseFn, snap: object = None) -> str | None:

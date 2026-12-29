@@ -129,7 +129,6 @@ _ci_f11_script = _get_typed_fn(_CI_MOD, "check_f11_script_evasions")
 _ci_f11_if = _get_typed_fn(_CI_MOD, "check_f11_step_if_expr")
 _ci_collect_actions = _load_mod_fn("_fitness_ci_evasions.py", "_poa_fitness_ci_evasions", "collect_composite_actions")
 
-_F03A_MOD = _load_sibling_mod("_fitness_f03_aliases.py", "_poa_fitness_f03_aliases")
 _F03E_MOD = _load_sibling_mod("_fitness_f03_exec.py", "_poa_fitness_f03_exec")
 _F11S_MOD = _load_sibling_mod("_fitness_f11_shell.py", "_poa_fitness_f11_shell")
 _F11P_MOD = _load_sibling_mod("_fitness_f11_pipefail.py", "_poa_fitness_f11_pipefail")

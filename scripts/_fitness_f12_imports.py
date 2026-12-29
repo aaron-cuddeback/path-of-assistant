@@ -11,7 +11,8 @@ from typing import TypeGuard
 
 __all__ = [
     "_collect_f12_candidates", "_collect_py_files_and_mods", "_extract_file_imports",
-    "_module_from_rel", "_propagate_reexports", "_push_child_stmts", "_resolve_import_from_module",
+    "_format_unused_exports", "_is_test_py_file", "_module_from_rel", "_propagate_mod_reexports",
+    "_propagate_reexports", "_push_child_stmts", "_resolve_import_from_module", "_resolve_mod_chain",
 ]
 
 _SKIP_DIRS = frozenset({".git", "node_modules", ".next", "out", ".venv", "__pycache__", ".quarantine", "dist"})
@@ -271,3 +272,91 @@ def _propagate_reexports(
         if not _propagate_reexports_pass(parsed_trees, file_sym_imports, resolved_sym):
             break
     return resolved_sym
+
+
+def _is_test_py_file(rel: str, p: Path) -> bool:
+    return p.name.startswith("test_") and "/tests/" in f"/{rel}"
+
+
+def _format_unused_exports(
+    candidates: dict[tuple[str, str], tuple[str, int]],
+    live: set[tuple[str, str]],
+) -> str | None:
+    unused = sorted((rel, lineno, key[1]) for key, (rel, lineno) in candidates.items() if key not in live)
+    if not unused:
+        return None
+    return "; ".join(
+        f"{rel}:{lineno}: {rel}::{name} is unreferenced "
+        "(delete the unused helper or add it to ALLOWED_EXPORT_HELPERS with a caller justification)"
+        for rel, lineno, name in unused
+    )
+
+
+def _seed_mod_reexports(
+    parsed_trees: list[tuple[str, str, ast.Module]],
+    file_aliases: dict[str, dict[str, str]],
+    resolved_mods: dict[tuple[str, str], str],
+) -> None:
+    for rel, mod, _tree in parsed_trees:
+        for local_name, target_mod in file_aliases.get(rel, {}).items():
+            if "." not in local_name and target_mod:
+                resolved_mods.setdefault((mod, local_name), target_mod)
+
+
+def _propagate_mod_reexports_pass(
+    parsed_trees: list[tuple[str, str, ast.Module]],
+    file_sym_imports: dict[str, dict[str, tuple[str, str]]],
+    resolved_mods: dict[tuple[str, str], str],
+) -> bool:
+    changed = False
+    for rel, mod, _tree in parsed_trees:
+        for local_name, target in file_sym_imports.get(rel, {}).items():
+            key = (mod, local_name)
+            if key not in resolved_mods and target in resolved_mods:
+                resolved_mods[key] = resolved_mods[target]
+                changed = True
+    return changed
+
+
+def _propagate_mod_reexports(
+    parsed_trees: list[tuple[str, str, ast.Module]],
+    file_sym_imports: dict[str, dict[str, tuple[str, str]]],
+    file_aliases: dict[str, dict[str, str]],
+) -> dict[tuple[str, str], str]:
+    resolved_mods: dict[tuple[str, str], str] = {}
+    _seed_mod_reexports(parsed_trees, file_aliases, resolved_mods)
+    for _ in range(len(parsed_trees) + 1):
+        if not _propagate_mod_reexports_pass(parsed_trees, file_sym_imports, resolved_mods):
+            break
+    return resolved_mods
+
+
+def _resolve_mod_head(
+    chain: str,
+    sym_map: dict[str, tuple[str, str]],
+    alias_map: dict[str, str],
+    resolved_mods: dict[tuple[str, str], str],
+) -> tuple[str | None, list[str]]:
+    if chain in alias_map:
+        return alias_map[chain], []
+    head, *rest = chain.split(".")
+    if head in alias_map:
+        return alias_map[head], rest
+    sym_target = sym_map.get(head)
+    if sym_target is not None and sym_target in resolved_mods:
+        return resolved_mods[sym_target], rest
+    return None, []
+
+
+def _resolve_mod_chain(
+    chain: str,
+    sym_map: dict[str, tuple[str, str]],
+    alias_map: dict[str, str],
+    resolved_mods: dict[tuple[str, str], str],
+) -> str | None:
+    cur_mod, rest = _resolve_mod_head(chain, sym_map, alias_map, resolved_mods)
+    if cur_mod is None:
+        return None
+    for seg in rest:
+        cur_mod = resolved_mods.get((cur_mod, seg), f"{cur_mod}.{seg}")
+    return cur_mod

@@ -52,11 +52,14 @@ jobs:
           cache: "pip"
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install hash-locked runtime dependencies and pinned coverage tool
+      - name: Install hash-locked runtime dependencies and pinned coverage/dev checks
         run: |
           set -euo pipefail
           python -m pip install --require-hashes -r backend/requirements.lock.txt
-          python -m pip install hypothesis==6.177.1 coverage==7.16.2
+          python -m pip install hypothesis==6.177.1 coverage==7.16.2 ruff==0.17.8 pyright==1.1.414
+          sudo apt-get update
+          sudo apt-get install -y luajit libluajit-5.1-2
+          luajit -v
 
       - name: Cache TLC (tla2tools v1.7.4)
         # tag v6.1.0 commit 55cc8345863c7cc4c66a329aec7e433d2d1c52a9 verified against actions/cache
@@ -146,6 +149,22 @@ jobs:
             python -m coverage xml -o "${OUT_DIR}/coverage.xml"
           fi
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+
+      - name: Run Repowise health, security, doc-drift, and 90% patch coverage gates
+        if: github.event_name == 'pull_request'
+        env:
+          OUT_DIR: ${{ runner.temp }}/repowise-coverage
+          BASE_REF: ${{ github.base_ref }}
+          RW_VENV: ${{ runner.temp }}/repowise-venv
+        run: |
+          set -euo pipefail
+          python -m venv "$RW_VENV"
+          "${RW_VENV}/bin/pip" install --quiet repowise==0.66.0
+          RW_BIN="${RW_VENV}/bin/repowise"
+          "$RW_BIN" health check "origin/${BASE_REF}...HEAD" --diff-risk error
+          "$RW_BIN" security check "origin/${BASE_REF}...HEAD"
+          "$RW_BIN" doc-drift --check --since "origin/${BASE_REF}...HEAD"
+          "$RW_BIN" coverage check "origin/${BASE_REF}...HEAD" --report "${OUT_DIR}/coverage.xml" --fail-under 90 --min-coverable-lines 1
 
       - name: Upload coverage artifact
         # tag v7.0.2 commit cf430e030ddbb5b0abf93d22962f4752f3646cd9 verified against actions/upload-artifact

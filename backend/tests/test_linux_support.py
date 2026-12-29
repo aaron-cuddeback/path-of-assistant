@@ -128,11 +128,10 @@ def test_headless_lua_normalizes_backslashes_and_falls_back_on_missing_lua_utf8(
     """Run headless.lua's LoadModule and require('lua-utf8') wrapper in a real LuaJIT VM."""
     import subprocess
 
-    pob_dir = find_pob2_install()
     if sys.platform == "win32":
-        if pob_dir is None:
+        target_dir = _luajit_dir()
+        if target_dir is None:
             pytest.skip("Path of Building 2 lua51.dll not installed")
-        target_dir = pob_dir
     else:
         if pob_worker.find_luajit_library() is None:
             pytest.skip("libluajit-5.1 not installed")
@@ -428,10 +427,10 @@ end
 
 
 def _luajit_dir() -> Path | None:
-    """Where LuaJit() finds its library: PoB2's folder on Windows, anywhere when the system has LuaJIT."""
-    if sys.platform == "win32":
-        return find_pob2_install()
-    return Path.cwd() if pob_worker.find_luajit_library() else None
+    if sys.platform != "win32":
+        return Path.cwd() if pob_worker.find_luajit_library() else None
+    env = os.environ.get("POA_LUAJIT_LIB") or os.environ.get("POB2_LUAJIT_LIB")
+    return find_pob2_install() or (Path(env).parent if env and (Path(env).parent / "lua51.dll").is_file() else None)
 
 
 @pytest.mark.skipif(_luajit_dir() is None, reason="No LuaJIT library available")

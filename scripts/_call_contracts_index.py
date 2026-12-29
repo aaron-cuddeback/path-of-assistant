@@ -183,14 +183,15 @@ def _index_try_with_handlers(
     exc_out: dict[str, FuncSig] | None,
 ) -> dict[str, FuncSig]:
     try_env, try_exc = try_state
-    ok_env = _index_class_stmts(item.orelse, info, dict(try_env), exc_out=exc_out)
-    handler_envs = [_index_class_stmts(h.body, info, dict(try_exc), exc_out=exc_out) for h in item.handlers]
+    branch_exc = dict(try_exc) if item.finalbody else exc_out
+    ok_env = _index_class_stmts(item.orelse, info, dict(try_env), exc_out=branch_exc)
+    handler_envs = [_index_class_stmts(h.body, info, dict(try_exc), exc_out=branch_exc) for h in item.handlers]
     after = _merge_method_maps([ok_env, *handler_envs])
     if not item.finalbody:
         _merge_into(exc_out, try_exc)
         return after
-    if exc_out is not None:
-        fin_exc = _index_class_stmts(item.finalbody, info, dict(try_exc), exc_out=exc_out)
+    if exc_out is not None and branch_exc is not None:
+        fin_exc = _index_class_stmts(item.finalbody, info, branch_exc, exc_out=exc_out)
         _merge_into(exc_out, fin_exc)
     return _index_class_stmts(item.finalbody, info, after, exc_out=exc_out)
 
@@ -205,11 +206,10 @@ def _index_class_try(
     try_env = _index_class_stmts(item.body, info, dict(before), exc_out=try_exc)
     if item.handlers:
         return _index_try_with_handlers(item, info, (try_env, try_exc), exc_out)
-    ok_env = _index_class_stmts(item.orelse, info, try_env, exc_out=try_exc)
     if not item.finalbody:
         _merge_into(exc_out, try_exc)
-        return ok_env
-    res = _index_class_stmts(item.finalbody, info, ok_env, exc_out=exc_out)
+        return try_env
+    res = _index_class_stmts(item.finalbody, info, try_env, exc_out=exc_out)
     if exc_out is not None:
         fin_exc = _index_class_stmts(item.finalbody, info, try_exc, exc_out=exc_out)
         _merge_into(exc_out, fin_exc)

@@ -90,14 +90,78 @@ def _extract_pytest_main_args(call: ast.Call) -> list[str] | None:
     return _extract_str_seq(call.args[0] if call.args else kw_args[0])
 
 
-def _validate_pytest_calls(calls: list[ast.Call], code: str, ctx: str) -> str | None:
+_DYNAMIC_CALL_NAMES = frozenset({"exec", "eval", "getattr", "__import__", "vars", "globals", "locals"})
+_DYNAMIC_ATTR_NAMES = frozenset({"import_module", "__getattribute__", "__dict__"})
+
+
+def _is_dynamic_call(func: ast.expr) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id in _DYNAMIC_CALL_NAMES
+    return isinstance(func, ast.Attribute) and func.attr in _DYNAMIC_ATTR_NAMES
+
+
+def _is_dynamic_dispatch_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.ImportFrom):
+        return node.module == "pytest" and any(al.name == "*" for al in node.names)
+    if isinstance(node, ast.Call):
+        return _is_dynamic_call(node.func)
+    return isinstance(node, ast.Attribute) and node.attr == "__dict__"
+
+
+def _is_indirect_name_or_attr(
+    node: ast.AST,
+    allowed_funcs: set[ast.expr],
+    allowed_recvs: set[ast.expr],
+    protected_names: set[str],
+) -> bool:
+    if isinstance(node, ast.Attribute):
+        return node.attr == "main" and node not in allowed_funcs
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        return node.id in protected_names and node not in allowed_funcs and node not in allowed_recvs
+    return False
+
+
+def _find_indirect_pytest_ref(
+    tree: ast.AST,
+    calls: list[ast.Call],
+    names: tuple[set[str], set[str]],
+) -> bool:
+    allowed_funcs = {call.func for call in calls}
+    allowed_recvs = {call.func.value for call in calls if isinstance(call.func, ast.Attribute)}
+    protected_names = names[0] | names[1]
+    return any(
+        _is_dynamic_dispatch_node(node) or _is_indirect_name_or_attr(node, allowed_funcs, allowed_recvs, protected_names)
+        for node in ast.walk(tree)
+    )
+
+
+def _check_indirect_pytest_error(
+    calls: list[ast.Call],
+    ctx: str,
+    tree: ast.AST | None,
+    names: tuple[set[str], set[str]] | None,
+) -> str | None:
+    if tree is None or names is None:
+        return None
+    if _find_indirect_pytest_ref(tree, calls, names):
+        return f"indirect inline python pytest reference disallowed in {ctx}"
+    return None
+
+
+def _validate_pytest_calls(
+    calls: list[ast.Call],
+    code: str,
+    ctx: str,
+    tree: ast.AST | None = None,
+    names: tuple[set[str], set[str]] | None = None,
+) -> str | None:
     if not calls:
         return f"indirect inline python pytest.main reference disallowed in {ctx}" if "main" in code else None
     for call in calls:
         tokens = _extract_pytest_main_args(call)
         if tokens is None or not _check_pytest_tokens_rs(tokens):
             return f"inline python pytest.main missing -rs in {ctx}"
-    return None
+    return _check_indirect_pytest_error(calls, ctx, tree, names)
 
 
 def _check_inline_pytest_code(code: str, ctx: str) -> str | None:
@@ -109,7 +173,7 @@ def _check_inline_pytest_code(code: str, ctx: str) -> str | None:
         return f"unparseable inline python pytest snippet in {ctx}"
     pytest_names, main_names = _collect_pytest_aliases(tree)
     calls = [node for node in ast.walk(tree) if _is_pytest_main_call(node, pytest_names, main_names)]
-    return _validate_pytest_calls(calls, code, ctx)
+    return _validate_pytest_calls(calls, code, ctx, tree, (pytest_names, main_names))
 
 
 def _extract_shell_heredocs(script: str) -> list[str]:

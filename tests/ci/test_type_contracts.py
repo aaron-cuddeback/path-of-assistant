@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,10 +31,25 @@ def _write(repo: Path, rel: str, content: str) -> None:
     target.write_text(content, encoding="utf-8")
 
 
+def _find_pyright() -> Path | None:
+    exe_name = "pyright.exe" if os.name == "nt" else "pyright"
+    candidates = [
+        Path(sys.executable).parent / exe_name,
+        Path(sys.executable).parent / "Scripts" / exe_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    found = shutil.which("pyright")
+    return Path(found) if found else None
+
+
 def _run_pyright_snippet(tmp_path: Path, code: str) -> list[dict[str, object]]:
-    pyright = Path(sys.executable).parent / "pyright"
-    if not pyright.is_file():
-        pytest.skip("pyright binary not installed next to interpreter")
+    pyright = _find_pyright()
+    if pyright is None:
+        if os.environ.get("CI"):
+            pytest.fail("pyright binary missing in CI environment")
+        pytest.skip("pyright binary not installed")
     snippet = tmp_path / "probe.py"
     snippet.write_text(code, encoding="utf-8")
     proc = subprocess.run(
