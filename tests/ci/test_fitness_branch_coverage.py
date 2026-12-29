@@ -183,3 +183,28 @@ def test_pytest_rs_option_values_and_last_flag_wins(
         and (ci._check_wrapped_and_inline_pytest(f"env X=1 pytest {joined}", "ctx") is None) is expect_ok
         and (ci._check_wrapped_and_inline_pytest(inline, "ctx") is None) is expect_ok
     )
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expect_ok"),
+    [
+        ("python3 -c 'import pytest; pytest. main([])'", False),
+        ('python3 -c \'import pytest; pytest. main(["-rs"])\'', True),
+        ("python3 -c 'import pytest; (pytest).main([])'", False),
+        ('python3 -c \'import pytest; (pytest).main(["-rs"])\'', True),
+        ("python3 -c 'import pytest; pytest.\\\nmain([])'", False),
+        ('python3 -c \'import pytest; pytest.\\\nmain(["-rs"])\'', True),
+        ("python3 -c 'import pytest as p; p.main([])'", False),
+        ('python3 -c \'import pytest as p; p.main(["-rs"])\'', True),
+        ("python3 -c 'from pytest import main; main([])'", False),
+        ('python3 -c \'from pytest import main; main(["-rs"])\'', True),
+        ("python3 -c 'import pytest; print(pytest.__version__)'", True),
+    ],
+)
+def test_inline_pytest_syntax_variants_and_aliases(
+    load_script: Callable[[str], ModuleType],
+    snippet: str,
+    expect_ok: bool,
+) -> None:
+    ci = load_script("_fitness_ci_evasions")
+    assert (ci._check_wrapped_and_inline_pytest(snippet, "ctx") is None) is expect_ok
