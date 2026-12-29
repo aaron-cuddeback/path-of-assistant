@@ -259,6 +259,28 @@ def test_f11_evasions(tmp_path: Path) -> None:
 def test_f12_f13_f14_evasions(tmp_path: Path) -> None:
     fc = _load("fitness_checks")
 
+    # F12: test-only ref, if False, private alias, fake decorator, unused class & lambda
+    r12 = tmp_path / "f12"
+    _write(
+        r12,
+        "backend/app/security/mod.py",
+        (
+            "def test_only(): return 1\n"
+            "def dead_branch(): return 2\n"
+            "def priv_alias(): return 3\n"
+            "if False:\n    dead_branch()\n"
+            "_KEEP = priv_alias\n"
+            "@fake.get('/x')\n"
+            "def fake_route(): return 4\n"
+            "class DeadClass:\n    pass\n"
+            "dead_lam = lambda: 1\n"
+        ),
+    )
+    _write(r12, "backend/tests/test_mod.py", "from app.security.mod import test_only\ntest_only()\n")
+    err12 = fc._check_f12_no_unreferenced_ai_security_exports(r12)
+    assert err12 is not None
+    for name in ("test_only", "dead_branch", "priv_alias", "fake_route", "DeadClass", "dead_lam"):
+        assert name in err12, f"F12 missed {name}: {err12}"
 
     # F13 & F14: symlinks rejected, bare \r normalized
     fs = _load("_fitness_shape")

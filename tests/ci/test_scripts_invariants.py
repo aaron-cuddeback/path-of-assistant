@@ -457,7 +457,7 @@ def test_fitness_checks_in_process_f12_test_fallback(
     (tmp_path / "tests").mkdir()
     test_file = tmp_path / "tests" / "test_helper.py"
     test_file.write_text("from app.reexp import aliased_helper\ndef test_h() -> None:\n    assert aliased_helper() == 1\n", encoding="utf-8")
-    assert fc._check_f12_no_unreferenced_ai_security_exports(tmp_path) is None
+    assert "helper_only_in_test" in (fc._check_f12_no_unreferenced_ai_security_exports(tmp_path) or "")
 
     test_file.write_text("def test_noop() -> None:\n    pass\n", encoding="utf-8")
     err = fc._check_f12_no_unreferenced_ai_security_exports(tmp_path)
