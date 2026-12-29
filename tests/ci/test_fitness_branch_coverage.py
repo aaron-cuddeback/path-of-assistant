@@ -96,3 +96,48 @@ def test_fitness_f11_ci_composite_and_missing_lockfile_branches(
 
     err = f11.check_composite_actions(tmp_path, lambda _r: [bad_action], fake_yaml, (lambda *_a: None, lambda *_a: None))
     assert err is not None
+
+    real_dir = tmp_path / "real_action"
+    real_dir.mkdir()
+    real_action = real_dir / "action.yml"
+    real_action.write_text("runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo ok\n", encoding="utf-8")
+    link_action = tmp_path / "link_action.yml"
+    link_dir = tmp_path / "link_dir"
+    try:
+        link_action.symlink_to(real_action)
+        link_dir.symlink_to(real_dir)
+    except OSError:
+        pytest.skip("symlinks unavailable on this host")
+    link_err = f11.check_composite_actions(tmp_path, lambda _r: [link_action], fake_yaml, (lambda *_a: None, lambda *_a: None))
+    assert link_err is not None and "symlink" in link_err
+    dir_err = f11.check_composite_actions(tmp_path, lambda _r: [link_dir / "action.yml"], fake_yaml, (lambda *_a: None, lambda *_a: None))
+    assert dir_err is not None and "symlink" in dir_err
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expect_ok"),
+    [
+        ("python3 -c 'import pytest; pytest.main([\"-rs\"])'", True),
+        ("python3 -c 'import pytest; pytest.main(args=[\"--report-chars=s\"])'", True),
+        ("python3 -c 'import pytest; pytest.main([\"-rf\", \"-rs\"])'", True),
+        ("python3 -c 'import pytest; pytest.main([\"-rs\", \"-rf\"])'", False),
+        ("python3 -c 'import pytest; pytest.main([\"--report-chars\", \"f\"])'", False),
+        ("python3 -c 'import pytest; pytest.main([\"--reportchars=s\"])'", False),
+        ("python3 -c 'import pytest; pytest.main([\"-q\"]) # -rs'", False),
+        ("python3 -c 'import pytest; pytest.main([\"-q\", \"# -rs\"])'", False),
+        ("python3 -c 'import pytest; pytest.main(args)'", False),
+        ("python3 -c 'import pytest; pytest.main([\"-rs\"], **kw)'", False),
+        ("python3 -c 'import pytest; pytest.main([\"-rs\"], args=[\"-q\"])'", False),
+        ("python3 -c 'import pytest; pytest.main([f\"-r{s}\"])'", False),
+        ("python3 -c 'import pytest; fn = pytest.main; fn([\"-q\"])'", False),
+        ("python3 -c 'pytest.main([\"-rs\"]'", False),
+        ("python3 -c 'print(123)'", True),
+    ],
+)
+def test_fitness_ci_evasions_inline_pytest_ast_branches(
+    load_script: Callable[[str], ModuleType],
+    snippet: str,
+    expect_ok: bool,
+) -> None:
+    ci = load_script("_fitness_ci_evasions")
+    assert (ci._check_wrapped_and_inline_pytest(snippet, "ctx") is None) is expect_ok

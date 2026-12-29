@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
+from typing import TypeGuard
 
 _VERIFY_CMD_RE = re.compile(r"\b(?:pytest|fitness_checks|check_call_contracts|check_diagnostic_ratchet|npm\s+test|check:shape)\b")
 _SET_PLUS_E_RE = re.compile(r"(?m)(?:^|[;&|]\s*)set\s+[+-]*\+e\b")
@@ -36,13 +38,63 @@ def _pytest_rs_verdict(tok: str, tokens: list[str], idx: int) -> bool | None:
     return None
 
 
-def _check_pytest_args_rs(raw_args: str) -> bool:
-    tokens = raw_args.split()
+def _check_pytest_tokens_rs(tokens: list[str]) -> bool:
+    has_rs = False
     for i, tok in enumerate(tokens):
         verdict = _pytest_rs_verdict(tok, tokens, i)
         if verdict is not None:
-            return verdict
-    return False
+            has_rs = verdict
+    return has_rs
+
+
+def _check_pytest_args_rs(raw_args: str) -> bool:
+    return _check_pytest_tokens_rs(raw_args.split())
+
+
+def _is_pytest_main_call(node: ast.AST) -> TypeGuard[ast.Call]:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr != "main":
+        return False
+    return isinstance(func.value, ast.Name) and func.value.id == "pytest"
+
+
+def _extract_str_seq(arg_node: ast.AST) -> list[str] | None:
+    if not isinstance(arg_node, (ast.List, ast.Tuple)):
+        return None
+    tokens: list[str] = []
+    for elt in arg_node.elts:
+        if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+            return None
+        tokens.append(elt.value)
+    return tokens
+
+
+def _extract_pytest_main_args(call: ast.Call) -> list[str] | None:
+    if any(kw.arg is None for kw in call.keywords):
+        return None
+    kw_args = [kw.value for kw in call.keywords if kw.arg == "args"]
+    if len(kw_args) != (0 if call.args else 1):
+        return None
+    return _extract_str_seq(call.args[0] if call.args else kw_args[0])
+
+
+def _check_inline_pytest_code(code: str, ctx: str) -> str | None:
+    if "pytest.main" not in code:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return f"unparseable inline python pytest.main snippet in {ctx}"
+    calls = [node for node in ast.walk(tree) if _is_pytest_main_call(node)]
+    if not calls:
+        return f"indirect inline python pytest.main reference disallowed in {ctx}"
+    for call in calls:
+        tokens = _extract_pytest_main_args(call)
+        if tokens is None or not _check_pytest_tokens_rs(tokens):
+            return f"inline python pytest.main missing -rs in {ctx}"
+    return None
 
 
 def _extract_shell_heredocs(script: str) -> list[str]:
@@ -76,9 +128,9 @@ def _check_wrapped_and_inline_pytest(script: str, ctx: str) -> str | None:
         if not _check_pytest_args_rs(m.group(1)):
             return f"wrapped pytest call missing -rs in {ctx}: {m.group(0)}"
     for m in _PY_C_PYTEST_RE.finditer(script):
-        code = m.group(2)
-        if "pytest.main" in code and "-rs" not in code and "--report-chars" not in code:
-            return f"inline python pytest.main missing -rs in {ctx}"
+        err = _check_inline_pytest_code(m.group(2), ctx)
+        if err is not None:
+            return err
     return None
 
 

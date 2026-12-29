@@ -213,8 +213,22 @@ def _validate_workflow_dir_entries(root: Path, wf_dir: Path) -> tuple[list[Path]
     return workflows, None
 
 
+def _has_symlink_ancestor(root: Path, entry: Path) -> bool:
+    cur = entry
+    while cur != root:
+        if cur.is_symlink():
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    return False
+
+
 def _read_workflow_entry(root: Path, entry: Path) -> tuple[str, bytes, str, str | None]:
     rel = entry.relative_to(root).as_posix()
+    if _has_symlink_ancestor(root, entry):
+        return rel, b"", "", f"symlinked workflow/action entry disallowed: {rel}"
     try:
         raw = entry.read_bytes()
         text = raw.decode("utf-8")
