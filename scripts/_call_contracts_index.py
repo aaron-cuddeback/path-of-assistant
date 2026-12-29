@@ -151,7 +151,12 @@ def _index_class_method(item: ast.FunctionDef | ast.AsyncFunctionDef, info: Modu
         return
     is_static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in item.decorator_list)
     sig = _pos_sig(item, info.rel, strip_self=not is_static)
-    if not sig.has_vararg:
+    prev = methods.get(item.name)
+    if prev is None:
+        methods[item.name] = sig
+    elif prev.has_vararg or sig.has_vararg:
+        methods[item.name] = sig if sig.has_vararg else prev
+    elif sig.max_pos > prev.max_pos:
         methods[item.name] = sig
 
 
@@ -174,8 +179,9 @@ def _index_class(stmt: ast.ClassDef, info: ModuleInfo) -> None:
     info.exports.add(stmt.name)
     if any(_is_protocol(b) for b in stmt.bases):
         return
-    methods: dict[str, FuncSig] = {}
-    _index_class_stmts(stmt.body, info, methods)
+    raw_methods: dict[str, FuncSig] = {}
+    _index_class_stmts(stmt.body, info, raw_methods)
+    methods = {name: sig for name, sig in raw_methods.items() if not sig.has_vararg}
     info.classes[stmt.name] = ClassInfo(rel=info.rel, lineno=stmt.lineno, methods=methods)
 
 

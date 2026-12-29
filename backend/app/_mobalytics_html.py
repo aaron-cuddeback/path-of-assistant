@@ -31,12 +31,14 @@ def _skip_ws(html: str, idx: int) -> int:
     return idx
 
 
+def _match_char_after_ws(html: str, idx: int, ch: str) -> int | None:
+    pos = _skip_ws(html, idx)
+    return pos if html[pos : pos + 1] == ch else None
+
+
 def _brace_after_marker(html: str, after: int) -> int | None:
-    eq = _skip_ws(html, after)
-    if eq >= len(html) or html[eq] != "=":
-        return None
-    brace = _skip_ws(html, eq + 1)
-    return brace if brace < len(html) and html[brace] == "{" else None
+    eq = _match_char_after_ws(html, after, "=")
+    return None if eq is None else _match_char_after_ws(html, eq + 1, "{")
 
 
 def _find_preloaded_brace(html: str) -> int | None:

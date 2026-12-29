@@ -21,7 +21,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from app import item_parser, mobalytics_parser, pob_parser, sessions, updater
-from app._mobalytics_html import extract_preloaded_state
+from app._mobalytics_html import _brace_after_marker, extract_preloaded_state
 from app._safe_xml import parse_xml_safe
 from app.ai import mcp_chat
 from app.security import http_guard, secret_store
@@ -138,6 +138,14 @@ def test_extract_preloaded_state_branches() -> None:
         extract_preloaded_state('window.__PRELOADED_STATE__; const other = {"wrong": 1};')
     with pytest.raises(json.JSONDecodeError):
         extract_preloaded_state("window.__PRELOADED_STATE__ = {bad json};")
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [(" = {}", 3), ("={}", 1), (" {}", None), (" = junk {}", None), (" =", None), ("", None)],
+)
+def test_brace_after_marker_direct(tail: str, expected: int | None) -> None:
+    assert _brace_after_marker(tail, 0) == expected
 
 
 def test_safe_xml_rejects_billion_laughs_and_oversized() -> None:

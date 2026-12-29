@@ -239,3 +239,38 @@ def test_conditional_class_methods_are_indexed(tmp_path: Path, load_script: Call
     assert len(violations) == 2
     assert any("save" in v for v in violations)
     assert any("flush" in v for v in violations)
+
+
+def test_conditional_class_method_branch_merge(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "backend/app/cache.py": (
+                "import sys\n"
+                "class Store:\n"
+                "    if sys.platform == 'win32':\n"
+                "        def flex(self, a: str) -> None:\n"
+                "            pass\n"
+                "        def widen(self, a: str) -> None:\n"
+                "            pass\n"
+                "    else:\n"
+                "        def flex(self, a: str, *args: str) -> None:\n"
+                "            pass\n"
+                "        def widen(self, a: str, b: str) -> None:\n"
+                "            pass\n"
+                "    def flex(self, a: str) -> None:\n"
+                "        pass\n"
+            ),
+            "backend/app/wiki.py": (
+                "from app.cache import Store\n"
+                "def run() -> None:\n"
+                "    s = Store()\n"
+                "    s.flex('a', 'b', 'c')\n"
+                "    s.widen('a', 'b')\n"
+                "    s.widen('a', 'b', 'extra')\n"
+            ),
+        },
+    )
+    _count, violations = _check_fn(load_script)(tmp_path)
+    assert len(violations) == 1
+    assert "widen" in violations[0]

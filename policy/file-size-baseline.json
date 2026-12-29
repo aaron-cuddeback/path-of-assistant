@@ -68,7 +68,7 @@
   "scripts/fitness_checks.py": 2902,
   "scripts/sync_game_data.py": 407,
   "scripts/verify_pob_tla_traces.py": 1621,
-  "tests/ci/test_fitness_mutation.py": 1314,
+  "tests/ci/test_fitness_mutation.py": 1310,
   "tests/ci/test_release_archive.py": 798,
   "tests/ci/test_scripts_invariants.py": 465,
   "tests/ci/test_sync_and_reference.py": 605,
