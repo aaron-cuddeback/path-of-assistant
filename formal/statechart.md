@@ -5,6 +5,7 @@ Status: **Verified TLC Model** (all 7 rules hold across every reachable state in
 - Spec: `formal/PobEngineLifecycle.tla`
 - Config: `formal/PobEngineLifecycle.cfg`
 - View: `formal/view.mjs`
+- Sync commit: `0618f087cc8e5f5cdc61f3e770c60f0c066c0baa`
 - Bounds: `spawn_count` in `0..2`, one `PobEngine` instance managing one worker subprocess
 - State space: 43 distinct states and 126 steps (chart draws 7 states and 19 arrows; 54 steps stay inside one chart state; 0 steps hidden by `formal/view.mjs`)
 - TLC pin: `tla2tools.jar` v1.7.4 (SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)

@@ -17,6 +17,8 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 
 `backend/app/pob_engine/__init__.py`:
 - `installed_pob2_stamp`
+- `_build_worker_args`
+- `_worker_python_executable`
 - `_spawn_worker`
 - `_decode_worker_json`
 - `PobEngine._prepare_for_start`
@@ -30,16 +32,24 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 - `PobEngine._record_boot_failure`
 - `PobEngine.available`
 - `PobEngine.paused_for_s`
+- `PobEngine.unavailable_reason`
 - `PobEngine.warm_up`
+- `PobEngine._ensure_build_loaded`
+- `PobEngine._accept_item_result`
 - `PobEngine._execute_item_attempt`
 - `PobEngine._handle_item_op_error`
 - `PobEngine._run_item_op_locked`
+- `PobEngine._run_item_op`
 - `PobEngine.compare_item`
+- `PobEngine.audit_items`
+- `PobEngine.skill_details`
 - `PobEngine.try_supports`
 - `PobEngine.support_conditions`
 - `PobEngine.rune_slots`
 - `PobEngine.try_runes`
+- `PobEngine.all_gems`
 - `PobEngine.item_mods`
+- `PobEngine.try_mods`
 - `PobEngine.trade_weights`
 - `PobEngine.tree_state`
 - `PobEngine.try_tree`
@@ -52,6 +62,8 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 `backend/app/security/pob_sandbox.py`:
 - `PobSandboxUnavailableError`
 - `build_linux_fs_args`
+- `apply_linux_fs_isolation`
+- `verify_worker_sandbox_enforced`
 - `sandbox_spawn_spec`
 - `attach_windows_job_object`
 - `close_windows_job_object`
@@ -85,12 +97,12 @@ This skill checks the Path of Building 2 worker lifecycle model and validates re
 
 ## Sync commit
 
-- `sync-commit: ea012bd74149418e568abe6162f409700519ec8e`
+- `sync-commit: 0618f087cc8e5f5cdc61f3e770c60f0c066c0baa`
 
 Check whether covered code changed since the last verified commit:
 
 ```bash
-git diff ea012bd74149418e568abe6162f409700519ec8e..HEAD -- backend/app/pob_engine/__init__.py backend/app/security/pob_sandbox.py formal/ scripts/verify_pob_tla_traces.py
+git diff 0618f087cc8e5f5cdc61f3e770c60f0c066c0baa..HEAD -- backend/app/pob_engine/__init__.py backend/app/security/pob_sandbox.py formal/ scripts/verify_pob_tla_traces.py
 ```
 
 Advance `sync-commit` only after rerunning the verifier and confirming the model still describes the code at the new commit.
