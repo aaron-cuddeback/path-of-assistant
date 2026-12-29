@@ -280,13 +280,12 @@ def test_find_luajit_library_uses_the_one_inside_the_macos_app(monkeypatch, tmp_
         if loads and name == str(bundled):
             return object()
         raise OSError("cannot load")  # e.g. an arm64 library in an Intel Python
-
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.delenv("POB2_LUAJIT_LIB", raising=False)
+    monkeypatch.delenv("POA_LUAJIT_LIB", raising=False)
     monkeypatch.setattr(pob_worker, "_POSIX_LUAJIT_PATHS", ())
     monkeypatch.setattr(pob_worker.ctypes.util, "find_library", lambda _name: None)
     monkeypatch.setattr(pob_worker.ctypes, "CDLL", load)
-
     assert pob_worker.find_luajit_library(src) == (str(bundled) if loads else None)
 
 
