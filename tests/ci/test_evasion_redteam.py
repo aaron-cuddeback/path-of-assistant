@@ -365,3 +365,27 @@ def test_f12_reexport_priv_alias_and_class_keywords(tmp_path: Path) -> None:
     assert "::dead_via_priv " in err
     for live in ("via_priv", "meta_helper", "reexp_fn", "LiveCls", "run"):
         assert f"::{live} " not in err, f"F12 falsely flagged live export {live}: {err}"
+
+
+def test_f12_cross_module_priv_alias_attr_and_wave(tmp_path: Path) -> None:
+    fc = _load("fitness_checks")
+    repo = tmp_path / "f12_priv_wave"
+    _write(
+        repo,
+        "backend/app/security/mod.py",
+        "def attr_target(): return 1\ndef from_target(): return 2\ndef still_dead(): return 3\n",
+    )
+    _write(
+        repo,
+        "backend/app/helper_a.py",
+        "from app.security.mod import attr_target\n_ATTR_ALIAS = attr_target\n",
+    )
+    _write(
+        repo,
+        "backend/app/helper_b.py",
+        "from app.security.mod import from_target\n_FROM_ALIAS = from_target\n",
+    )
+    _write(repo, "backend/app/caller_attr.py", "from app import helper_a\nhelper_a._ATTR_ALIAS()\n")
+    _write(repo, "backend/app/caller_from.py", "from app.helper_b import _FROM_ALIAS\n_FROM_ALIAS()\n")
+    err = fc._check_f12_no_unreferenced_ai_security_exports(repo) or ""
+    assert "::still_dead " in err and "::attr_target " not in err and "::from_target " not in err
