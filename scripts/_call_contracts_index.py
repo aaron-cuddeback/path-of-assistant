@@ -146,18 +146,36 @@ def _is_indexed_method(name: str) -> bool:
     return name in ("__init__", "__call__") or not (name.startswith("__") and name.endswith("__"))
 
 
+def _index_class_method(item: ast.FunctionDef | ast.AsyncFunctionDef, info: ModuleInfo, methods: dict[str, FuncSig]) -> None:
+    if not _is_indexed_method(item.name):
+        return
+    is_static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in item.decorator_list)
+    sig = _pos_sig(item, info.rel, strip_self=not is_static)
+    if not sig.has_vararg:
+        methods[item.name] = sig
+
+
+def _index_class_stmts(stmts: list[ast.stmt], info: ModuleInfo, methods: dict[str, FuncSig]) -> None:
+    for item in stmts:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _index_class_method(item, info, methods)
+        elif isinstance(item, ast.If):
+            _index_class_stmts(item.body, info, methods)
+            _index_class_stmts(item.orelse, info, methods)
+        elif isinstance(item, (ast.Try, ast.TryStar)):
+            _index_class_stmts(item.body, info, methods)
+            for handler in item.handlers:
+                _index_class_stmts(handler.body, info, methods)
+            _index_class_stmts(item.orelse, info, methods)
+            _index_class_stmts(item.finalbody, info, methods)
+
+
 def _index_class(stmt: ast.ClassDef, info: ModuleInfo) -> None:
     info.exports.add(stmt.name)
     if any(_is_protocol(b) for b in stmt.bases):
         return
     methods: dict[str, FuncSig] = {}
-    for item in stmt.body:
-        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _is_indexed_method(item.name):
-            continue
-        is_static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in item.decorator_list)
-        sig = _pos_sig(item, info.rel, strip_self=not is_static)
-        if not sig.has_vararg:
-            methods[item.name] = sig
+    _index_class_stmts(stmt.body, info, methods)
     info.classes[stmt.name] = ClassInfo(rel=info.rel, lineno=stmt.lineno, methods=methods)
 
 
