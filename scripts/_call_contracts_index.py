@@ -146,41 +146,56 @@ def _is_indexed_method(name: str) -> bool:
     return name in ("__init__", "__call__") or not (name.startswith("__") and name.endswith("__"))
 
 
-def _index_class_method(item: ast.FunctionDef | ast.AsyncFunctionDef, info: ModuleInfo, methods: dict[str, FuncSig]) -> None:
+def _join_sigs(a: FuncSig, b: FuncSig) -> FuncSig:
+    if a.has_vararg or b.has_vararg:
+        return a if a.has_vararg else b
+    return a if a.max_pos >= b.max_pos else b
+
+
+def _merge_method_maps(envs: list[dict[str, FuncSig]]) -> dict[str, FuncSig]:
+    merged: dict[str, FuncSig] = {}
+    for env in envs:
+        for name, sig in env.items():
+            prev = merged.get(name)
+            merged[name] = sig if prev is None else _join_sigs(prev, sig)
+    return merged
+
+
+def _index_class_method(item: ast.FunctionDef | ast.AsyncFunctionDef, info: ModuleInfo, env: dict[str, FuncSig]) -> None:
     if not _is_indexed_method(item.name):
         return
     is_static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in item.decorator_list)
-    sig = _pos_sig(item, info.rel, strip_self=not is_static)
-    prev = methods.get(item.name)
-    if prev is None:
-        methods[item.name] = sig
-    elif prev.has_vararg or sig.has_vararg:
-        methods[item.name] = sig if sig.has_vararg else prev
-    elif sig.max_pos > prev.max_pos:
-        methods[item.name] = sig
+    env[item.name] = _pos_sig(item, info.rel, strip_self=not is_static)
 
 
-def _index_class_stmts(stmts: list[ast.stmt], info: ModuleInfo, methods: dict[str, FuncSig]) -> None:
+def _index_class_try(item: ast.Try | ast.TryStar, info: ModuleInfo, before: dict[str, FuncSig]) -> dict[str, FuncSig]:
+    try_env = _index_class_stmts(item.body, info, dict(before))
+    ok_env = _index_class_stmts(item.orelse, info, dict(try_env))
+    handler_base = _merge_method_maps([before, try_env])
+    handler_envs = [_index_class_stmts(h.body, info, dict(handler_base)) for h in item.handlers]
+    after = _merge_method_maps([ok_env, *handler_envs])
+    return _index_class_stmts(item.finalbody, info, after)
+
+
+def _index_class_stmts(stmts: list[ast.stmt], info: ModuleInfo, before: dict[str, FuncSig]) -> dict[str, FuncSig]:
+    env = dict(before)
     for item in stmts:
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _index_class_method(item, info, methods)
+            _index_class_method(item, info, env)
         elif isinstance(item, ast.If):
-            _index_class_stmts(item.body, info, methods)
-            _index_class_stmts(item.orelse, info, methods)
+            yes_env = _index_class_stmts(item.body, info, dict(env))
+            no_env = _index_class_stmts(item.orelse, info, dict(env))
+            env = _merge_method_maps([yes_env, no_env])
         elif isinstance(item, (ast.Try, ast.TryStar)):
-            _index_class_stmts(item.body, info, methods)
-            for handler in item.handlers:
-                _index_class_stmts(handler.body, info, methods)
-            _index_class_stmts(item.orelse, info, methods)
-            _index_class_stmts(item.finalbody, info, methods)
+            env = _index_class_try(item, info, env)
+    return env
 
 
 def _index_class(stmt: ast.ClassDef, info: ModuleInfo) -> None:
     info.exports.add(stmt.name)
     if any(_is_protocol(b) for b in stmt.bases):
         return
-    raw_methods: dict[str, FuncSig] = {}
-    _index_class_stmts(stmt.body, info, raw_methods)
+    raw_methods = _index_class_stmts(stmt.body, info, {})
     methods = {name: sig for name, sig in raw_methods.items() if not sig.has_vararg}
     info.classes[stmt.name] = ClassInfo(rel=info.rel, lineno=stmt.lineno, methods=methods)
 
