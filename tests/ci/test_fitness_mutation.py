@@ -99,7 +99,7 @@ _REPLACE_MUTATIONS: dict[str, tuple[str, str]] = {
     "inject_or_true": ("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true"),
     "inject_or_colon": ("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || :"),
     "drop_pytest_rs": ("pytest -q -rs backend/tests", "pytest -q backend/tests"),
-    "reportchars_without_s": ("pytest -q -rs backend/tests", "pytest -q --reportchars=f backend/tests"),
+    "reportchars_without_s": ("pytest -q -rs backend/tests", "pytest -q --report-chars=f backend/tests"),
     "drop_release_pytest_rs": ("pytest -q -rs backend/tests", "pytest -q backend/tests"),
     "inject_unguarded_pipe": ("python scripts/fitness_checks.py", "python scripts/fitness_checks.py | tee fitness.log"),
 }
@@ -324,9 +324,11 @@ _YAML_HYGIENE_CASES = [
         ("pytest_python_X_utf8_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -X utf8 -m pytest -q backend/tests\n", False, "missing -rs"),
         ("pytest_python_X_utf8_with_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: FOO=1 python -X utf8 -m pytest -q -rs backend/tests\n", True, ""),
         ("pytest_attached_m_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -mpytest -q backend/tests\n", False, "missing -rs"),
-        ("pytest_reportchars_sep_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars fs backend/tests\n", True, ""),
-        ("pytest_reportchars_eq_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=fs backend/tests\n", True, ""),
-        ("pytest_reportchars_eq_missing_s", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=f backend/tests\n", False, "missing -rs"),
+        ("pytest_reportchars_sep_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars=fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_missing_s", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars=f backend/tests\n", False, "missing -rs"),
+        ("pytest_misspelled_reportchars_s_fails", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=s backend/tests\n", False, "missing -rs"),
+        ("pytest_misspelled_reportchars_fs_fails", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=fs backend/tests\n", False, "missing -rs"),
         ("pytest_r_sep_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -r s backend/tests\n", True, ""),
         ("pytest_timeout_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout 60 python -m pytest -q backend/tests\n", False, "missing -rs"),
         ("pytest_timeout_k_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout -v -k 5 60 pytest -q backend/tests\n", False, "missing -rs"),
@@ -334,7 +336,7 @@ _YAML_HYGIENE_CASES = [
         ("pytest_unclosed_quote_fallback", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo 'x' ; python -m pytest -q \"unclosed\n", False, "missing -rs"),
         ("pytest_if_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: if python -m pytest -q backend/tests; then echo ok; fi\n", False, "missing -rs"),
         ("pytest_rf_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf -rs backend/tests\n", True, ""),
-        ("pytest_rf_then_reportchars_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf --reportchars=s backend/tests\n", True, ""),
+        ("pytest_rf_then_reportchars_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf --report-chars=s backend/tests\n", True, ""),
         ("pytest_r_sep_f_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -r f -rs backend/tests\n", True, ""),
         ("pipefail_py_dot_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
         ("pipefail_npm_run_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: npm run test | tee out.log\n", False, "without pipefail"),
@@ -633,7 +635,9 @@ def test_fitness_checks_helper_edge_cases_and_in_process_f12(
     assert fc._as_str_dict({1: "a"}) is None
     assert fc._defaults_run_shell("not-a-dict") is None
     assert fc._defaults_run_shell({"defaults": {"run": "not-a-dict"}}) is None
-    assert fc._has_pytest_rs_flag(["--reportchars", "f", "-q"]) is False
+    assert fc._has_pytest_rs_flag(["--report-chars", "f", "-q"]) is False
+    assert fc._has_pytest_rs_flag(["--reportchars=s"]) is False
+    assert fc._has_pytest_rs_flag(["--report-chars=s"]) is True
     assert fc._has_pytest_rs_flag(["-krs"]) is False
     assert fc._is_pure_pipefail_enable("set -eo") is False
     assert fc._is_pure_pipefail_enable("set -o 123") is False
