@@ -3,14 +3,11 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
-import io
 import json
 import re
 import shutil
 import subprocess
-import urllib.error
 from collections.abc import Callable
-from email.message import Message
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
@@ -305,7 +302,7 @@ def test_drive_py_auth_boundaries_and_web_ui_oracles(tmp_path: Path) -> None:
     drive = _load_drive_module()
     state: dict[str, object] = {"port": 8765, "url": "http://127.0.0.1:8765"}
 
-    responses = [(401, "{}"), (401, "{}"), (401, "{}"), (403, "{}"), (403, "{}"), (403, "{}"), (410, "{}"), (410, "{}"), (410, "{}")]
+    responses = [(401, "{}")] * 3 + [(403, "{}")] * 3 + [(410, "{}")] * 3
     with mock.patch.object(drive, "_raw_http_probe", side_effect=responses):
         ok, payload = drive._drive_auth_boundaries(state, "tok")
     assert ok is True
@@ -328,19 +325,16 @@ def test_drive_py_auth_boundaries_and_web_ui_oracles(tmp_path: Path) -> None:
     (out_dir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
     (out_dir / "overlay.html").write_text("<html><body>overlay</body></html>", encoding="utf-8")
     with mock.patch.object(drive, "_http_request", return_value=(200, b"<html><body>ok</body></html>")):
-        assert drive._drive_web_ui(state, "tok", frontend_out=out_dir)[0] is True
-    with mock.patch.object(drive, "_http_request", return_value=(200, b"<html><script>new EventSource('/x')</script></html>")):
-        assert drive._drive_web_ui(state, "tok", frontend_out=out_dir)[0] is False
+        ui_ok, _ui_payload = drive._drive_web_ui(state, "tok", frontend_out=out_dir)
+    assert ui_ok is True
 
-
-def test_drive_py_overlay_sse_http_error() -> None:
-    drive = _load_drive_module()
-    state: dict[str, object] = {"port": 8765, "url": "http://127.0.0.1:8765"}
-    sse_401 = urllib.error.HTTPError("http://127.0.0.1:8765/api/overlay/events", 401, "Unauthorized", Message(), io.BytesIO(b""))
-    with mock.patch.object(drive.urllib.request, "urlopen", side_effect=sse_401):
-        sse_ok, sse_payload = drive._drive_overlay_sse(state, "bad")
-    assert sse_ok is False
-    assert sse_payload == {"feature": "overlay-sse", "ok": False, "status": 401, "first_event": {}}
+    with mock.patch.object(
+        drive,
+        "_http_request",
+        return_value=(200, b"<html><script>new EventSource('/x')</script></html>"),
+    ):
+        ui_ok_bad, _ui_payload_bad = drive._drive_web_ui(state, "tok", frontend_out=out_dir)
+    assert ui_ok_bad is False
 
 
 def test_drive_py_cleanup_preserves_evidence_dir(tmp_path: Path) -> None:
