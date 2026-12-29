@@ -55,7 +55,6 @@ class PobSandboxUnavailableError(RuntimeError):
 @dataclass(frozen=True)
 class SandboxSpawnSpec:
     """Parameters passed to subprocess.Popen to spawn a sandboxed PoB2 worker."""
-
     cmd: list[str]
     env: dict[str, str]
     creationflags: int
@@ -147,32 +146,33 @@ def _preserved_mount_flags(path: Path) -> int:
     flags = 0
     st = os.statvfs(str(path))
     pairs = (
-        ("ST_NOSUID", MS_NOSUID),
-        ("ST_NODEV", MS_NODEV),
-        ("ST_NOEXEC", MS_NOEXEC),
-        ("ST_NOATIME", MS_NOATIME),
-        ("ST_NODIRATIME", MS_NODIRATIME),
-        ("ST_RELATIME", MS_RELATIME),
+        (getattr(os, "ST_NOSUID", 0), MS_NOSUID),
+        (getattr(os, "ST_NODEV", 0), MS_NODEV),
+        (getattr(os, "ST_NOEXEC", 0), MS_NOEXEC),
+        (getattr(os, "ST_NOATIME", 0), MS_NOATIME),
+        (getattr(os, "ST_NODIRATIME", 0), MS_NODIRATIME),
+        (getattr(os, "ST_RELATIME", 0), MS_RELATIME),
     )
-    for attr_name, ms_flag in pairs:
-        bit = getattr(os, attr_name, None)
-        if isinstance(bit, int) and (st.f_flag & bit):
+    for bit, ms_flag in pairs:
+        if bit and (st.f_flag & bit):
             flags |= ms_flag
     return flags
+
+if sys.platform != "win32":
+    import resource as _posix_resource
+else:
+    _posix_resource = None
+_LINUX_LIBC = ctypes.CDLL(None) if sys.platform.startswith("linux") else None
 
 
 def _apply_posix_hardening() -> None:
     """Drop privilege-escalation capability (Linux) and enforce CPU/file/FD limits on POSIX."""
-    if sys.platform.startswith("linux"):
-        libc = ctypes.CDLL(None)
-        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            raise OSError("prctl(PR_SET_NO_NEW_PRIVS) failed")
-    if sys.platform != "win32":
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_CPU, (WORKER_CPU_LIMIT_S, WORKER_CPU_LIMIT_S))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (WORKER_FSIZE_LIMIT_BYTES, WORKER_FSIZE_LIMIT_BYTES))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (WORKER_NOFILE_LIMIT, WORKER_NOFILE_LIMIT))
+    if _LINUX_LIBC is not None and _LINUX_LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError("prctl(PR_SET_NO_NEW_PRIVS) failed")
+    if _posix_resource is not None:
+        _posix_resource.setrlimit(_posix_resource.RLIMIT_CPU, (WORKER_CPU_LIMIT_S, WORKER_CPU_LIMIT_S))
+        _posix_resource.setrlimit(_posix_resource.RLIMIT_FSIZE, (WORKER_FSIZE_LIMIT_BYTES, WORKER_FSIZE_LIMIT_BYTES))
+        _posix_resource.setrlimit(_posix_resource.RLIMIT_NOFILE, (WORKER_NOFILE_LIMIT, WORKER_NOFILE_LIMIT))
 
 
 def _collect_ro_candidates(
@@ -322,12 +322,13 @@ def apply_linux_fs_isolation(
     stage = Path(tempfile.mkdtemp(prefix="poa_stage_", dir=_pick_stage_parent(resolved_masks)))
     stage_mounted = False
     try:
-        _libc_mount(libc, str(stage), 0, src="tmpfs", fstype="tmpfs", data="size=1m,mode=0700")
+        tmpfs_flags = MS_NOSUID | MS_NODEV | MS_NOEXEC
+        _libc_mount(libc, str(stage), tmpfs_flags, src="tmpfs", fstype="tmpfs", data="size=1m,mode=0700")
         stage_mounted = True
         staged_ro = _stage_masked_binds(libc, stage, ro_list, resolved_masks, prefix="r")
         staged_rw = _stage_masked_binds(libc, stage, rw_list, resolved_masks, prefix="w")
         for mask_dir in resolved_masks:
-            _libc_mount(libc, str(mask_dir), 0, src="tmpfs", fstype="tmpfs", data="size=2m,mode=0700")
+            _libc_mount(libc, str(mask_dir), tmpfs_flags, src="tmpfs", fstype="tmpfs", data="size=2m,mode=0700")
         _restore_staged_binds(libc, staged_ro, read_only=True)
         _restore_staged_binds(libc, staged_rw, read_only=False)
     finally:
@@ -367,11 +368,9 @@ def _verify_linux_sandbox(linux_fs_isolated: bool) -> None:
 
 
 def _verify_macos_sandbox() -> None:
-    if sys.platform == "win32":
+    if sys.platform == "win32" or _posix_resource is None:
         return
-    import resource
-
-    soft_cpu, _hard_cpu = resource.getrlimit(resource.RLIMIT_CPU)
+    soft_cpu, _hard_cpu = _posix_resource.getrlimit(_posix_resource.RLIMIT_CPU)
     if soft_cpu < 0 or soft_cpu > WORKER_CPU_LIMIT_S:
         raise PobSandboxUnavailableError(
             "Direct unsandboxed execution of worker.py is forbidden on macOS (requires RLIMIT_CPU)."

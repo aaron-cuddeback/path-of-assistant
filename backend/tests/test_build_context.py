@@ -1,7 +1,8 @@
 """What the chat model is told about an imported PoB2 build: runes, gem levels, every passive."""
 
 import app.pob_parser as pob_parser
-from app.agent import _build_system_prompt, _format_compact_build, _format_pob_calculated_stats
+from app._agent_build_format import format_pob_calculated_stats as _format_pob_calculated_stats
+from app.agent import _build_system_prompt, _format_compact_build
 from app.main import _chat_build_with_snapshot
 from app.passive_tree import get_passive_tree
 from app.pob_parser import _parse_pob_item_block, parse_pob_xml

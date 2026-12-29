@@ -1,229 +1,313 @@
-"""Cross-module positional call-contract and export gate for backend/app."""
+"""Hardened cross-module positional call-contract and export gate for backend/app."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parent.parent
-SCAN_DIRS = ("backend/app", "backend/tests", "tests", "scripts", "installer")
+SCAN_DIRS = ("backend/app", "backend/tests", "backend/scripts", "backend/evals", "tests", "scripts", "installer")
+SCAN_FILES = ("backend/mcp_server.py", "backend/overlay_app.py")
 SKIP_DIRS = frozenset({".venv", "__pycache__"})
-_ADVICE = "do NOT insert bare '*' without updating callers or using a typed config"
+_ADVICE = "do NOT insert bare '*' or '*vararg' shim without updating callers or using a typed config"
 
-type FuncSig = tuple[str, int, int]
-type ClassInfo = tuple[str, int, dict[str, FuncSig]]
-type ModuleInfo = tuple[str, set[str], dict[str, FuncSig], dict[str, ClassInfo], dict[str, tuple[str, str]]]
-type ScopeBindings = tuple[dict[str, str], dict[str, tuple[str, FuncSig]], dict[str, ClassInfo], dict[str, ClassInfo]]
-type ScanCtx = tuple[str, dict[str, ModuleInfo], list[str]]
 
-def _norm_mod(mod: str) -> str:
-    return "app" if mod == "backend.app" else (mod[8:] if mod.startswith("backend.app.") else mod)
+def _load_index_mod() -> ModuleType:
+    path = Path(__file__).resolve().with_name("_call_contracts_index.py")
+    existing = sys.modules.get("_poa_call_contracts_index")
+    existing_file = getattr(existing, "__file__", None)
+    if existing is not None and isinstance(existing_file, str) and Path(existing_file).resolve() == path:
+        return existing
+    spec = importlib.util.spec_from_file_location("_poa_call_contracts_index", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_poa_call_contracts_index"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
-def _is_protocol(base: ast.expr) -> bool:
-    while isinstance(base, ast.Subscript):
-        base = base.value
-    return (isinstance(base, ast.Name) and base.id == "Protocol") or (isinstance(base, ast.Attribute) and base.attr == "Protocol")
 
-def _pos_arity(fn: ast.FunctionDef | ast.AsyncFunctionDef, *, strip_self: bool) -> int | None:
-    if fn.args.vararg is not None:
-        return None
-    total = len(fn.args.posonlyargs) + len(fn.args.args)
-    return max(0, total - 1) if strip_self else total
+_IDX = _load_index_mod()
+ClassInfo = _IDX.ClassInfo
+FuncSig = _IDX.FuncSig
+ModuleInfo = _IDX.ModuleInfo
+ScanCtx = _IDX.ScanCtx
+ScopeBindings = _IDX.ScopeBindings
+_build_repo_index = _IDX.build_repo_index
+_from_src = _IDX.from_src
+_module_identity = _IDX.module_identity
+_norm_mod = _IDX.norm_mod
+_resolve_cls = _IDX.resolve_cls
+_resolve_func = _IDX.resolve_func
+_resolve_mod = _IDX.resolve_mod
+_resolve_sym = _IDX.resolve_sym
 
-def _index_class(stmt: ast.ClassDef, info: ModuleInfo) -> None:
-    rel, exports, _, classes, _ = info
-    exports.add(stmt.name)
-    if any(_is_protocol(b) for b in stmt.bases):
+
+def _is_vararg_kwonly_dodge(fn: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool) -> bool:
+    if fn.args.vararg is None or not fn.args.kwonlyargs:
+        return False
+    pos_count = len(fn.args.posonlyargs) + len(fn.args.args)
+    return (max(0, pos_count - 1) if is_method else pos_count) >= 1
+
+
+def _bind_backend_app_prefixes(parts: list[str], bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
+    bindings.mod_prefixes["backend"] = "backend"
+    if "app" in modules:
+        bindings.mods["backend.app"] = "app"
+        bindings.mod_prefixes["backend.app"] = "app"
+    for i in range(3, len(parts) + 1):
+        prefix_raw = ".".join(parts[:i])
+        prefix_norm = _norm_mod(prefix_raw)
+        if prefix_norm in modules:
+            bindings.mods[prefix_raw] = prefix_norm
+            bindings.mod_prefixes[prefix_raw] = prefix_norm
+
+
+def _bind_app_prefixes(parts: list[str], bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
+    for i in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:i])
+        if prefix in modules:
+            bindings.mods[prefix] = prefix
+            bindings.mod_prefixes[prefix] = prefix
+
+
+def _bind_import_alias(alias: ast.alias, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
+    norm = _norm_mod(alias.name)
+    if not (norm == "app" or norm.startswith("app.")):
         return
-    methods: dict[str, FuncSig] = {}
-    for item in stmt.body:
-        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not (item.name.startswith("__") and item.name.endswith("__")):
-            is_static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in item.decorator_list)
-            if (arity := _pos_arity(item, strip_self=not is_static)) is not None:
-                methods[item.name] = (rel, item.lineno, arity)
-    classes[stmt.name] = (rel, stmt.lineno, methods)
-
-def _from_src(node: ast.ImportFrom, mod_name: str, is_pkg: bool) -> str:
-    raw = _norm_mod(node.module or "")
-    if node.level == 0:
-        return raw
-    base = mod_name.split(".") if is_pkg else mod_name.split(".")[:-1]
-    prefix = base[: max(0, len(base) - (node.level - 1))]
-    return ".".join([*prefix, raw]) if raw else ".".join(prefix)
-
-def _index_import_from(node: ast.ImportFrom, mod_name: str, is_pkg: bool, info: ModuleInfo) -> None:
-    src = _from_src(node, mod_name, is_pkg)
-    is_app = src == "app" or src.startswith("app.")
-    for alias in node.names:
-        if alias.name != "*":
-            bound = alias.asname or alias.name
-            info[1].add(bound)
-            if is_app:
-                info[4][bound] = (src, alias.name)
-
-def _index_value_export(stmt: ast.stmt, info: ModuleInfo) -> None:
-    if isinstance(stmt, ast.TypeAlias):
-        info[1].add(stmt.name.id)
-    elif isinstance(stmt, ast.Import):
-        info[1].update(a.asname or a.name.split(".", 1)[0] for a in stmt.names)
-    elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-        for tgt in stmt.targets if isinstance(stmt, ast.Assign) else (stmt.target,):
-            info[1].update(n.id for n in ast.walk(tgt) if isinstance(n, ast.Name))
-
-def _index_stmt(stmt: ast.stmt, mod_name: str, is_pkg: bool, info: ModuleInfo) -> None:
-    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        info[1].add(stmt.name)
-        if (arity := _pos_arity(stmt, strip_self=False)) is not None:
-            info[2][stmt.name] = (info[0], stmt.lineno, arity)
-    elif isinstance(stmt, ast.ClassDef):
-        _index_class(stmt, info)
-    elif isinstance(stmt, ast.ImportFrom):
-        _index_import_from(stmt, mod_name, is_pkg, info)
+    if alias.asname is not None:
+        if norm in modules:
+            bindings.clear_name(alias.asname)
+            bindings.mods[alias.asname] = norm
+        return
+    parts = alias.name.split(".")
+    if parts[0] == "backend" and len(parts) >= 2 and parts[1] == "app":
+        _bind_backend_app_prefixes(parts, bindings, modules)
     else:
-        _index_value_export(stmt, info)
+        _bind_app_prefixes(parts, bindings, modules)
 
-def _build_repo_index(root: Path) -> dict[str, ModuleInfo]:
-    app_dir, modules = root / "backend" / "app", dict[str, ModuleInfo]()
-    if not app_dir.is_dir():
-        return modules
-    for path in sorted(app_dir.rglob("*.py")):
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        parts = list(path.relative_to(app_dir).with_suffix("").parts)
-        is_pkg = bool(parts and parts[-1] == "__init__")
-        mod_parts = parts[:-1] if is_pkg else parts
-        mod_name = "app" if not mod_parts else "app." + ".".join(mod_parts)
-        info: ModuleInfo = (path.relative_to(root).as_posix(), set(), {}, {}, {})
-        for stmt in ast.parse(path.read_text(encoding="utf-8", errors="ignore"), filename=str(path)).body:
-            _index_stmt(stmt, mod_name, is_pkg, info)
-        modules[mod_name] = info
-    return modules
-
-def _resolve_sym(modules: dict[str, ModuleInfo], mod_name: str, sym: str, seen: set[tuple[str, str]]) -> tuple[FuncSig | None, ClassInfo | None]:
-    if (mod_name, sym) in seen or mod_name not in modules:
-        return None, None
-    seen.add((mod_name, sym))
-    _, _, funcs, classes, reexports = modules[mod_name]
-    if sym in funcs:
-        return funcs[sym], None
-    if sym in classes:
-        return None, classes[sym]
-    return _resolve_sym(modules, reexports[sym][0], reexports[sym][1], seen) if sym in reexports else (None, None)
-
-def _resolve_mod(expr: ast.expr, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> str | None:
-    if isinstance(expr, ast.Name):
-        return bindings[0].get(expr.id)
-    if isinstance(expr, ast.Attribute) and (parent := _resolve_mod(expr.value, bindings, modules)) is not None:
-        return cand if (cand := f"{parent}.{expr.attr}") in modules else None
-    return None
-
-def _resolve_cls(expr: ast.expr | None, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> ClassInfo | None:
-    if isinstance(expr, ast.Name):
-        return bindings[2].get(expr.id)
-    if isinstance(expr, ast.Attribute) and (mod_name := _resolve_mod(expr.value, bindings, modules)) is not None:
-        return _resolve_sym(modules, mod_name, expr.attr, set())[1]
-    return None
 
 def _bind_import(node: ast.Import, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
     for alias in node.names:
-        norm = _norm_mod(alias.name)
-        if norm == "app" or norm.startswith("app."):
-            key = alias.asname or norm.split(".", 1)[0]
-            if (target := norm if alias.asname else key) in modules:
-                bindings[0][key] = target
+        _bind_import_alias(alias, bindings, modules)
+
+
+@dataclass(frozen=True)
+class _BindingTarget:
+    src: str
+    alias_name: str
+    bound: str
+
+
+def _bind_resolved_symbol(ctx: ScanCtx, target: _BindingTarget, bindings: ScopeBindings) -> None:
+    submod = f"{target.src}.{target.alias_name}"
+    fn_sig, cls_info, reexp_mod = _resolve_sym(ctx.modules, target.src, target.alias_name, set())
+    if fn_sig is not None:
+        bindings.funcs[target.bound] = (submod, fn_sig)
+    elif cls_info is not None:
+        bindings.classes[target.bound] = cls_info
+    elif reexp_mod is not None:
+        bindings.mods[target.bound] = reexp_mod
+        bindings.mod_prefixes[target.bound] = reexp_mod
+
+
+def _bind_alias_from(ctx: ScanCtx, lineno: int, src: str, alias: ast.alias, bindings: ScopeBindings) -> None:
+    bound, submod, mod_info = alias.asname or alias.name, f"{src}.{alias.name}", ctx.modules[src]
+    bindings.clear_name(bound)
+    if alias.name not in mod_info.exports and submod not in ctx.modules:
+        ctx.violations.append(f"{ctx.caller_rel}:{lineno}: missing export '{alias.name}' in {src} ({mod_info.rel}); {_ADVICE}")
+    elif submod in ctx.modules and alias.name not in mod_info.exports:
+        bindings.mods[bound] = submod
+        bindings.mod_prefixes[bound] = submod
+    else:
+        _bind_resolved_symbol(ctx, _BindingTarget(src=src, alias_name=alias.name, bound=bound), bindings)
+
 
 def _bind_import_from(ctx: ScanCtx, node: ast.ImportFrom, bindings: ScopeBindings) -> None:
-    if node.level != 0 or (src := _norm_mod(node.module or "")) not in ctx[1]:
+    src = _from_src(node, ctx.mod_name, ctx.is_pkg)
+    if not src or src not in ctx.modules:
         return
     for alias in node.names:
         if alias.name != "*":
             _bind_alias_from(ctx, node.lineno, src, alias, bindings)
 
-def _bind_alias_from(ctx: ScanCtx, lineno: int, src: str, alias: ast.alias, bindings: ScopeBindings) -> None:
-    caller_rel, modules, violations = ctx
-    bound, submod = alias.asname or alias.name, f"{src}.{alias.name}"
-    mod_rel, exports, _, _, _ = modules[src]
-    if alias.name not in exports and submod not in modules:
-        violations.append(f"{caller_rel}:{lineno}: missing export '{alias.name}' in {src} ({mod_rel}); {_ADVICE}")
-    elif submod in modules and alias.name not in exports:
-        bindings[0][bound] = submod
-    else:
-        fn_sig, cls_info = _resolve_sym(modules, src, alias.name, set())
-        if fn_sig is not None:
-            bindings[1][bound] = (submod, fn_sig)
-        elif cls_info is not None:
-            bindings[2][bound] = cls_info
 
-def _check_pos_call(ctx: ScanCtx, call: ast.Call, target_name: str, sig: FuncSig) -> None:
-    if any(isinstance(arg, ast.Starred) for arg in call.args) or len(call.args) <= sig[2]:
+def _effective_pos_count(call: ast.Call, bindings: ScopeBindings) -> int | None:
+    total = 0
+    for arg in call.args:
+        if not isinstance(arg, ast.Starred):
+            total += 1
+        elif isinstance(arg.value, (ast.Tuple, ast.List)):
+            total += len(arg.value.elts)
+        elif isinstance(arg.value, ast.Name) and arg.value.id in bindings.seq_lens:
+            total += bindings.seq_lens[arg.value.id]
+        else:
+            return None
+    return total
+
+
+def _check_pos_call(ctx: ScanCtx, call: ast.Call, bindings: ScopeBindings, target_name: str, sig: FuncSig) -> None:
+    if sig.has_vararg:
         return
-    ctx[2].append(f"{ctx[0]}:{call.lineno}: call to {target_name}(...) passes {len(call.args)} positional args > max {sig[2]} defined at {sig[0]}:{sig[1]}; {_ADVICE}")
+    count = _effective_pos_count(call, bindings)
+    if count is None or count <= sig.max_pos:
+        return
+    ctx.violations.append(
+        f"{ctx.caller_rel}:{call.lineno}: call to {target_name}(...) passes {count} positional args "
+        f"> max {sig.max_pos} defined at {sig.rel}:{sig.lineno}; {_ADVICE}"
+    )
 
-def _check_mod_call(ctx: ScanCtx, call: ast.Call, mod_name: str, sym: str) -> None:
-    mod_rel, exports, _, _, _ = ctx[1][mod_name]
-    if not (sym.startswith("__") and sym.endswith("__")) and sym not in exports and f"{mod_name}.{sym}" not in ctx[1]:
-        ctx[2].append(f"{ctx[0]}:{call.lineno}: missing export '{sym}' in {mod_name} ({mod_rel}); {_ADVICE}")
-    elif (fn_sig := _resolve_sym(ctx[1], mod_name, sym, set())[0]) is not None:
-        _check_pos_call(ctx, call, f"{mod_name}.{sym}", fn_sig)
+
+def _check_mod_attr(ctx: ScanCtx, lineno: int, mod_name: str, sym: str) -> bool:
+    mod_info = ctx.modules[mod_name]
+    if (sym.startswith("__") and sym.endswith("__")) or sym in mod_info.exports or f"{mod_name}.{sym}" in ctx.modules:
+        return True
+    ctx.violations.append(f"{ctx.caller_rel}:{lineno}: missing export '{sym}' in {mod_name} ({mod_info.rel}); {_ADVICE}")
+    return False
+
+
+def _check_mod_call(ctx: ScanCtx, call: ast.Call, bindings: ScopeBindings, mod_name: str, sym: str) -> None:
+    if not _check_mod_attr(ctx, call.lineno, mod_name, sym):
+        return
+    fn_sig, cls_info, _ = _resolve_sym(ctx.modules, mod_name, sym, set())
+    if fn_sig is not None:
+        _check_pos_call(ctx, call, bindings, f"{mod_name}.{sym}", fn_sig)
+    elif cls_info is not None and (init_sig := cls_info.methods.get("__init__")) is not None:
+        _check_pos_call(ctx, call, bindings, f"{mod_name}.{sym}", init_sig)
+
+
+def _check_getattr_mod_call(ctx: ScanCtx, call: ast.Call, bindings: ScopeBindings) -> bool:
+    if len(call.args) < 2 or not (isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str)):
+        return False
+    mod_name = _resolve_mod(call.args[0], bindings, ctx.modules)
+    if mod_name is not None:
+        _check_mod_attr(ctx, call.lineno, mod_name, call.args[1].value)
+        return True
+    return False
+
+
+def _check_name_call(ctx: ScanCtx, call: ast.Call, bindings: ScopeBindings, name: str) -> None:
+    if name == "getattr":
+        _check_getattr_mod_call(ctx, call, bindings)
+    elif name in bindings.funcs:
+        _check_pos_call(ctx, call, bindings, *bindings.funcs[name])
+    elif (cls_info := bindings.classes.get(name)) is not None and (init_sig := cls_info.methods.get("__init__")) is not None:
+        _check_pos_call(ctx, call, bindings, name, init_sig)
+    elif (var_cls := bindings.vars_cls.get(name)) is not None and (call_sig := var_cls.methods.get("__call__")) is not None:
+        _check_pos_call(ctx, call, bindings, f"{name}.__call__", call_sig)
+
 
 def _check_call(ctx: ScanCtx, call: ast.Call, bindings: ScopeBindings) -> None:
-    if isinstance(call.func, ast.Name) and call.func.id in bindings[1]:
-        _check_pos_call(ctx, call, *bindings[1][call.func.id])
+    if isinstance(call.func, ast.Name):
+        _check_name_call(ctx, call, bindings, call.func.id)
     elif isinstance(call.func, ast.Attribute):
-        if (mod_name := _resolve_mod(call.func.value, bindings, ctx[1])) is not None:
-            _check_mod_call(ctx, call, mod_name, call.func.attr)
-        elif isinstance(call.func.value, ast.Name) and (cls_info := bindings[3].get(call.func.value.id)) is not None:
-            if (sig := cls_info[2].get(call.func.attr)) is not None:
-                _check_pos_call(ctx, call, call.func.attr, sig)
+        if (mod_name := _resolve_mod(call.func.value, bindings, ctx.modules)) is not None:
+            _check_mod_call(ctx, call, bindings, mod_name, call.func.attr)
+        elif (
+            isinstance(call.func.value, ast.Name)
+            and (cls_info := bindings.vars_cls.get(call.func.value.id)) is not None
+            and (sig := cls_info.methods.get(call.func.attr)) is not None
+        ):
+            _check_pos_call(ctx, call, bindings, call.func.attr, sig)
 
-def _set_var(vars_cls: dict[str, ClassInfo], name: str, cls_info: ClassInfo | None) -> None:
-    if cls_info is not None:
-        vars_cls[name] = cls_info
-    else:
-        vars_cls.pop(name, None)
+
+def _seq_len_of(expr: ast.expr | None, bindings: ScopeBindings) -> int | None:
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        return len(expr.elts)
+    return bindings.seq_lens.get(expr.id) if isinstance(expr, ast.Name) else None
+
+
+def _bind_assigned_value(name: str, val: ast.expr, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
+    if isinstance(val, ast.Call):
+        if (cls_info := _resolve_cls(val.func, bindings, modules)) is not None:
+            bindings.vars_cls[name] = cls_info
+    elif (fn_alias := _resolve_func(val, bindings, modules)) is not None:
+        bindings.funcs[name] = fn_alias
+    elif (cls_alias := _resolve_cls(val, bindings, modules)) is not None:
+        bindings.classes[name] = cls_alias
+    elif (mod_alias := _resolve_mod(val, bindings, modules)) is not None:
+        bindings.mods[name] = mod_alias
+        bindings.mod_prefixes[name] = mod_alias
+    elif (slen := _seq_len_of(val, bindings)) is not None:
+        bindings.seq_lens[name] = slen
+
 
 def _update_var(stmt: ast.Assign | ast.AnnAssign, bindings: ScopeBindings, modules: dict[str, ModuleInfo]) -> None:
     target = stmt.target if isinstance(stmt, ast.AnnAssign) else (stmt.targets[0] if len(stmt.targets) == 1 else None)
     if not isinstance(target, ast.Name):
         return
-    cls_info = _resolve_cls(stmt.annotation, bindings, modules) if isinstance(stmt, ast.AnnAssign) else None
-    if cls_info is None and isinstance(stmt.value, ast.Call):
-        cls_info = _resolve_cls(stmt.value.func, bindings, modules)
-    _set_var(bindings[3], target.id, cls_info)
+    bindings.clear_name(target.id)
+    if isinstance(stmt, ast.AnnAssign) and (ann_cls := _resolve_cls(stmt.annotation, bindings, modules)) is not None:
+        bindings.vars_cls[target.id] = ann_cls
+    elif stmt.value is not None:
+        _bind_assigned_value(target.id, stmt.value, bindings, modules)
 
-def _scan_def(ctx: ScanCtx, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, bindings: ScopeBindings) -> None:
-    for d in bindings:
-        d.pop(node.name, None)
-    inner: ScopeBindings = (dict(bindings[0]), dict(bindings[1]), dict(bindings[2]), dict(bindings[3]))
+
+def _bind_fn_param_classes(ctx: ScanCtx, node: ast.FunctionDef | ast.AsyncFunctionDef, bindings: ScopeBindings, inner: ScopeBindings) -> None:
+    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        inner.clear_name(arg.arg)
+        if (cls_info := _resolve_cls(arg.annotation, bindings, ctx.modules)) is not None:
+            inner.vars_cls[arg.arg] = cls_info
+
+
+def _scan_def(ctx: ScanCtx, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, bindings: ScopeBindings, *, in_class: bool) -> None:
+    bindings.clear_name(node.name)
+    inner = bindings.copy()
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-            _set_var(inner[3], arg.arg, _resolve_cls(arg.annotation, bindings, ctx[1]))
+        if ctx.mod_name is not None and _is_vararg_kwonly_dodge(node, is_method=in_class):
+            va = node.args.vararg.arg if node.args.vararg else "args"
+            ctx.violations.append(f"{ctx.caller_rel}:{node.lineno}: function '{node.name}' combines named positional params, '*{va}', and keyword-only params; {_ADVICE}")
+        _bind_fn_param_classes(ctx, node, bindings, inner)
+    is_cls = isinstance(node, ast.ClassDef)
     for stmt in node.body:
-        _scan_node(ctx, stmt, inner)
+        _scan_node(ctx, stmt, inner, in_class=is_cls)
 
-def _scan_node(ctx: ScanCtx, node: ast.AST, bindings: ScopeBindings) -> None:
+
+def _scan_node(ctx: ScanCtx, node: ast.AST, bindings: ScopeBindings, *, in_class: bool = False) -> None:
     if isinstance(node, ast.Import):
-        _bind_import(node, bindings, ctx[1])
+        _bind_import(node, bindings, ctx.modules)
     elif isinstance(node, ast.ImportFrom):
         _bind_import_from(ctx, node, bindings)
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        _scan_def(ctx, node, bindings)
+        _scan_def(ctx, node, bindings, in_class=in_class)
     else:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            _update_var(node, bindings, ctx[1])
+            _update_var(node, bindings, ctx.modules)
         elif isinstance(node, ast.Call):
             _check_call(ctx, node, bindings)
         for child in ast.iter_child_nodes(node):
-            _scan_node(ctx, child, bindings)
+            _scan_node(ctx, child, bindings, in_class=in_class)
+
+
+def _collect_scan_files(resolved: Path) -> list[Path]:
+    found: list[Path] = [
+        p
+        for d in SCAN_DIRS
+        if (resolved / d).is_dir()
+        for p in sorted((resolved / d).rglob("*.py"))
+        if not any(part in SKIP_DIRS for part in p.parts)
+    ]
+    for rel in SCAN_FILES:
+        if (cand := resolved / rel).is_file():
+            found.append(cand)
+    return sorted(set(found))
+
 
 def check_call_contracts(root: Path) -> tuple[int, list[str]]:
-    resolved, modules, violations = root.resolve(), _build_repo_index(root.resolve()), list[str]()
-    files = [p for d in SCAN_DIRS if (resolved / d).is_dir() for p in sorted((resolved / d).rglob("*.py")) if not any(part in SKIP_DIRS for part in p.parts)]
+    resolved, app_dir = root.resolve(), root.resolve() / "backend" / "app"
+    modules, violations = _build_repo_index(resolved), list[str]()
+    files = _collect_scan_files(resolved)
     for path in files:
-        _scan_node((path.relative_to(resolved).as_posix(), modules, violations), ast.parse(path.read_text(encoding="utf-8", errors="ignore"), filename=str(path)), ({}, {}, {}, {}))
+        mod_name, is_pkg = _module_identity(path, app_dir) if path.is_relative_to(app_dir) else (None, False)
+        ctx = ScanCtx(caller_rel=path.relative_to(resolved).as_posix(), mod_name=mod_name, is_pkg=is_pkg, modules=modules, violations=violations)
+        _scan_node(ctx, ast.parse(path.read_text(encoding="utf-8", errors="ignore"), filename=str(path)), ScopeBindings())
     return len(files), violations
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check cross-module positional call contracts and exports.")
@@ -234,6 +318,7 @@ def main() -> int:
         return 1
     print(f"CALL_CONTRACTS_OK files={file_count}")
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -22,9 +22,8 @@ from app._advice_types import as_int as _as_int
 from app._advice_types import as_str_list as _as_str_list
 from app._advice_types import is_obj_mapping as _is_obj_mapping
 from app._advice_types import is_obj_seq as _is_obj_seq
-from app.pob_gems import can_support, load_gems
+from app.pob_gems import GemDict, can_support, load_gems, parse_gem_dict
 
-GemDict = dict[str, object]
 StatsDict = dict[str, object]
 Variant = dict[int, GemDict | None]
 
@@ -51,7 +50,6 @@ SHORTLIST = 25  # best supports of the first look that are tried in every socket
 MAX_SOCKETS = 5
 TRY_BUDGET_S = 20.0
 
-_EXCLUDED_SUPPORT_FLAGS = frozenset({"legacy", "hidden", "from_item", "from_tree", "lineage"})
 _ATTRS: tuple[str, ...] = ("Str", "Dex", "Int")
 _SUMMARY_STATS: tuple[tuple[str, str], ...] = (
     ("Speed", "uses_per_second"),
@@ -134,14 +132,8 @@ def wearable(stats: Mapping[str, object], base: Mapping[str, object]) -> bool:
     return spirit >= 0 or spirit >= _as_float(base.get("SpiritUnreserved"))
 
 
-_wearable = wearable
-
-
 def percent(new: float, old: float) -> float:
     return round((new / old - 1) * 100, 1) if old else 0.0
-
-
-_percent = percent
 
 
 def _summary(stats: Mapping[str, object]) -> dict[str, float | int]:
@@ -186,8 +178,8 @@ class _Skill:
 
     def measure(self, variants: Sequence[Variant]) -> list[StatsDict | None]:
         """Stats of the skill for each {place: support, or None for an empty socket}."""
-        payload = [
-            [{"index": place, **({"gem": gem["id"]} if gem else {})} for place, gem in variant.items()]
+        payload: list[list[dict[str, object]]] = [
+            [{"index": place, **({"gem": gem_id} if gem and (gem_id := gem.get("id")) is not None else {})} for place, gem in variant.items()]
             for variant in variants
         ]
         answer = self.engine.try_supports(self.build_xml, _as_int(self.entry.get("index")), payload, TRY_BUDGET_S)
@@ -258,8 +250,8 @@ def _current_support_row(
     waiting_entry: tuple[list[str], float] | None,
 ) -> tuple[dict[str, object], bool]:
     row: dict[str, object] = {"name": _gem_name(gem), "effects": _effects(gem)}
-    if gem.get("not_calculated"):
-        row["not_calculated"] = gem["not_calculated"]
+    if not_calc := gem.get("not_calculated"):
+        row["not_calculated"] = not_calc
     keep_in = bool(gem.get("nothing_calculated"))
     if keep_in:
         row["nothing_calculated"] = True
@@ -457,7 +449,7 @@ def _advise(skill: _Skill, candidates: Sequence[GemDict]) -> dict[str, object]:
 def _normalize_gems(raw: Sequence[Mapping[str, object]] | None) -> list[GemDict]:
     if not raw:
         return []
-    return [_as_dict(gem) for gem in raw]
+    return [parse_gem_dict(_as_dict(gem)) for gem in raw]
 
 
 def _active_map(gems: Sequence[GemDict]) -> dict[str, GemDict]:
@@ -526,12 +518,14 @@ def _select_skills(
     return supported[:SKILLS_WITHOUT_NAME], None
 
 
+def _is_excluded_support(gem: GemDict) -> bool:
+    return bool(gem.get("legacy") or gem.get("hidden") or gem.get("from_item") or gem.get("from_tree") or gem.get("lineage"))
+
+
 def _is_usable_support(gem: GemDict, max_tier: int | None) -> bool:
-    if not gem.get("support") or any(gem.get(flag) for flag in _EXCLUDED_SUPPORT_FLAGS):
+    if not gem.get("support") or _is_excluded_support(gem):
         return False
-    if max_tier is not None and not 0 < _as_int(gem.get("tier")) <= max_tier:
-        return False
-    return True
+    return max_tier is None or 0 < _as_int(gem.get("tier")) <= max_tier
 
 
 def _usable_supports(gems: Sequence[GemDict], max_tier: int | None) -> list[GemDict]:

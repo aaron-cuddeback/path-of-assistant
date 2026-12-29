@@ -11,14 +11,173 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Literal, TypedDict, TypeGuard
 
 from app._pob_xml_types import as_dict, as_dict_list, as_str, as_str_list
 from app.pob_engine import find_pob2_install, pob_engine
 
 logger = logging.getLogger(__name__)
 
-GemDict = dict[str, object]
+_Text = str
+
+
+class GemDict(TypedDict, total=False):
+    name: _Text
+    type: _Text
+    tags: _Text
+    tier: int
+    weapon: _Text
+    description: _Text
+    effects: list[_Text]
+    effects_max: list[_Text]
+    family: _Text | list[_Text]
+    max_level: int
+    support: bool
+    lineage: bool
+    legacy: bool
+    hidden: bool
+    from_item: bool
+    from_tree: bool
+    unsupportable: bool
+    ignore_minion: bool
+    gems_only: bool
+    not_calculated: list[_Text] | bool
+    nothing_calculated: bool
+    types: list[_Text]
+    minion_types: list[_Text]
+    require: list[_Text]
+    exclude: list[_Text]
+    add_types: list[_Text]
+    str: int | bool
+    dex: int | bool
+    int: int | bool
+    id: _Text
+    granted_effect_id: _Text
+    variant_id: _Text
+    skill_id: _Text
+
+
 GemList = list[GemDict]
+
+
+def _opt_str(val: object) -> _Text | None:
+    return val if isinstance(val, _Text) else None
+
+
+def _opt_int(val: object) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _opt_bool(val: object) -> bool | None:
+    return val if isinstance(val, bool) else None
+
+
+def _opt_int_bool(val: object) -> int | bool | None:
+    return val if isinstance(val, int) else None
+
+
+def _is_obj_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _opt_str_list(val: object) -> list[_Text] | None:
+    if _is_obj_list(val):
+        return [x for x in val if isinstance(x, _Text)]
+    return None
+
+
+def _copy_str_fields(raw: Mapping[str, object], out: GemDict) -> None:
+    keys: tuple[Literal["name", "type", "tags", "weapon", "description", "id", "granted_effect_id", "variant_id", "skill_id"], ...] = (
+        "name",
+        "type",
+        "tags",
+        "weapon",
+        "description",
+        "id",
+        "granted_effect_id",
+        "variant_id",
+        "skill_id",
+    )
+    for k in keys:
+        if (v := _opt_str(raw.get(k))) is not None:
+            out[k] = v
+
+
+def _copy_bool_fields(raw: Mapping[str, object], out: GemDict) -> None:
+    keys: tuple[
+        Literal["support", "lineage", "legacy", "hidden", "from_item", "from_tree", "unsupportable", "ignore_minion", "gems_only", "nothing_calculated"],
+        ...,
+    ] = (
+        "support",
+        "lineage",
+        "legacy",
+        "hidden",
+        "from_item",
+        "from_tree",
+        "unsupportable",
+        "ignore_minion",
+        "gems_only",
+        "nothing_calculated",
+    )
+    for k in keys:
+        if (v := _opt_bool(raw.get(k))) is not None:
+            out[k] = v
+
+
+def _copy_list_fields(raw: Mapping[str, object], out: GemDict) -> None:
+    keys: tuple[Literal["effects", "effects_max", "types", "minion_types", "require", "exclude", "add_types"], ...] = (
+        "effects",
+        "effects_max",
+        "types",
+        "minion_types",
+        "require",
+        "exclude",
+        "add_types",
+    )
+    for k in keys:
+        if (vl := _opt_str_list(raw.get(k))) is not None:
+            out[k] = vl
+
+
+def _copy_family_field(raw: Mapping[str, object], out: GemDict) -> None:
+    fam = raw.get("family")
+    if isinstance(fam, _Text):
+        out["family"] = fam
+    elif (fl := _opt_str_list(fam)) is not None:
+        out["family"] = fl
+
+
+def _copy_attr_fields(raw: Mapping[str, object], out: GemDict) -> None:
+    if (sv := _opt_int_bool(raw.get("str"))) is not None:
+        out["str"] = sv
+    if (dv := _opt_int_bool(raw.get("dex"))) is not None:
+        out["dex"] = dv
+    if (iv := _opt_int_bool(raw.get("int"))) is not None:
+        out["int"] = iv
+
+
+def _copy_num_and_special_fields(raw: Mapping[str, object], out: GemDict) -> None:
+    if (tv := _opt_int(raw.get("tier"))) is not None:
+        out["tier"] = tv
+    if (mv := _opt_int(raw.get("max_level"))) is not None:
+        out["max_level"] = mv
+    _copy_attr_fields(raw, out)
+    nc = raw.get("not_calculated")
+    if isinstance(nc, bool):
+        out["not_calculated"] = nc
+    elif (vl := _opt_str_list(nc)) is not None:
+        out["not_calculated"] = vl
+
+
+def parse_gem_dict(raw: Mapping[str, object]) -> GemDict:
+    """Validate and narrow a raw gem mapping into a typed GemDict without casts or Any."""
+    out: GemDict = {}
+    _copy_str_fields(raw, out)
+    _copy_bool_fields(raw, out)
+    _copy_list_fields(raw, out)
+    _copy_family_field(raw, out)
+    _copy_num_and_special_fields(raw, out)
+    return out
 
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "pob_gems.json"
@@ -64,7 +223,7 @@ def _read_cached_gems(stamp: str) -> GemList | None:
     cached = as_dict(raw)
     if cached.get("stamp") != stamp:
         return None
-    gems = as_dict_list(cached.get("gems"))
+    gems = [parse_gem_dict(g) for g in as_dict_list(cached.get("gems"))]
     return gems if gems else None
 
 
@@ -86,7 +245,7 @@ def load_gems() -> GemList | None:
     if cached is not None:
         return cached
     raw_gems: object = pob_engine.all_gems()
-    gems = as_dict_list(raw_gems)
+    gems = [parse_gem_dict(g) for g in as_dict_list(raw_gems)]
     if not gems:
         return None
     _write_cached_gems(stamp, gems)

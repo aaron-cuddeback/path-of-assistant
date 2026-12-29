@@ -647,8 +647,11 @@ async function runChatStream(deps: SendMessageDeps, turn: PreparedTurn): Promise
   } catch (err) {
     reportStreamError(deps, turn.assistantId, err);
   } finally {
-    deps.dispatch({ type: "stream_finished" });
-    deps.abortRef.current = null;
+    if (deps.abortRef.current === controller) {
+      deps.dispatch({ type: "stream_finished" });
+      deps.abortRef.current = null;
+      deps.turnIdRef.current = "";
+    }
   }
 }
 
@@ -678,6 +681,8 @@ async function runGuardedSend(
   await runChatStream(deps, turn);
 }
 
+let activeSendToken = 0;
+
 function isSendBlocked(deps: SendMessageDeps, rawContent: string): boolean {
   return shouldSkipSend(deps, rawContent) || Boolean(deps.sendingRef?.current);
 }
@@ -693,10 +698,11 @@ export async function sendMessageAction(
 ): Promise<void> {
   const rawContent = trimRawContent(deps, textOverride);
   if (isSendBlocked(deps, rawContent)) return;
+  const sendToken = (activeSendToken += 1);
   setSendingFlag(deps.sendingRef, true);
   try {
     await runGuardedSend(deps, rawContent, onlyElement);
   } finally {
-    setSendingFlag(deps.sendingRef, false);
+    if (activeSendToken === sendToken) setSendingFlag(deps.sendingRef, false);
   }
 }

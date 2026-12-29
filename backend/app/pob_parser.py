@@ -51,6 +51,7 @@ from app._pob_xml_types import (
     first_dict_item,
     is_obj_dict,
 )
+from app._safe_xml import parse_xml_safe
 
 logger = logging.getLogger(__name__)
 
@@ -92,12 +93,7 @@ POB_SWAP_SLOT_MAP: dict[str, tuple[str, str]] = {
 def _calculated_weapon_set(
     selected: int, skill_els: list[ET.Element], main_group: str | None, has_third_set: bool
 ) -> int:
-    """The weapon set PoB2 calculates with: the selected one, unless the main skill is not used in it.
-
-    Mirrors PoB2's ``SkillsTab:GetSocketGroupWeaponSet``: a main skill limited to other sets makes
-    PoB2 calculate with the first set it allows. Only characters with an additional weapon set have
-    the third one; PoB2 puts a skill limited to a set the character lacks back into the selected set.
-    """
+    """Weapon set PoB2 calculates with, mirroring SkillsTab:GetSocketGroupWeaponSet."""
     return _calculated_weapon_set_impl(selected, skill_els, main_group, has_third_set)
 
 
@@ -134,19 +130,19 @@ def decode_pob_xml(raw_code: str) -> str:
     """Decode a Path of Building 2 base64+zlib export string into raw XML."""
     compact = re.sub(r"\s+", "", raw_code.strip())
     if compact.startswith("<PathOfBuilding"):
-        return raw_code.strip()
-
-    # Standard PoB encoding uses URL-safe base64 (- and _)
-    b64 = compact.replace("-", "+").replace("_", "/")
+        stripped = raw_code.strip()
+        if len(stripped.encode("utf-8")) > MAX_DECOMPRESSED_XML_BYTES:
+            raise ValueError("The PoB2 code is too large and was rejected.")
+        return stripped
+    b64 = compact.strip("\"'`.,;<>()").replace("-", "+").replace("_", "/")
     pad = len(b64) % 4
     if pad:
         b64 += "=" * (4 - pad)
-
     try:
-        compressed = base64.b64decode(b64)
+        compressed = base64.b64decode(b64, validate=True)
         decompressor = zlib.decompressobj()
         xml_bytes = decompressor.decompress(compressed, MAX_DECOMPRESSED_XML_BYTES)
-    except (zlib.error, binascii.Error) as exc:
+    except (zlib.error, binascii.Error, ValueError) as exc:
         raise ValueError(f"Invalid Path of Building 2 code: {exc}") from exc
     if decompressor.unconsumed_tail:
         raise ValueError("The PoB2 code is too large and was rejected.")
@@ -255,8 +251,8 @@ def passives_in_use(passives: Mapping[str, object], kind: str) -> list[dict[str,
 def parse_pob_xml(xml_text: str, source_url: str = "") -> BuildDict:
     """Parse PoB2 XML into the exact same visual build schema used by MobalyticsPaperdoll/Skills/Tree."""
     try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
+        root = parse_xml_safe(xml_text)
+    except (ET.ParseError, ValueError) as exc:
         raise ValueError(f"Could not parse PoB2 XML: {exc}") from exc
 
     build_el, raw_class, ascendancy, level, pob_character, notes_text = read_build_header(root)
@@ -383,8 +379,8 @@ def cache_build_xml(xml_text: str, cache_dir: Path | None = None) -> str | None:
 def _xml_matches_build(xml_text: str, loaded_build: Mapping[str, object]) -> bool:
     """True when a PoB2 save still holds the build that was imported (same saved DPS and Life)."""
     try:
-        build_el = ET.fromstring(xml_text).find("Build")
-    except ET.ParseError:
+        build_el = parse_xml_safe(xml_text).find("Build")
+    except (ET.ParseError, ValueError):
         return False
     if build_el is None:
         return False
@@ -403,18 +399,17 @@ def _xml_matches_build(xml_text: str, loaded_build: Mapping[str, object]) -> boo
 
 
 def read_build_xml(loaded_build: Mapping[str, object] | None) -> str | None:
-    """Return the PoB2 XML behind a loaded build.
-
-    Prefers the snapshot taken at import. Builds imported before snapshots existed fall
-    back to the local PoB2 save, but only while it still matches the imported build, so
-    the overlay never mixes stats from two different versions of a character.
-    """
+    """Return the PoB2 XML behind a loaded build (strictly allowlisted to cache or local PoB2 saves)."""
     if not loaded_build:
         return None
-    snapshot = read_existing_file(loaded_build.get("pob_xml_path"))
+    snapshot = read_existing_file(loaded_build.get("pob_xml_path"), allowed_dirs=(BUILD_XML_CACHE_DIR,))
     if snapshot is not None:
         return snapshot
-    local = read_existing_file(loaded_build.get("local_file"))
+    local_raw = loaded_build.get("local_file")
+    if not local_raw:
+        return None
+    allowed = tuple(Path(b["path"]) for b in find_local_pob2_builds() if b.get("path"))
+    local = read_existing_file(local_raw, allowed_files=allowed)
     if local is None:
         return None
     return local if _xml_matches_build(local, loaded_build) else None
@@ -446,8 +441,8 @@ def main_skill_of(loaded_build: Mapping[str, object] | None) -> str:
     if "main_skill" in loaded_build:
         return str(loaded_build["main_skill"] or "")
     try:
-        return main_skill_name(ET.fromstring(read_build_xml(loaded_build) or ""))
-    except ET.ParseError:
+        return main_skill_name(parse_xml_safe(read_build_xml(loaded_build) or ""))
+    except (ET.ParseError, ValueError):
         return ""
 
 
@@ -527,7 +522,9 @@ async def import_local_pob2_xml(file_path: str | None = None, prefer_skill: str 
             raise ValueError("Selected PoB2 build file could not be found.")
         chosen = match
 
-    xml_text = Path(chosen["path"]).read_text(encoding="utf-8", errors="replace")
+    xml_text = read_existing_file(chosen["path"], allowed_files=(Path(chosen["path"]),), max_bytes=MAX_DECOMPRESSED_XML_BYTES)
+    if xml_text is None:
+        raise ValueError("Selected PoB2 build file is unreadable, a symlink, or exceeds the size limit.")
     xml_text, parsed = await asyncio.to_thread(_parse_import, xml_text, f"pob2-local://{chosen['name']}", prefer_skill)
     parsed["local_file"] = chosen["path"]
     # Snapshot the XML so PoB2 calcs match this import even after the file is re-saved

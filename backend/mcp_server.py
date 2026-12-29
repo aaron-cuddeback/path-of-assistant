@@ -232,10 +232,11 @@ def poe2_tree_search(
     query: Annotated[
         str | None,
         Field(
+            max_length=512,
             description=(
                 "Case-insensitive keywords matched against node names and stats (all 2+ char tokens must match; "
                 "e.g. 'Chaos Inoculation', 'maximum energy shield', 'attack speed'). Omit to list top nodes matching other filters."
-            )
+            ),
         ),
     ] = None,
     node_type: Annotated[
@@ -250,20 +251,22 @@ def poe2_tree_search(
     class_origin: Annotated[
         str | None,
         Field(
+            max_length=512,
             description=(
                 "Optional starting class, ascendancy, or main-tree node name used to compute `points_from_start` "
                 "and sort ties by distance. Valid classes: Witch, Sorceress, Ranger, Huntress, Monk, Mercenary, "
                 "Warrior, Marauder, Duelist, Shadow, Templar, Druid. A name that matches nothing returns `error`."
-            )
+            ),
         ),
     ] = None,
     ascendancy: Annotated[
         str | None,
         Field(
+            max_length=512,
             description=(
                 "Optional case-insensitive ascendancy substring filter (e.g. 'Deadeye', 'Stormweaver', 'Invoker', "
                 "'Infernalist', 'Titan', 'Chronomancer'). Restricts results to matching ascendancy nodes."
-            )
+            ),
         ),
     ] = None,
     limit: Annotated[
@@ -305,53 +308,11 @@ def poe2_tree_search(
 )
 @_reports_errors
 def poe2_tree_path(
-    targets: Annotated[
-        list[str],
-        Field(
-            min_length=1,
-            max_length=8,
-            description=(
-                "1 to 8 target main-tree Keystone, Notable, or passive node names (e.g. ['Chaos Inoculation', 'Mind Over Matter']). "
-                "Ascendancy sub-tree nodes are not reachable on the main graph."
-            ),
-        ),
-    ],
-    start: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Starting class name (e.g. 'Witch', 'Ranger', 'Monk'), ascendancy name (mapped to its base class, "
-                "e.g. 'Deadeye'), or exact main-tree node name. Ignored when `allocated` is given."
-            ),
-        ),
-    ] = None,
-    allocated: Annotated[
-        list[str] | None,
-        Field(
-            description=(
-                "The character's allocated passive node ids (e.g. PoB2's node list, or `passives.selected_ids` of an "
-                "imported build). The route then starts from that whole tree and `new_points` counts only new nodes. "
-                "Ascendancy and unknown ids are ignored."
-            ),
-        ),
-    ] = None,
-    class_name: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants "
-                "when routing from `allocated` or a node `start`."
-            ),
-        ),
-    ] = None,
-    ascendancy: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants."
-            ),
-        ),
-    ] = None,
+    targets: Annotated[list[Annotated[str, Field(max_length=512)]], Field(min_length=1, max_length=8, description="1 to 8 target main-tree Keystone, Notable, or passive node names (e.g. ['Chaos Inoculation', 'Mind Over Matter']). Ascendancy sub-tree nodes are not reachable on the main graph.")],
+    start: Annotated[str | None, Field(max_length=512, description="Starting class name (e.g. 'Witch', 'Ranger', 'Monk'), ascendancy name (mapped to its base class, e.g. 'Deadeye'), or exact main-tree node name. Ignored when `allocated` is given.")] = None,
+    allocated: Annotated[list[Annotated[str, Field(max_length=64)]] | None, Field(max_length=500, description="The character's allocated passive node ids (e.g. PoB2's node list, or `passives.selected_ids` of an imported build). The route then starts from that whole tree and `new_points` counts only new nodes. Ascendancy and unknown ids are ignored.")] = None,
+    class_name: Annotated[str | None, Field(max_length=512, description="Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants when routing from `allocated` or a node `start`.")] = None,
+    ascendancy: Annotated[str | None, Field(max_length=512, description="Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants.")] = None,
 ) -> dict[str, object]:
     ids = [str(nid).strip() for nid in (allocated or []) if str(nid).strip()]
     if ids:
@@ -365,63 +326,25 @@ def poe2_tree_path(
 
 _TreeAnchorParam = Annotated[
     str | None,
-    Field(
-        description=(
-            "Anchor on the main tree: class name (e.g. 'Monk'), ascendancy name (e.g. 'Invoker'), "
-            "or exact passive node name (e.g. 'Chaos Inoculation'). Ignored when `allocated` is given."
-        ),
-    ),
+    Field(max_length=512, description="Anchor on the main tree: class name (e.g. 'Monk'), ascendancy name (e.g. 'Invoker'), or exact passive node name (e.g. 'Chaos Inoculation'). Ignored when `allocated` is given."),
 ]
-_TreeMaxDistParam = Annotated[
-    int,
-    Field(
-        ge=1,
-        le=20,
-        description="Maximum BFS hop radius in passive points from `anchor` or `allocated` (1-20, default 8).",
-    ),
-]
+_TreeMaxDistParam = Annotated[int, Field(ge=1, le=20, description="Maximum BFS hop radius in passive points from `anchor` or `allocated` (1-20, default 8).")]
 _TreeStatFilterParam = Annotated[
     str | None,
-    Field(
-        description=(
-            "Optional case-insensitive keywords required in node name or stats (e.g. 'crit', 'evasion', "
-            "'lightning penetration'). Omit to list all nearby Keystones and Notables."
-        )
-    ),
+    Field(max_length=512, description="Optional case-insensitive keywords required in node name or stats (e.g. 'crit', 'evasion', 'lightning penetration'). Omit to list all nearby Keystones and Notables."),
 ]
-_TreeLimitParam = Annotated[
-    int,
-    Field(
-        ge=1,
-        le=25,
-        description="Maximum number of nearby nodes to return (1-25, default 12).",
-    ),
-]
+_TreeLimitParam = Annotated[int, Field(ge=1, le=25, description="Maximum number of nearby nodes to return (1-25, default 12).")]
 _TreeAllocatedParam = Annotated[
-    list[str] | None,
-    Field(
-        description=(
-            "The character's allocated passive node ids. When given, lists unallocated Keystones and Notables "
-            "nearest to the allocated tree instead of `anchor`."
-        ),
-    ),
+    list[Annotated[str, Field(max_length=64)]] | None,
+    Field(max_length=500, description="The character's allocated passive node ids. When given, lists unallocated Keystones and Notables nearest to the allocated tree instead of `anchor`."),
 ]
 _TreeClassParam = Annotated[
     str | None,
-    Field(
-        description=(
-            "Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants "
-            "when searching from `allocated` or a node `anchor`."
-        ),
-    ),
+    Field(max_length=512, description="Optional character class name (e.g. 'Shadow', 'Witch') used to resolve class-specific passive variants when searching from `allocated` or a node `anchor`."),
 ]
 _TreeAscendancyParam = Annotated[
     str | None,
-    Field(
-        description=(
-            "Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants."
-        ),
-    ),
+    Field(max_length=512, description="Optional ascendancy name (e.g. 'Assassin', 'Abyssal Lich') used to resolve ascendancy-specific passive variants."),
 ]
 
 
@@ -479,24 +402,8 @@ def poe2_tree_nearby(
 )
 @_reports_errors
 async def poe2_wiki_search(
-    query: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Full-text search query for poe2wiki.net (e.g. 'Freeze mechanics', 'Trial of the Sekhemas', "
-                "'Spirit', 'Support Gem')."
-            ),
-        ),
-    ],
-    limit: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=8,
-            description="Maximum number of wiki search results to return (1-8, default 5).",
-        ),
-    ] = 5,
+    query: Annotated[str, Field(min_length=1, max_length=512, description="Full-text search query for poe2wiki.net (e.g. 'Freeze mechanics', 'Trial of the Sekhemas', 'Spirit', 'Support Gem').")],
+    limit: Annotated[int, Field(ge=1, le=8, description="Maximum number of wiki search results to return (1-8, default 5).")] = 5,
 ) -> dict[str, object]:
     return await search_poe2_wiki(query, limit=limit)
 
@@ -514,16 +421,7 @@ async def poe2_wiki_search(
 )
 @_reports_errors
 async def poe2_wiki_page(
-    title: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Exact poe2wiki.net page title (e.g. 'Freeze', 'Spark', 'Ingenuity', 'Chaos Inoculation'). "
-                "Redirects are followed automatically."
-            ),
-        ),
-    ],
+    title: Annotated[str, Field(min_length=1, max_length=512, description="Exact poe2wiki.net page title (e.g. 'Freeze', 'Spark', 'Ingenuity', 'Chaos Inoculation'). Redirects are followed automatically.")],
 ) -> dict[str, object]:
     return await get_poe2_wiki_page(title)
 
@@ -542,44 +440,11 @@ async def poe2_wiki_page(
 )
 @_reports_errors
 async def poe2_query_items(
-    name: Annotated[
-        str | None,
-        Field(
-            description="Optional partial item name substring (SQL LIKE match; e.g. 'Ingenuity', 'Dualstring', 'Astramentis')."
-        ),
-    ] = None,
-    item_class: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional partial PoE 2 item class filter (e.g. 'Bows', 'Quarterstaves', 'Body Armours', "
-                "'Belts', 'Rings', 'Amulets', 'Foci', 'Jewels')."
-            )
-        ),
-    ] = None,
-    rarity: Annotated[
-        Literal["Normal", "Magic", "Rare", "Unique"] | None,
-        Field(
-            description="Optional exact item rarity filter ('Normal', 'Magic', 'Rare', or 'Unique'). Omit to match all rarities."
-        ),
-    ] = None,
-    stat_contains: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional substring matched against implicit, explicit, or combined item stats "
-                "(e.g. 'Spirit', 'Skill Speed', 'Chaos Resistance', 'Equipped Rings')."
-            )
-        ),
-    ] = None,
-    limit: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=15,
-            description="Maximum number of matching items to return (1-15, default 8).",
-        ),
-    ] = 8,
+    name: Annotated[str | None, Field(max_length=512, description="Optional partial item name substring (SQL LIKE match; e.g. 'Ingenuity', 'Dualstring', 'Astramentis').")] = None,
+    item_class: Annotated[str | None, Field(max_length=512, description="Optional partial PoE 2 item class filter (e.g. 'Bows', 'Quarterstaves', 'Body Armours', 'Belts', 'Rings', 'Amulets', 'Foci', 'Jewels').")] = None,
+    rarity: Annotated[Literal["Normal", "Magic", "Rare", "Unique"] | None, Field(description="Optional exact item rarity filter ('Normal', 'Magic', 'Rare', or 'Unique'). Omit to match all rarities.")] = None,
+    stat_contains: Annotated[str | None, Field(max_length=512, description="Optional substring matched against implicit, explicit, or combined item stats (e.g. 'Spirit', 'Skill Speed', 'Chaos Resistance', 'Equipped Rings').")] = None,
+    limit: Annotated[int, Field(ge=1, le=15, description="Maximum number of matching items to return (1-15, default 8).")] = 8,
 ) -> dict[str, object]:
     return await query_poe2_items(
         name=name,
@@ -604,32 +469,10 @@ async def poe2_query_items(
 )
 @_reports_errors
 async def poe2_query_skills(
-    name: Annotated[
-        str | None,
-        Field(
-            description="Optional partial active skill name substring (e.g. 'Spark', 'Lightning Arrow', 'Tempest Flurry', 'Herald')."
-        ),
-    ] = None,
-    weapon_restriction: Annotated[
-        str | None,
-        Field(
-            description="Optional partial weapon/item-class restriction filter (e.g. 'Bow', 'Quarterstaff', 'Crossbow', 'Mace', 'Spear', 'Unarmed')."
-        ),
-    ] = None,
-    stat_contains: Annotated[
-        str | None,
-        Field(
-            description="Optional substring matched against skill description and stats (e.g. 'Freeze', 'Shock', 'Chain', 'Projectile', 'Armour Break')."
-        ),
-    ] = None,
-    limit: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=15,
-            description="Maximum number of matching skills to return (1-15, default 8).",
-        ),
-    ] = 8,
+    name: Annotated[str | None, Field(max_length=512, description="Optional partial active skill name substring (e.g. 'Spark', 'Lightning Arrow', 'Tempest Flurry', 'Herald').")] = None,
+    weapon_restriction: Annotated[str | None, Field(max_length=512, description="Optional partial weapon/item-class restriction filter (e.g. 'Bow', 'Quarterstaff', 'Crossbow', 'Mace', 'Spear', 'Unarmed').")] = None,
+    stat_contains: Annotated[str | None, Field(max_length=512, description="Optional substring matched against skill description and stats (e.g. 'Freeze', 'Shock', 'Chain', 'Projectile', 'Armour Break').")] = None,
+    limit: Annotated[int, Field(ge=1, le=15, description="Maximum number of matching skills to return (1-15, default 8).")] = 8,
 ) -> dict[str, object]:
     return await query_poe2_skills(
         name=name,
@@ -652,16 +495,7 @@ async def poe2_query_skills(
 )
 @_reports_errors
 def poe2_parse_items(
-    raw_text: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Raw PoE 2 item clipboard text copied via Ctrl+C in-game (with 'Item Class:', 'Rarity:', and '--------' separators; "
-                "supports multiple items and localized client headers)."
-            ),
-        ),
-    ],
+    raw_text: Annotated[str, Field(min_length=1, max_length=200_000, description="Raw PoE 2 item clipboard text copied via Ctrl+C in-game (with 'Item Class:', 'Rarity:', and '--------' separators; supports multiple items and localized client headers).")],
 ) -> dict[str, object]:
     items = parse_poe2_items(raw_text)
     return {"count": len(items), "items": items}
@@ -681,16 +515,7 @@ def poe2_parse_items(
 )
 @_reports_errors
 async def poe2_import_pob(
-    code_or_url: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Raw PoB2 base64/zlib share code, `https://pobb.in/...` URL, or `https://pastebin.com/...` URL. "
-                "Other URL hosts and HTTP redirects are rejected."
-            ),
-        ),
-    ],
+    code_or_url: Annotated[str, Field(min_length=1, max_length=500_000, description="Raw PoB2 base64/zlib share code, `https://pobb.in/...` URL, or `https://pastebin.com/...` URL. Other URL hosts and HTTP redirects are rejected.")],
 ) -> dict[str, object]:
     return await import_pob2_build(code_or_url)
 
@@ -726,15 +551,7 @@ def poe2_list_local_pob_builds() -> dict[str, object]:
 )
 @_reports_errors
 async def poe2_import_local_pob(
-    file_path: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional exact `path` returned by `poe2_list_local_pob_builds`. Omit (null) to load the most recently modified "
-                "local PoB2 `.xml` file. Arbitrary paths outside discovered PoB2 Builds directories are rejected."
-            )
-        ),
-    ] = None,
+    file_path: Annotated[str | None, Field(max_length=4096, description="Optional exact `path` returned by `poe2_list_local_pob_builds`. Omit (null) to load the most recently modified local PoB2 `.xml` file. Arbitrary paths outside discovered PoB2 Builds directories are rejected.")] = None,
 ) -> dict[str, object]:
     return await import_local_pob2_xml(file_path=file_path)
 
@@ -752,20 +569,10 @@ async def poe2_import_local_pob(
 )
 @_reports_errors
 async def poe2_search_gems(
-    name: Annotated[str | None, Field(description="Part of the gem name in English, e.g. 'Rapid Attacks'.")] = None,
-    for_skill: Annotated[
-        str | None,
-        Field(
-            description="Exact skill name, e.g. 'Lightning Arrow' (a gem, or a skill from a weapon, item or the passive tree): "
-            "only the supports that fit it are returned."
-        ),
-    ] = None,
-    query: Annotated[
-        str | None, Field(description="English words that must all be in the gem's name, tags or effect text, e.g. 'attack speed'.")
-    ] = None,
-    gem_type: Annotated[
-        Literal["all", "skill", "support"], Field(description="Gem kind. Not needed with `for_skill`, which returns supports only.")
-    ] = "all",
+    name: Annotated[str | None, Field(max_length=512, description="Part of the gem name in English, e.g. 'Rapid Attacks'.")] = None,
+    for_skill: Annotated[str | None, Field(max_length=512, description="Exact skill name, e.g. 'Lightning Arrow' (a gem, or a skill from a weapon, item or the passive tree): only the supports that fit it are returned.")] = None,
+    query: Annotated[str | None, Field(max_length=512, description="English words that must all be in the gem's name, tags or effect text, e.g. 'attack speed'.")] = None,
+    gem_type: Annotated[Literal["all", "skill", "support"], Field(description="Gem kind. Not needed with `for_skill`, which returns supports only.")] = "all",
     limit: Annotated[int, Field(ge=1, le=100, description="Maximum gems returned in full (1-100).")] = 40,
 ) -> dict[str, object]:
     def search() -> dict[str, object]:
@@ -791,12 +598,8 @@ async def poe2_search_gems(
 )
 @_reports_errors
 def poe2_pob_build_section(
-    build: Annotated[
-        str, Field(min_length=1, description="The `pob_xml_path` an import tool returned, or just its 40- or 64-character hex file name.")
-    ],
-    section: Annotated[
-        str | None, Field(description="Part to read, e.g. 'Items', 'Skills', 'Tree', 'Config', 'Notes' or 'Build'. Omit for the list.")
-    ] = None,
+    build: Annotated[str, Field(min_length=1, max_length=4096, description="The `pob_xml_path` an import tool returned, or just its 40- or 64-character hex file name.")],
+    section: Annotated[str | None, Field(max_length=128, description="Part to read, e.g. 'Items', 'Skills', 'Tree', 'Config', 'Notes' or 'Build'. Omit for the list.")] = None,
 ) -> dict[str, object]:
     out = build_section(_build_id(build), section)
     if "error" in out and "sections" not in out:
@@ -820,24 +623,12 @@ def poe2_pob_build_section(
 )
 @_reports_errors
 async def poe2_passive_respec(
-    build: Annotated[
-        str | None, Field(description="The `pob_xml_path` an import tool returned, or just its 40-character file name. Omit when `session_id` is passed.")
-    ] = None,
-    session_id: Annotated[
-        str | None, Field(description="Active Path of Assistant session id. When passed, runs through the running app so the passive tree marks the result.")
-    ] = None,
-    goal: Annotated[
-        Literal["no_loss", "dps", "ehp"],
-        Field(description="no_loss: neither DPS nor EHP may fall. dps / ehp: raise that one; the other may fall by up to 2%."),
-    ] = "no_loss",
+    build: Annotated[str | None, Field(max_length=4096, description="The `pob_xml_path` an import tool returned, or just its 40-character file name. Omit when `session_id` is passed.")] = None,
+    session_id: Annotated[str | None, Field(max_length=512, description="Active Path of Assistant session id. When passed, runs through the running app so the passive tree marks the result.")] = None,
+    goal: Annotated[Literal["no_loss", "dps", "ehp"], Field(description="no_loss: neither DPS nor EHP may fall. dps / ehp: raise that one; the other may fall by up to 2%.")] = "no_loss",
     points: Annotated[int, Field(ge=1, le=MAX_POINTS, description="New points to spend, or passives to refund at most.")] = 5,
-    mode: Annotated[
-        Literal["next", "respec"], Field(description="next: spend new points only. respec: refund passives and spend their points again.")
-    ] = "respec",
-    weapon_set: Annotated[
-        int | None,
-        Field(ge=0, le=3, description="0: shared passives only; 1-3: that weapon set's only (the one PoB2 has active). Omit normally."),
-    ] = None,
+    mode: Annotated[Literal["next", "respec"], Field(description="next: spend new points only. respec: refund passives and spend their points again.")] = "respec",
+    weapon_set: Annotated[int | None, Field(ge=0, le=3, description="0: shared passives only; 1-3: that weapon set's only (the one PoB2 has active). Omit normally.")] = None,
 ) -> dict[str, object]:
     options = {"goal": goal, "points": points, "mode": mode, "weapon_set": weapon_set}
     sid = (session_id or "").strip()
@@ -864,12 +655,8 @@ async def poe2_passive_respec(
 )
 @_reports_errors
 async def poe2_equip_compared(
-    session_id: Annotated[
-        str | None, Field(description="Active Path of Assistant session id. Omit to use the session of the last overlay comparison.")
-    ] = None,
-    slot: Annotated[
-        str | None, Field(description="Only when the item fits two slots, e.g. 'left' or 'right' for a ring. Otherwise omit.")
-    ] = None,
+    session_id: Annotated[str | None, Field(max_length=512, description="Active Path of Assistant session id. Omit to use the session of the last overlay comparison.")] = None,
+    slot: Annotated[str | None, Field(max_length=128, description="Only when the item fits two slots, e.g. 'left' or 'right' for a ring. Otherwise omit.")] = None,
 ) -> dict[str, object]:
     sid = (session_id or "").strip() or None
     return await asyncio.to_thread(equip_last_compared, sid, slot=slot)
@@ -891,13 +678,7 @@ async def poe2_equip_compared(
 )
 @_reports_errors
 async def poe2_parse_mobalytics(
-    url: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description="Full public Mobalytics PoE 2 build URL starting with `https://mobalytics.gg/poe-2/builds/...`.",
-        ),
-    ],
+    url: Annotated[str, Field(min_length=1, max_length=4096, description="Full public Mobalytics PoE 2 build URL starting with `https://mobalytics.gg/poe-2/builds/...`.")],
 ) -> dict[str, object]:
     return await fetch_and_parse_mobalytics_build(url)
 
@@ -905,6 +686,7 @@ async def poe2_parse_mobalytics(
 class TradeStat(BaseModel):
     text: str = Field(
         min_length=1,
+        max_length=512,
         description=(
             "Exact mod text in English as shown in game or on the trade site, e.g. '+80 to maximum Life', "
             "'30% increased Movement Speed', '+30% to Fire Resistance', 'Adds 3 to 7 Physical Damage to Attacks', or an "
@@ -917,9 +699,10 @@ class TradeStat(BaseModel):
     )
     min: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Minimum value. If omitted (and `max` too), the number in `text` is used as the minimum ('Adds X to Y' uses the average).",
     )
-    max: float | None = Field(default=None, description="Optional maximum value.")
+    max: float | None = Field(default=None, allow_inf_nan=False, description="Optional maximum value.")
     type: Literal[
         "explicit", "implicit", "pseudo", "fractured", "crafted", "enchant", "rune", "augment", "desecrated", "sanctum", "skill"
     ] | None = Field(
@@ -992,96 +775,43 @@ _TRADE_PRICE_DESCRIPTION = (
 _TradeRunner = Callable[[dict[str, object]], Awaitable[dict[str, object]]]
 
 
-_TradeCategory = Annotated[
-    str | None,
-    Field(
-        description=(
-            "Item category, e.g. 'Two-Handed Sword', 'One-Handed Sword', 'bow', 'ring', 'amulet', 'boots', "
-            "'Body Armour', 'charm', 'jewel', or a trade id like 'weapon.twosword'."
-        )
-    ),
-]
-_TradeRarity = Annotated[
-    Literal["normal", "magic", "rare", "unique", "nonunique"] | None,
-    Field(description="Item rarity filter. Set automatically to 'unique' when `item_name` is a unique."),
-]
-_TradeItemName = Annotated[
-    str | None,
-    Field(description="Unique item name (e.g. 'Greentusk', 'Hiltless') or exact base type (e.g. 'Arced Blade')."),
-]
-_TradeBaseType = Annotated[
-    str | None,
-    Field(
-        description="Base type, also used to pick the base of a unique that exists on several bases (e.g. 'Runeforged Arced Blade')."
-    ),
-]
-_TradeStats = Annotated[
-    list[TradeStat] | None,
-    Field(
-        description=(
-            "Modifier filters (all must match, unless `min_matches` is given). Use exact mod text; see "
-            "`stat_candidates` in the result when one is left out."
-        )
-    ),
-]
-_TradeMinMatches = Annotated[
-    int | None,
-    Field(
-        ge=1,
-        description="At least this many of `stats` must match instead of all. For an upgrade with 4 wanted mods use 3: few items have all.",
-    ),
-]
-_TradeMinPdps = Annotated[float | None, Field(description="Minimum physical DPS (weapons).")]
-_TradeMaxPdps = Annotated[float | None, Field(description="Maximum physical DPS (weapons).")]
-_TradeMinEdps = Annotated[float | None, Field(description="Minimum elemental DPS (weapons).")]
-_TradeMaxEdps = Annotated[float | None, Field(description="Maximum elemental DPS (weapons).")]
-_TradeMinDps = Annotated[float | None, Field(description="Minimum total DPS (weapons).")]
-_TradeMaxDps = Annotated[float | None, Field(description="Maximum total DPS (weapons).")]
-_TradeMinAps = Annotated[float | None, Field(description="Minimum attacks per second.")]
-_TradeMaxAps = Annotated[float | None, Field(description="Maximum attacks per second.")]
-_TradeMinCrit = Annotated[float | None, Field(description="Minimum critical hit chance of the weapon, in percent (e.g. 7).")]
-_TradeMaxCrit = Annotated[float | None, Field(description="Maximum critical hit chance of the weapon, in percent.")]
-_TradeMinArmour = Annotated[float | None, Field(description="Minimum armour.")]
-_TradeMaxArmour = Annotated[float | None, Field(description="Maximum armour.")]
-_TradeMinEvasion = Annotated[float | None, Field(description="Minimum evasion.")]
-_TradeMaxEvasion = Annotated[float | None, Field(description="Maximum evasion.")]
-_TradeMinEs = Annotated[float | None, Field(description="Minimum energy shield.")]
-_TradeMaxEs = Annotated[float | None, Field(description="Maximum energy shield.")]
-_TradeMinBlock = Annotated[float | None, Field(description="Minimum block chance of the shield, in percent.")]
-_TradeMaxBlock = Annotated[float | None, Field(description="Maximum block chance of the shield, in percent.")]
-_TradeMinSpirit = Annotated[float | None, Field(description="Minimum spirit.")]
-_TradeMaxSpirit = Annotated[float | None, Field(description="Maximum spirit.")]
-_TradeMinRuneSockets = Annotated[float | None, Field(description="Minimum number of rune sockets.")]
-_TradeMaxRuneSockets = Annotated[float | None, Field(description="Maximum number of rune sockets.")]
-_TradeMaxLevel = Annotated[
-    int | None,
-    Field(description="Maximum required character level (use the player's level to only show equippable items)."),
-]
+_TradeCategory = Annotated[str | None, Field(max_length=128, description="Item category, e.g. 'Two-Handed Sword', 'One-Handed Sword', 'bow', 'ring', 'amulet', 'boots', 'Body Armour', 'charm', 'jewel', or a trade id like 'weapon.twosword'.")]
+_TradeRarity = Annotated[Literal["normal", "magic", "rare", "unique", "nonunique"] | None, Field(description="Item rarity filter. Set automatically to 'unique' when `item_name` is a unique.")]
+_TradeItemName = Annotated[str | None, Field(max_length=256, description="Unique item name (e.g. 'Greentusk', 'Hiltless') or exact base type (e.g. 'Arced Blade').")]
+_TradeBaseType = Annotated[str | None, Field(max_length=256, description="Base type, also used to pick the base of a unique that exists on several bases (e.g. 'Runeforged Arced Blade').")]
+_TradeStats = Annotated[list[TradeStat] | None, Field(max_length=24, description="Modifier filters (all must match, unless `min_matches` is given). Use exact mod text; see `stat_candidates` in the result when one is left out.")]
+_TradeMinMatches = Annotated[int | None, Field(ge=1, description="At least this many of `stats` must match instead of all. For an upgrade with 4 wanted mods use 3: few items have all.")]
+_TradeMinPdps = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum physical DPS (weapons).")]
+_TradeMaxPdps = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum physical DPS (weapons).")]
+_TradeMinEdps = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum elemental DPS (weapons).")]
+_TradeMaxEdps = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum elemental DPS (weapons).")]
+_TradeMinDps = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum total DPS (weapons).")]
+_TradeMaxDps = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum total DPS (weapons).")]
+_TradeMinAps = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum attacks per second.")]
+_TradeMaxAps = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum attacks per second.")]
+_TradeMinCrit = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum critical hit chance of the weapon, in percent (e.g. 7).")]
+_TradeMaxCrit = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum critical hit chance of the weapon, in percent.")]
+_TradeMinArmour = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum armour.")]
+_TradeMaxArmour = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum armour.")]
+_TradeMinEvasion = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum evasion.")]
+_TradeMaxEvasion = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum evasion.")]
+_TradeMinEs = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum energy shield.")]
+_TradeMaxEs = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum energy shield.")]
+_TradeMinBlock = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum block chance of the shield, in percent.")]
+_TradeMaxBlock = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum block chance of the shield, in percent.")]
+_TradeMinSpirit = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum spirit.")]
+_TradeMaxSpirit = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum spirit.")]
+_TradeMinRuneSockets = Annotated[float | None, Field(allow_inf_nan=False, description="Minimum number of rune sockets.")]
+_TradeMaxRuneSockets = Annotated[float | None, Field(allow_inf_nan=False, description="Maximum number of rune sockets.")]
+_TradeMaxLevel = Annotated[int | None, Field(description="Maximum required character level (use the player's level to only show equippable items).")]
 _TradeMinItemLevel = Annotated[int | None, Field(description="Minimum item level.")]
 _TradeCorrupted = Annotated[bool | None, Field(description="True = only corrupted, False = exclude corrupted, omit = any.")]
-_TradeMaxPrice = Annotated[float | None, Field(ge=0, description="Maximum buyout price, in `price_currency` (not negative).")]
-_TradePriceCurrency = Annotated[
-    str | None,
-    Field(description="Currency for `max_price`: exalted (default), divine, chaos, regal, alch, vaal, annul, mirror, exalted_divine."),
-]
-_TradeStatus = Annotated[
-    Literal["available", "securable", "onlineleague", "online", "any"] | None,
-    Field(description="'available' (default) = instant buyout + in person; 'securable' = instant buyout only."),
-]
-_TradeLeague = Annotated[
-    str | None,
-    Field(
-        description="Trade league id, e.g. 'Conquerors of Wraeclast' or 'Standard' (case does not matter). Default: the current softcore league."
-    ),
-]
-_TradeBuild = Annotated[
-    str | None,
-    Field(description="With `slot`: the `pob_xml_path` an import tool returned, or just its 40-character file name."),
-]
-_TradeSlot = Annotated[
-    str | None,
-    Field(description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'."),
-]
+_TradeMaxPrice = Annotated[float | None, Field(ge=0, allow_inf_nan=False, description="Maximum buyout price, in `price_currency` (not negative).")]
+_TradePriceCurrency = Annotated[str | None, Field(max_length=64, description="Currency for `max_price`: exalted (default), divine, chaos, regal, alch, vaal, annul, mirror, exalted_divine.")]
+_TradeStatus = Annotated[Literal["available", "securable", "onlineleague", "online", "any"] | None, Field(description="'available' (default) = instant buyout + in person; 'securable' = instant buyout only.")]
+_TradeLeague = Annotated[str | None, Field(max_length=128, description="Trade league id, e.g. 'Conquerors of Wraeclast' or 'Standard' (case does not matter). Default: the current softcore league.")]
+_TradeBuild = Annotated[str | None, Field(max_length=4096, description="With `slot`: the `pob_xml_path` an import tool returned, or just its 40-character file name.")]
+_TradeSlot = Annotated[str | None, Field(max_length=128, description="With `build`: the PoB2 slot to improve, e.g. 'Weapon 1', 'Weapon 2', 'Boots', 'Ring 2'.")]
 
 
 def _build_trade_tool_spec(given: dict[str, object]) -> dict[str, object]:

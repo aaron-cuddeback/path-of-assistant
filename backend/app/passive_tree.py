@@ -175,9 +175,6 @@ class PassiveTreeEngine:
             return nid, as_str(self.nodes[nid].get("name"), nid)
         return None, start_name
 
-    def _candidate_ids(self, query: str, main_tree_only: bool = True) -> list[str]:
-        return candidate_ids(self.nodes, self._name_to_ids, query, main_tree_only)
-
     def resolve_node_id(
         self, query: str, main_tree_only: bool = True, prefer_near: str | None = None
     ) -> str | None:

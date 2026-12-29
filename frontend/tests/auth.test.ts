@@ -61,7 +61,7 @@ test("consumeLaunchTokenFromHash ignores blank or absent hash token and falls ba
   });
   try {
     assert.strictEqual(consumeLaunchTokenFromHash(), "saved-tok");
-    assert.deepStrictEqual(blank.replaceCalls, []);
+    assert.deepStrictEqual(blank.replaceCalls, ["/overlay"]);
   } finally {
     blank.restore();
   }

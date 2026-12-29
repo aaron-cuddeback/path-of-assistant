@@ -517,9 +517,9 @@ function isStreamEvent(value: unknown): value is StreamEvent {
 }
 
 function parseStreamEvent(part: string): StreamEvent | null {
-  const line = part.split("\n").find((l) => l.startsWith("data: "));
+  const line = part.split(/\r\n|\r|\n/).find((l) => l.startsWith("data:"));
   if (!line) return null;
-  const jsonStr = line.slice(6).trim();
+  const jsonStr = line.slice(5).trim();
   if (!jsonStr) return null;
   try {
     const parsed: unknown = JSON.parse(jsonStr);
@@ -530,7 +530,7 @@ function parseStreamEvent(part: string): StreamEvent | null {
 }
 
 function emitCompleteChatParts(buffer: string, onEvent: (event: StreamEvent) => void): string {
-  const parts = buffer.split("\n\n");
+  const parts = buffer.split(/(?:\r\n|\r|\n){2}/);
   const remainder = parts.pop() || "";
   for (const part of parts) {
     const event = parseStreamEvent(part);
@@ -541,12 +541,13 @@ function emitCompleteChatParts(buffer: string, onEvent: (event: StreamEvent) => 
 
 async function consumeChatStream(
   body: ReadableStream<Uint8Array>,
-  onEvent: (event: StreamEvent) => void
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
+  while (!signal?.aborted) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
@@ -566,7 +567,7 @@ async function streamChatRequest(req: StreamChatRequest): Promise<void> {
     req.onEvent({ type: "error", message: `API error (${res.status}): ${errText}` });
     return;
   }
-  await consumeChatStream(res.body, req.onEvent);
+  await consumeChatStream(res.body, req.onEvent, req.signal);
 }
 
 export async function streamChat(

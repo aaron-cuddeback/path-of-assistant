@@ -335,60 +335,11 @@ def build_fresh_prompt(
     return "\n\n---\n\n".join(parts)
 
 
-def _resumed_context_parts(
-    *,
-    context_changed: bool,
-    sources_rule: str,
-    sections: PromptContextSections,
-    stats_lines: Sequence[str],
-) -> StrList:
-    if context_changed:
-        delta_sections = _context_section_list(sections, include_removed_guide_note=True)
-        return [
-            f"Web sources from now on: {sources_rule}",
-            "## UPDATED BUILD / CHARACTER CONTEXT (Supersedes earlier build data)\n\n"
-            + "\n\n".join(delta_sections),
-        ]
-    stats_text = "\n".join(stats_lines).strip()
-    return [stats_text] if stats_text else []
-
-
-def build_resumed_prompt(
-    latest_user_text: str,
-    *,
-    context_changed: bool,
-    sources_rule: str,
-    new_instructions: str = "",
-    sections: PromptContextSections | None = None,
-    stats_lines: Sequence[str] = (),
-    precomputed_blocks: Sequence[str] | None = None,
-    closing_line: str = "",
-) -> str:
-    """Build a lightweight follow-up prompt for a resumed conversation."""
-    parts: StrList = []
-    if new_instructions:
-        parts.append(f"## UPDATED INSTRUCTIONS (These replace all earlier instructions)\n\n{new_instructions}")
-    parts.extend(
-        _resumed_context_parts(
-            context_changed=context_changed,
-            sources_rule=sources_rule,
-            sections=sections or PromptContextSections(),
-            stats_lines=stats_lines,
-        )
-    )
-    if precomputed_blocks:
-        parts.append("## PRECOMPUTED DETERMINISTIC DATA\n" + "\n\n".join(precomputed_blocks))
-    parts.append(latest_user_text)
-    parts.append(closing_line)
-    return "\n\n---\n\n".join(parts)
-
-
 __all__ = [
     "PassiveTreePort",
     "PromptContextSections",
     "TR_CLASS_MAP",
     "build_fresh_prompt",
-    "build_resumed_prompt",
     "detect_class_and_nodes",
     "is_equip_statement",
     "passive_plan_block",

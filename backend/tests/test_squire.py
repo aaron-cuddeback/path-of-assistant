@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import pytest
-from fastapi.testclient import TestClient
-
 import app.main as main_mod
-from app.agent import _build_fresh_prompt, _build_resumed_prompt, _compute_context_hash
+import pytest
+from app.agent import _build_fresh_prompt
 from app.pob_details import build_details
 from app.pob_parser import parse_pob_xml
 from app.sessions import SessionStore
@@ -16,6 +14,7 @@ from app.squire import (
     squire_skills_from_build,
     validate_squire_skills,
 )
+from fastapi.testclient import TestClient
 
 MACE_TEXT = """Item Class: One Hand Maces
 Rarity: Unique
@@ -295,14 +294,8 @@ def test_ordered_squire_items_and_context():
     assert "PoB2 Minion DPS" not in with_gear
 
 
-def test_squire_prompt_and_hash_invalidation():
-    base_hash = _compute_context_hash({}, {"ascendancy": "Titan"}, "wiki_only")
-    assert base_hash == _compute_context_hash({}, {"ascendancy": "Titan"}, "wiki_only", squire_gear={})
-
+def test_squire_prompt_includes_gear():
     _, mace = parse_squire_item(MACE_TEXT)
-    squire_hash = _compute_context_hash({}, {"ascendancy": "Titan"}, "wiki_only", squire_gear={"mainHand": mace})
-    assert squire_hash != base_hash
-
     fresh = _build_fresh_prompt(
         [{"role": "user", "content": "How is my squire?"}],
         sources_mode="wiki_only",
@@ -311,15 +304,6 @@ def test_squire_prompt_and_hash_invalidation():
     )
     assert "## SQUIRE COMPANION INVENTORY" in fresh
     assert "Brutus' Lead Sprinkler" in fresh
-
-    resumed = _build_resumed_prompt(
-        "Update check",
-        sources_mode="wiki_only",
-        context_changed=True,
-        loaded_build={"ascendancy": "Knight"},
-        squire_gear={"mainHand": mace},
-    )
-    assert "Brutus' Lead Sprinkler" in resumed
 
 
 def test_session_store_squire_env_sharing_and_cleanup(tmp_path):
@@ -499,10 +483,6 @@ def test_validate_squire_skills_against_pob2_gem_list(tmp_path, monkeypatch):
     assert ok.status_code == 200
     ctx = format_squire_context({}, None, ok.json()["skills"])
     assert "Active: Whirling Assault (Lv 19/20%)" in ctx
-
-    h1 = _compute_context_hash({}, {"ascendancy": "Knight"}, "wiki_only", squire_skills=[])
-    h2 = _compute_context_hash({}, {"ascendancy": "Knight"}, "wiki_only", squire_skills=ok.json()["skills"])
-    assert h1 != h2
 
     cleared = client.delete("/api/squire/item", params={"session_id": session["id"]})
     assert cleared.status_code == 200

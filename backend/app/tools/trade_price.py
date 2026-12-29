@@ -51,7 +51,6 @@ from app.tools._trade_price_helpers import (
     blocked_error_payload,
     empty_listings_result,
     extract_search_ids,
-    fmt_amount,
     format_wait,
     fuzzy_refusal,
     http_error_payload,
@@ -133,7 +132,6 @@ DEFAULT_RULES: dict[str, str] = {
 }
 
 _parse_triples = parse_triples
-_fmt_amount = fmt_amount
 _link_fields = link_fields
 _retry_after = retry_after
 __all__ = [

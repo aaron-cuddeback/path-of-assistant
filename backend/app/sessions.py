@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TypeGuard
@@ -24,6 +26,24 @@ def _is_obj_list(val: object) -> TypeGuard[list[object]]:
     return isinstance(val, list)
 
 
+def _is_obj_tuple(val: object) -> TypeGuard[tuple[object, ...]]:
+    return isinstance(val, tuple)
+
+
+def _clean_json_value(val: object) -> object:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if _is_obj_dict(val):
+        return {str(k): _clean_json_value(v) for k, v in val.items()}
+    if _is_obj_list(val) or _is_obj_tuple(val):
+        return [_clean_json_value(v) for v in val]
+    return val
+
+
+def _dump_json(val: object) -> str:
+    return json.dumps(_clean_json_value(val), ensure_ascii=False, allow_nan=False)
+
+
 def _as_str_dict(val: object) -> dict[str, object] | None:
     if not _is_obj_dict(val):
         return None
@@ -31,15 +51,7 @@ def _as_str_dict(val: object) -> dict[str, object] | None:
 
 
 def default_character_memory() -> dict[str, object]:
-    return {
-        "class_name": "",
-        "ascendancy": "",
-        "level_or_stage": "",
-        "main_skills": [],
-        "equipped_items": [],
-        "passive_nodes": [],
-        "notes": "",
-    }
+    return {"class_name": "", "ascendancy": "", "level_or_stage": "", "main_skills": [], "equipped_items": [], "passive_nodes": [], "notes": ""}
 
 
 def _title_from_text(text: str, limit: int = TITLE_MAX_CHARS) -> str:
@@ -187,29 +199,24 @@ class SessionStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    @contextlib.contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        with contextlib.closing(conn), conn:
+            yield conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    env_key TEXT NOT NULL DEFAULT 'general',
-                    env_title TEXT NOT NULL DEFAULT 'General',
-                    loaded_build_json TEXT NOT NULL DEFAULT '',
-                    character_memory TEXT NOT NULL,
-                    agy_conversation_id TEXT NOT NULL DEFAULT '',
-                    agy_context_hash TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-                """
+                "CREATE TABLE IF NOT EXISTS sessions ("
+                "id TEXT PRIMARY KEY, title TEXT NOT NULL, env_key TEXT NOT NULL DEFAULT 'general', "
+                "env_title TEXT NOT NULL DEFAULT 'General', loaded_build_json TEXT NOT NULL DEFAULT '', "
+                "character_memory TEXT NOT NULL, agy_conversation_id TEXT NOT NULL DEFAULT '', "
+                "agy_context_hash TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)"
             )
             _ensure_columns(
                 conn,
@@ -344,7 +351,7 @@ class SessionStore:
         sid = str(uuid.uuid4())
         mem: dict[str, object] = {**default_character_memory(), **(dict(character_memory) if character_memory else {})}
         resolved_build = self._resolve_initial_build(env_key, loaded_build)
-        build_json = json.dumps(dict(resolved_build), ensure_ascii=False) if resolved_build else ""
+        build_json = _dump_json(dict(resolved_build)) if resolved_build else ""
 
         with self._connect() as conn:
             conn.execute(
@@ -359,7 +366,7 @@ class SessionStore:
                     env_key or "general",
                     env_title or "General",
                     build_json,
-                    json.dumps(mem, ensure_ascii=False),
+                    _dump_json(mem),
                     now,
                     now,
                 ),
@@ -384,30 +391,18 @@ class SessionStore:
 
     @staticmethod
     def _resolve_updated_memory_and_build(
-        existing: Mapping[str, object],
-        character_memory: Mapping[str, object] | None,
-        loaded_build: Mapping[str, object] | None,
+        existing: Mapping[str, object], character_memory: Mapping[str, object] | None, loaded_build: Mapping[str, object] | None,
     ) -> tuple[dict[str, object], str]:
         existing_mem = _as_str_dict(existing.get("character_memory")) or default_character_memory()
-        new_mem: dict[str, object] = (
-            {**default_character_memory(), **dict(character_memory)}
-            if character_memory is not None
-            else existing_mem
-        )
+        new_mem: dict[str, object] = {**default_character_memory(), **dict(character_memory)} if character_memory is not None else existing_mem
         new_build = dict(loaded_build) if loaded_build is not None else _as_str_dict(existing.get("loaded_build"))
-        build_json = json.dumps(new_build, ensure_ascii=False) if new_build else ""
+        build_json = _dump_json(new_build) if new_build else ""
         return new_mem, build_json
 
     @classmethod
     def _merged_update_values(
-        cls,
-        existing: Mapping[str, object],
-        title: str | None,
-        *,
-        character_memory: Mapping[str, object] | None,
-        env_key: str | None,
-        env_title: str | None,
-        loaded_build: Mapping[str, object] | None,
+        cls, existing: Mapping[str, object], title: str | None, *,
+        character_memory: Mapping[str, object] | None, env_key: str | None, env_title: str | None, loaded_build: Mapping[str, object] | None,
     ) -> tuple[str, dict[str, object], str, str, str]:
         clean_title = title.strip() if title is not None else ""
         new_title = clean_title or str(existing["title"])
@@ -449,7 +444,7 @@ class SessionStore:
                     new_env_key,
                     new_env_title,
                     build_json,
-                    json.dumps(new_mem, ensure_ascii=False),
+                    _dump_json(new_mem),
                     time.time(),
                     session_id,
                 ),
@@ -492,7 +487,7 @@ class SessionStore:
             else:
                 conn.execute(
                     "INSERT OR REPLACE INTO build_guides (owner, guide_json) VALUES (?, ?)",
-                    (owner, json.dumps(dict(guide), ensure_ascii=False)),
+                    (owner, _dump_json(dict(guide))),
                 )
 
     def get_item_ratings(self, key: str) -> dict[str, object] | None:
@@ -504,7 +499,7 @@ class SessionStore:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO item_ratings VALUES (?, ?)",
-                (key, json.dumps(dict(ratings), ensure_ascii=False)),
+                (key, _dump_json(dict(ratings))),
             )
             conn.execute(
                 "DELETE FROM item_ratings WHERE rowid NOT IN "
@@ -529,7 +524,7 @@ class SessionStore:
             else:
                 conn.execute(
                     "INSERT OR REPLACE INTO squire_inventories (owner, gear_json) VALUES (?, ?)",
-                    (owner, json.dumps(dict(gear), ensure_ascii=False)),
+                    (owner, _dump_json(dict(gear))),
                 )
 
     def set_agy_state(
@@ -590,10 +585,10 @@ class SessionStore:
                     session_id,
                     role,
                     content,
-                    json.dumps(sources_list, ensure_ascii=False),
-                    json.dumps(comp_list, ensure_ascii=False),
-                    json.dumps(status_list, ensure_ascii=False),
-                    json.dumps(dict(passive_plan), ensure_ascii=False) if passive_plan else "",
+                    _dump_json(sources_list),
+                    _dump_json(comp_list),
+                    _dump_json(status_list),
+                    _dump_json(dict(passive_plan)) if passive_plan else "",
                     now,
                 ),
             )

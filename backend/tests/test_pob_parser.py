@@ -324,6 +324,7 @@ def test_minion_build_imported_before_minion_dps_was_read(tmp_path, monkeypatch)
     # Without a snapshot the local save is still recognised as this build, until it changes
     local = tmp_path / "local.xml"
     local.write_text(xml, encoding="utf-8")
+    monkeypatch.setattr(pob_parser, "find_local_pob2_builds", lambda: [{"name": "local", "path": str(local)}])
     assert pob_parser.read_build_xml({**old, "local_file": str(local)}) == xml
     assert pob_parser.read_build_xml({**build, "local_file": str(local)}) == xml
     local.write_text(xml.replace('"1500"', '"1600"'), encoding="utf-8")

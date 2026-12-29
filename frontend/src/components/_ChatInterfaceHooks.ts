@@ -407,7 +407,13 @@ function readImageFile(
   reader.onload = () => {
     applyLoadedImage(reader, tag, guard, setAttachedImages, setImageNotice, t);
   };
-  reader.readAsDataURL(file);
+  try {
+    reader.readAsDataURL(file);
+  } catch {
+    const showNotice = canUpdateImageNotice(guard, tag);
+    finishImageRead(guard, reader, tag.epoch);
+    if (showNotice) setImageNotice(t("chat.img_read_error"));
+  }
 }
 
 function useAttachmentDropHandlers(
@@ -876,6 +882,8 @@ export function useChatSessionController(options: UseChatSessionControllerOption
   const detachStream = useCallback(() => {
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
+    sendingRef.current = false;
+    turnIdRef.current = "";
     dispatch({ type: "stream_detached" });
   }, []);
   const handleStop = useCallback(() => {

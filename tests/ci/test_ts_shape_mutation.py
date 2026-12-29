@@ -28,7 +28,19 @@ def _run_shape(target: Path) -> tuple[int, str, float]:
 
 def test_ts_shape_passes_offline_under_two_seconds():
     src_text = CHECKER.read_text(encoding="utf-8")
-    for forbidden in ("node:http", "node:https", "node:net", "node:dns", "fetch("):
+    for forbidden in (
+        "node:http",
+        "node:https",
+        "node:http2",
+        "node:tls",
+        "node:net",
+        "node:dns",
+        "node:dgram",
+        "node:child_process",
+        "child_process",
+        "fetch(",
+        '["fetch"]',
+    ):
         assert forbidden not in src_text, f"Unexpected network reference: {forbidden}"
     rc, out, elapsed = _run_shape(REPO)
     assert rc == 0, out
@@ -78,6 +90,8 @@ def test_codeowners_protects_critical_paths():
         "/scripts/",
         "/policy/",
         "/frontend/src/components/",
+        "/frontend/src/lib/",
+        "/frontend/scripts/",
         "/frontend/package.json",
         "/frontend/package-lock.json",
         "/backend/data/",

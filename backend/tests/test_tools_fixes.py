@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 import sys
@@ -95,6 +96,11 @@ def _mobalytics_answers(monkeypatch, response: httpx.Response) -> list[dict]:
         async def get(self, url):
             response.request = httpx.Request("GET", url)
             return response
+
+        @contextlib.asynccontextmanager
+        async def stream(self, method, url):
+            response.request = httpx.Request(method, url)
+            yield response
 
     monkeypatch.setattr(mobalytics_parser.httpx, "AsyncClient", Client)
     monkeypatch.setattr(mobalytics_parser, "cache", _NoCache())

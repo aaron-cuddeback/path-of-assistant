@@ -25,7 +25,6 @@ def test_write_owner_only_bytes_perms_and_error_cleanup(tmp_path: Path, monkeypa
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
     failing = tmp_path / "fail.txt"
-    tmp_expected = failing.with_name(f".{failing.name}.{os.getpid()}.tmp")
 
     def _boom(_fd: int, _data: object) -> int:
         raise OSError("disk full")
@@ -34,7 +33,7 @@ def test_write_owner_only_bytes_perms_and_error_cleanup(tmp_path: Path, monkeypa
     with pytest.raises(OSError, match="disk full"):
         secret_store.write_owner_only_bytes(failing, b"abc")
     assert not failing.exists()
-    assert not tmp_expected.exists()
+    assert list(tmp_path.glob(".fail.txt.*.tmp")) == []
 
 
 def test_write_owner_only_bytes_handles_chmod_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,10 +188,10 @@ def test_os_backend_dispatch_respects_default_settings_scope(tmp_path: Path, mon
     monkeypatch.setattr(secret_store, "_DEFAULT_SETTINGS_FILE", settings_file)
     monkeypatch.setattr(secret_store, "macos_keychain_read", lambda: "mac-k")
     monkeypatch.setattr(secret_store, "macos_keychain_write", lambda _s: True)
-    monkeypatch.setattr(secret_store, "macos_keychain_delete", lambda: None)
+    monkeypatch.setattr(secret_store, "macos_keychain_delete", lambda: True)
     monkeypatch.setattr(secret_store, "libsecret_read", lambda: "lin-k")
     monkeypatch.setattr(secret_store, "libsecret_write", lambda _s: True)
-    monkeypatch.setattr(secret_store, "libsecret_delete", lambda: None)
+    monkeypatch.setattr(secret_store, "libsecret_delete", lambda: True)
 
     monkeypatch.setattr(sys, "platform", "darwin")
     assert secret_store.load_gemini_api_key(settings_file) == "mac-k"

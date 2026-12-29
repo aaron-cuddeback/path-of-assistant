@@ -466,18 +466,6 @@ export const MESSAGES = table({
   "memory.saving": ["Saving...", "Kaydediliyor...", "Wird gespeichert...", "Enregistrement...", "Guardando...", "Salvando...", "Сохранение...", "保存中...", "저장 중...", "儲存中..."],
 
   // Settings
-  "settings.claude_terms": [
-    "Anthropic's consumer terms do not allow Pro/Max subscriptions to be used through third-party apps. Use Claude Code with API auth, or at your own risk.",
-    "Anthropic'in kullanıcı koşulları, Pro/Max aboneliklerinin üçüncü taraf uygulamalarla kullanılmasına izin vermez. Claude Code'u API ile kullan ya da riski sana ait olur.",
-    "Die Verbraucherbedingungen von Anthropic erlauben Pro/Max-Abos nicht in Drittanbieter-Apps. Nutze Claude Code mit API-Zugang oder auf eigenes Risiko.",
-    "Les conditions grand public d'Anthropic n'autorisent pas l'usage des abonnements Pro/Max via des applications tierces. Utilisez Claude Code avec l'API, ou à vos risques.",
-    "Los términos de consumo de Anthropic no permiten usar suscripciones Pro/Max en apps de terceros. Usa Claude Code con API o bajo tu propio riesgo.",
-    "Os termos de consumo da Anthropic não permitem usar assinaturas Pro/Max em apps de terceiros. Use o Claude Code com API ou por sua conta e risco.",
-    "Условия Anthropic не разрешают использовать подписки Pro/Max через сторонние приложения. Используйте Claude Code с API или на свой риск.",
-    "Anthropicの一般向け規約では、Pro/Maxをサードパーティアプリで使うことは認められていません。Claude CodeはAPI認証で使うか、自己責任でご利用ください。",
-    "Anthropic 소비자 약관은 Pro/Max 구독을 타사 앱에서 쓰는 것을 허용하지 않습니다. Claude Code를 API 인증으로 쓰거나 본인 책임으로 사용하세요.",
-    "Anthropic 的消費者條款不允許透過第三方應用程式使用 Pro/Max 訂閱。請以 API 驗證使用 Claude Code，否則風險自負。",
-  ],
   "settings.price_locked": ["Fixed by the TRADE_PRICE_CHECK_ENABLED environment variable this app was started with. Remove it to use this switch.", "Uygulama TRADE_PRICE_CHECK_ENABLED ortam değişkeniyle başlatıldığı için sabit. Bu anahtarı kullanmak için değişkeni kaldır.", "Durch die Umgebungsvariable TRADE_PRICE_CHECK_ENABLED festgelegt. Entferne sie, um den Schalter zu nutzen.", "Fixé par la variable d'environnement TRADE_PRICE_CHECK_ENABLED. Supprimez-la pour utiliser ce bouton.", "Fijado por la variable de entorno TRADE_PRICE_CHECK_ENABLED. Quítala para usar este interruptor.", "Fixado pela variável de ambiente TRADE_PRICE_CHECK_ENABLED. Remova-a para usar esta opção.", "Задано переменной окружения TRADE_PRICE_CHECK_ENABLED. Удалите её, чтобы пользоваться переключателем.", "環境変数TRADE_PRICE_CHECK_ENABLEDで固定されています。このスイッチを使うには削除してください。", "환경 변수 TRADE_PRICE_CHECK_ENABLED로 고정되어 있습니다. 이 스위치를 쓰려면 변수를 제거하세요.", "由環境變數 TRADE_PRICE_CHECK_ENABLED 固定。移除後即可使用此開關。"],
   "settings.available": ["v{version} available", "v{version} hazır", "v{version} verfügbar", "v{version} disponible", "v{version} disponible", "v{version} disponível", "Доступна v{version}", "v{version}が利用可能", "v{version} 사용 가능", "v{version} 可用"],
   "settings.restart_to_finish": ["restart to finish", "bitirmek için yeniden başlat", "zum Abschließen neu starten", "redémarrez pour terminer", "reinicia para terminar", "reinicie para concluir", "перезапустите для завершения", "再起動で完了", "다시 시작하면 완료됩니다", "重新啟動以完成"],
@@ -487,14 +475,8 @@ export const MESSAGES = table({
 
   // Model picker
   "model.title": ["{cli} model", "{cli} modeli", "{cli}-Modell", "Modèle {cli}", "Modelo de {cli}", "Modelo do {cli}", "Модель {cli}", "{cli}のモデル", "{cli} 모델", "{cli} 模型"],
-  "model.desc": ["Used whenever {cli} answers, in the chat and the overlay.", "Sohbette ve overlay'de {cli} yanıt verirken kullanılır.", "Wird verwendet, wenn {cli} im Chat oder Overlay antwortet.", "Utilisé quand {cli} répond, dans le chat et l'overlay.", "Se usa cuando responde {cli}, en el chat y el overlay.", "Usado quando o {cli} responde, no chat e no overlay.", "Используется, когда отвечает {cli} в чате и оверлее.", "チャットとオーバーレイで{cli}が回答するときに使います。", "채팅과 오버레이에서 {cli}가 답할 때 사용됩니다.", "{cli} 在對話與覆蓋層回答時使用。"],
   "model.auto": ["Auto (default)", "Otomatik (varsayılan)", "Automatisch (Standard)", "Auto (par défaut)", "Automático (predeterminado)", "Automático (padrão)", "Авто (по умолчанию)", "自動(デフォルト)", "자동 (기본값)", "自動（預設）"],
-  "model.default": ["Default", "Varsayılan", "Standard", "Par défaut", "Predeterminado", "Padrão", "По умолчанию", "デフォルト", "기본값", "預設"],
-  "model.search": ["Search or type a model name", "Model ara ya da adını yaz", "Modell suchen oder eingeben", "Chercher ou saisir un modèle", "Busca o escribe un modelo", "Busque ou digite um modelo", "Найдите или введите модель", "モデル名を検索または入力", "모델 이름 검색 또는 입력", "搜尋或輸入模型名稱"],
-  "model.type": ["Type a model name", "Model adını yaz", "Modellnamen eingeben", "Saisir un nom de modèle", "Escribe un modelo", "Digite um modelo", "Введите модель", "モデル名を入力", "모델 이름 입력", "輸入模型名稱"],
   "model.loading": ["Loading models…", "Modeller yükleniyor…", "Modelle werden geladen…", "Chargement des modèles…", "Cargando modelos…", "Carregando modelos…", "Загрузка моделей…", "モデルを読み込み中…", "모델을 불러오는 중…", "正在載入模型…"],
-  "model.no_list": ["{cli} did not give a model list. Type the name as {cli} expects it.", "{cli} model listesi vermedi. Adı {cli} aracının beklediği şekilde yaz.", "{cli} hat keine Modellliste geliefert. Gib den Namen so ein, wie {cli} ihn erwartet.", "{cli} n'a pas fourni de liste de modèles. Saisissez le nom attendu par {cli}.", "{cli} no dio una lista de modelos. Escribe el nombre como lo espera {cli}.", "O {cli} não forneceu a lista de modelos. Digite o nome como o {cli} espera.", "{cli} не вернул список моделей. Введите имя в том виде, в каком его ждёт {cli}.", "{cli}からモデル一覧を取得できませんでした。{cli}が使う名前を入力してください。", "{cli}가 모델 목록을 제공하지 않았습니다. {cli}가 인식하는 이름을 입력하세요.", "{cli} 未提供模型清單。請輸入 {cli} 所用的名稱。"],
-  "model.use": ["Use \"{name}\"", "\"{name}\" kullan", "„{name}“ verwenden", "Utiliser « {name} »", "Usar «{name}»", "Usar \"{name}\"", "Использовать «{name}»", "「{name}」を使用", "\"{name}\" 사용", "使用「{name}」"],
 
   // Overlay window and its settings
   "overlay.settings_title": ["In-game overlay", "Oyun içi overlay", "Overlay im Spiel", "Overlay en jeu", "Overlay en el juego", "Overlay no jogo", "Игровой оверлей", "ゲーム内オーバーレイ", "게임 내 오버레이", "遊戲內覆蓋層"],

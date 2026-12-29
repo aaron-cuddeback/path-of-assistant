@@ -77,7 +77,7 @@ def _extract_res_value(match: re.Match[str]) -> int | None:
     if last_idx is None:
         return None
     raw = match.group(last_idx)
-    return int(raw) if raw is not None else None
+    return int(raw) if raw is not None and len(raw.lstrip("+-")) <= 12 else None
 
 
 def _add_res_match(key: str, pattern: re.Pattern[str], mod: str, totals: dict[str, int]) -> None:
@@ -247,10 +247,7 @@ _FLAG_WORDS = frozenset({
 
 
 def _avg_ranges(text: str) -> float:
-    total = 0.0
-    for low, high in RANGE_RE.findall(text):
-        total += (float(low) + float(high)) / 2.0
-    return total
+    return sum((float(lo) + float(hi)) / 2.0 for lo, hi in RANGE_RE.findall(normalise_property_number(text)) if len(lo) <= 12 and len(hi) <= 12)
 
 
 def normalise_property_number(text: str) -> str:
@@ -261,7 +258,10 @@ def normalise_property_number(text: str) -> str:
 def _extract_first_float(text: str) -> float | None:
     """First number of a property value such as 'Attacks per Second: 1,29 (augmented)'."""
     match = NUMBER_RE.search(normalise_property_number(text))
-    return float(match.group(1)) if match else None
+    if not match or len(match.group(1)) > 18:
+        return None
+    val = float(match.group(1))
+    return val if val == val and abs(val) < 1e9 else None
 
 
 def strip_advanced_copy(line: str) -> str:
@@ -554,9 +554,9 @@ def _build_dps_block(state: _ItemParseState) -> dict[str, float | None]:
     lightning_avg = state.damage_avgs.get("lightning_damage", 0.0)
     ele_avg = fire_avg + cold_avg + lightning_avg + state.damage_avgs.get("elemental_damage", 0.0)
     chaos_avg = state.damage_avgs.get("chaos_damage", 0.0)
-    if not aps or max(phys_avg, ele_avg, chaos_avg) <= 0:
+    if not aps or aps <= 0 or max(phys_avg, ele_avg, chaos_avg) <= 0:
         return {}
-    pdps, edps, cdps = round(phys_avg * aps, 2), round(ele_avg * aps, 2), round(chaos_avg * aps, 2)
+    pdps, edps, cdps = max(0.0, round(phys_avg * aps, 2)), max(0.0, round(ele_avg * aps, 2)), max(0.0, round(chaos_avg * aps, 2))
     dps_block: dict[str, float | None] = {
         "physical_dps": pdps,
         "elemental_dps": edps,
@@ -574,7 +574,7 @@ def _build_dps_block(state: _ItemParseState) -> dict[str, float | None]:
 def _collect_highlights(mod: str, highlights: dict[str, int]) -> None:
     for stat_key, pattern in HIGHLIGHT_PATTERNS.items():
         match = pattern.search(mod)
-        if match:
+        if match and len(match.group(1).lstrip("+-")) <= 12:
             highlights[stat_key] = highlights.get(stat_key, 0) + int(match.group(1))
 
 

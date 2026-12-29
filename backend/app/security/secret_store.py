@@ -7,7 +7,10 @@ import ctypes
 import json
 import logging
 import os
+import secrets
 import sys
+import threading
+import time
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -27,6 +30,7 @@ from app.security._os_keyrings import (
 logger = logging.getLogger(__name__)
 
 _DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+_SECRET_IO_LOCK = threading.RLock()
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_SETTINGS_FILE = _REPO_ROOT / "backend" / "data" / "app_settings.json"
 _KEY_FILENAME = "gemini_key"
@@ -147,25 +151,45 @@ def _chmod_owner_only(path: Path) -> None:
         logger.debug("chmod 0600 skipped on %s: %s", path, exc)
 
 
+def _replace_owner_only_tmp(tmp: Path, target: Path) -> None:
+    attempts = 20 if sys.platform == "win32" else 1
+    for attempt in range(attempts):
+        try:
+            os.replace(str(tmp), str(target))
+            return
+        except PermissionError as exc:
+            winerr: object = getattr(exc, "winerror", None)
+            if sys.platform != "win32" or winerr not in (5, 32) or attempt + 1 >= attempts:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.005)
+
+
 def write_owner_only_bytes(target: Path, data: bytes) -> None:
     """Atomically write bytes with 0600 permissions on POSIX and owner-only DACL on Windows."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
     try:
         view = memoryview(data)
         written = 0
         while written < len(view):
             written += os.write(fd, view[written:])
+        os.fsync(fd)
     except BaseException:
         os.close(fd)
         tmp.unlink(missing_ok=True)
         raise
     os.close(fd)
     _chmod_owner_only(tmp)
-    _apply_windows_owner_dacl(tmp)
-    os.replace(str(tmp), str(target))
-    _apply_windows_owner_dacl(target)
+    if sys.platform == "win32" and not _apply_windows_owner_dacl(tmp):
+        tmp.unlink(missing_ok=True)
+        raise PermissionError(f"Could not apply owner-only DACL to {tmp}")
+    with _SECRET_IO_LOCK:
+        _replace_owner_only_tmp(tmp, target)
+        if sys.platform == "win32" and not _apply_windows_owner_dacl(target):
+            raise PermissionError(f"Could not apply owner-only DACL to {target}")
 
 
 def _use_os_keyring(settings_file: Path) -> bool:
@@ -233,6 +257,8 @@ def _write_key_file(settings_file: Path, secret: str) -> None:
             payload = (_DPAPI_PREFIX + base64.b64encode(cipher).decode("ascii")).encode("ascii")
         else:
             logger.warning("Windows DPAPI unavailable; storing Gemini key with owner-only ACL fallback.")
+    else:
+        logger.warning("OS keyring unavailable; storing Gemini key in owner-only fallback file.")
     write_owner_only_bytes(kf, payload)
 
 
@@ -256,33 +282,21 @@ def _write_os_backend(settings_file: Path, secret: str) -> bool:
     return False
 
 
-def _delete_os_backend(settings_file: Path) -> None:
+def _delete_os_backend(settings_file: Path) -> bool:
     if not _use_os_keyring(settings_file):
-        return
+        return True
     if sys.platform == "darwin":
-        macos_keychain_delete()
-    elif sys.platform.startswith("linux"):
-        libsecret_delete()
+        return bool(macos_keychain_delete())
+    if sys.platform.startswith("linux"):
+        return bool(libsecret_delete())
+    return True
 
 
-def load_gemini_api_key(settings_file: Path) -> str:
-    """Load the Gemini API key from OS protection or owner-only file, migrating any legacy JSON key."""
-    protected = _read_os_backend(settings_file) or _read_key_file(settings_file)
-    if protected:
-        _scrub_legacy_plaintext_key(settings_file)
-        return protected
-    legacy = _read_legacy_plaintext_key(settings_file)
-    if legacy:
-        save_gemini_api_key(legacy, settings_file)
-        return legacy
-    return ""
-
-
-def save_gemini_api_key(api_key: str | None, settings_file: Path) -> None:
-    """Store or delete the Gemini API key outside app_settings.json using OS-native protection."""
+def _save_gemini_api_key_locked(api_key: str | None, settings_file: Path) -> None:
     cleaned = (api_key or "").strip()
     if not cleaned:
-        _delete_os_backend(settings_file)
+        if not _delete_os_backend(settings_file):
+            logger.warning("OS keyring entry could not be cleared during Gemini key deletion.")
         _key_file_path(settings_file).unlink(missing_ok=True)
         _scrub_legacy_plaintext_key(settings_file)
         return
@@ -290,4 +304,26 @@ def save_gemini_api_key(api_key: str | None, settings_file: Path) -> None:
         _key_file_path(settings_file).unlink(missing_ok=True)
     else:
         _write_key_file(settings_file, cleaned)
+        if not _delete_os_backend(settings_file):
+            logger.warning("Could not remove stale OS keyring entry after fallback write.")
     _scrub_legacy_plaintext_key(settings_file)
+
+
+def load_gemini_api_key(settings_file: Path) -> str:
+    """Load the Gemini API key from OS protection or owner-only file, migrating any legacy JSON key."""
+    with _SECRET_IO_LOCK:
+        protected = _read_os_backend(settings_file) or _read_key_file(settings_file)
+        if protected:
+            _scrub_legacy_plaintext_key(settings_file)
+            return protected
+        legacy = _read_legacy_plaintext_key(settings_file)
+        if legacy:
+            _save_gemini_api_key_locked(legacy, settings_file)
+            return legacy
+        return ""
+
+
+def save_gemini_api_key(api_key: str | None, settings_file: Path) -> None:
+    """Store or delete the Gemini API key outside app_settings.json using OS-native protection."""
+    with _SECRET_IO_LOCK:
+        _save_gemini_api_key_locked(api_key, settings_file)

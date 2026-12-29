@@ -57,6 +57,8 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
     env = {
         **{k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"},
         "TMPDIR": str(tmp),
+        "TEMP": str(tmp),
+        "TMP": str(tmp),
         "POA_TOKEN_FILE": str(token_file),
         "PYTHONUNBUFFERED": "1",
     }
@@ -72,7 +74,9 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
         if not any(_health_ok(f"{base}/api/health") for _ in range(60)):
             raise RuntimeError("uvicorn failed to reach /api/health 200")
         token = token_file.read_text(encoding="utf-8").strip()
-        assert token and (token_file.stat().st_mode & 0o777) == 0o600
+        assert token
+        if sys.platform != "win32":
+            assert (token_file.stat().st_mode & 0o777) == 0o600
         yield base, {"X-POA-Token": token}
     finally:
         _stop_child(proc)
@@ -112,10 +116,16 @@ def _mcp_rpc(
 
 def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[dict]]:
     tmp = Path(tempfile.mkdtemp(prefix="poa_mcp_char_"))
+    mcp_env = {
+        k: os.environ[k]
+        for k in ("PATH", "HOME", "SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT")
+        if k in os.environ
+    }
+    mcp_env.update({"HOME": os.environ.get("HOME", ""), "TMPDIR": str(tmp), "TEMP": str(tmp), "TMP": str(tmp)})
     proc = subprocess.Popen(
         [sys.executable, str(BACKEND / "mcp_server.py")],
         cwd=str(BACKEND),
-        env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", ""), "TMPDIR": str(tmp)},
+        env=mcp_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -144,14 +154,14 @@ def _mcp_call_sequence(calls: list[tuple[str, dict]]) -> tuple[list[str], list[d
 
 def test_http_health(live_server: tuple[str, dict[str, str]]) -> None:
     base, _ = live_server
-    expected = json.loads((GOLDEN / "http_health.json").read_text())
+    expected = json.loads((GOLDEN / "http_health.json").read_text(encoding="utf-8"))
     actual = httpx.get(f"{base}/api/health", timeout=5.0).json()
     assert actual == expected
 
 
 def test_http_passive_tree_layout(live_server: tuple[str, dict[str, str]]) -> None:
     base, headers = live_server
-    expected = json.loads((GOLDEN / "http_passive_tree_summary.json").read_text())
+    expected = json.loads((GOLDEN / "http_passive_tree_summary.json").read_text(encoding="utf-8"))
     tree = httpx.get(f"{base}/api/passive-tree/layout", headers=headers, timeout=10.0).json()
     assert tree.get("version") == expected["version"]
     assert len(tree.get("nodes", [])) == expected["node_count"] == 4500
@@ -160,7 +170,7 @@ def test_http_passive_tree_layout(live_server: tuple[str, dict[str, str]]) -> No
 
 def test_http_parse_item_bow(live_server: tuple[str, dict[str, str]]) -> None:
     base, headers = live_server
-    expected = json.loads((GOLDEN / "http_parse_item_bow.json").read_text())
+    expected = json.loads((GOLDEN / "http_parse_item_bow.json").read_text(encoding="utf-8"))
     resp = httpx.post(f"{base}/api/parse-item", headers=headers, json={"raw_text": BOW_TEXT}, timeout=5.0)
     assert resp.status_code == expected["status"] == 200
     assert resp.json() == expected["body"]
@@ -168,7 +178,7 @@ def test_http_parse_item_bow(live_server: tuple[str, dict[str, str]]) -> None:
 
 def test_sse_overlay_events_connected(live_server: tuple[str, dict[str, str]]) -> None:
     base, headers = live_server
-    expected = json.loads((GOLDEN / "sse_connected_frame.json").read_text())
+    expected = json.loads((GOLDEN / "sse_connected_frame.json").read_text(encoding="utf-8"))
     with httpx.stream("GET", f"{base}/api/overlay/events", headers=headers, timeout=5.0) as resp:
         assert resp.status_code == 200
         frame = ""
@@ -187,7 +197,7 @@ def test_static_ui_routes(live_server: tuple[str, dict[str, str]]) -> None:
     base, _ = live_server
     if not (REPO / "frontend" / "out" / "index.html").is_file():
         pytest.skip("frontend/out static export not built")
-    expected = json.loads((GOLDEN / "ui_routes_summary.json").read_text())
+    expected = json.loads((GOLDEN / "ui_routes_summary.json").read_text(encoding="utf-8"))
     responses = dict(map(functools.partial(_fetch_ui_route, base), expected))
     for route, spec in expected.items():
         r = responses[route]
@@ -196,10 +206,10 @@ def test_static_ui_routes(live_server: tuple[str, dict[str, str]]) -> None:
 
 
 def test_mcp_stdio_golden() -> None:
-    expected_tools = json.loads((GOLDEN / "mcp_tools_list.json").read_text())
-    expected_search = json.loads((GOLDEN / "mcp_tree_search.json").read_text())
-    expected_path = json.loads((GOLDEN / "mcp_tree_path.json").read_text())
-    expected_parse = json.loads((GOLDEN / "mcp_parse_items.json").read_text())
+    expected_tools = json.loads((GOLDEN / "mcp_tools_list.json").read_text(encoding="utf-8"))
+    expected_search = json.loads((GOLDEN / "mcp_tree_search.json").read_text(encoding="utf-8"))
+    expected_path = json.loads((GOLDEN / "mcp_tree_path.json").read_text(encoding="utf-8"))
+    expected_parse = json.loads((GOLDEN / "mcp_parse_items.json").read_text(encoding="utf-8"))
     tools, results = _mcp_call_sequence(
         [
             ("poe2_tree_search", {"query": "Chaos Inoculation", "limit": 3}),
@@ -214,7 +224,7 @@ def test_mcp_stdio_golden() -> None:
 
 
 def test_cli_poe2_tool_golden() -> None:
-    expected = json.loads((GOLDEN / "cli_poe2_tool.json").read_text())
+    expected = json.loads((GOLDEN / "cli_poe2_tool.json").read_text(encoding="utf-8"))
     srch = subprocess.run(
         [sys.executable, str(BACKEND / "scripts" / "poe2_tool.py"), "tree-search", "--query", "Chaos Inoculation", "--limit", "1"],
         cwd=str(BACKEND),
@@ -282,8 +292,8 @@ def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
     luajit_lib = os.environ.get("POA_LUAJIT_LIB")
     if not pob_dir or not luajit_lib:
         pytest.skip("POA_POB2_DIR and POA_LUAJIT_LIB not set")
-    expected = json.loads((GOLDEN / "pob2_real_baseline.json").read_text())
-    sample_xml = (GOLDEN / "pob2_sample_build.xml").read_text()
+    expected = json.loads((GOLDEN / "pob2_real_baseline.json").read_text(encoding="utf-8"))
+    sample_xml = (GOLDEN / "pob2_sample_build.xml").read_text(encoding="utf-8")
     upgrade_bow = (
         "Item Class: Bows\nRarity: Rare\nStorm Song\nDualstring Bow\n--------\n"
         "Quality: +20% (augmented)\nPhysical Damage: 120-180 (augmented)\n"
@@ -293,6 +303,8 @@ def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
     old_cwd = os.getcwd()
     try:
         os.chdir(pob_dir)
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(pob_dir)
         lib, state = _init_luajit_state(luajit_lib)
 
         def run(code: str) -> None:
@@ -309,10 +321,12 @@ def test_pob2_unstubbed_math_golden(tmp_path: Path) -> None:
             lib.lua_settop(state, 0)
             return json.loads((out or b"{}").decode("utf-8", errors="replace"))
 
+        cpath_ext = "dll" if sys.platform == "win32" else "so"
+        lua_user_path = str(tmp_path).replace("\\", "/")
         run(
             'package.path = "lua/?.lua;lua/?/init.lua;runtime/lua/?.lua;runtime/lua/?/init.lua;'
             '../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path\n'
-            f'package.cpath = "./?.so;" .. package.cpath\nPOA_USER_PATH = [[{tmp_path}/]]\n'
+            f'package.cpath = "./?.{cpath_ext};" .. package.cpath\nPOA_USER_PATH = [[{lua_user_path}/]]\n'
         )
         run(headless)
         actual = _summarize_pob2_math(call("poa_load_build", sample_xml), call("poa_compare", upgrade_bow), call("poa_gems", ""))

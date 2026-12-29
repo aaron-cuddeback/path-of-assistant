@@ -4,6 +4,8 @@
 /scripts/ @aaron-cuddeback
 /policy/ @aaron-cuddeback
 /frontend/src/components/ @aaron-cuddeback
+/frontend/src/lib/ @aaron-cuddeback
+/frontend/scripts/ @aaron-cuddeback
 /frontend/package.json @aaron-cuddeback
 /frontend/package-lock.json @aaron-cuddeback
 /backend/data/ @aaron-cuddeback

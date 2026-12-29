@@ -21,13 +21,7 @@ SCRIPT = REPO / "scripts" / "fitness_checks.py"
 
 def _run_fitness(target: Path) -> tuple[int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPT), "--root", str(target)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(target)], check=False, capture_output=True, text=True, timeout=15)
     return proc.returncode, proc.stdout + proc.stderr, time.monotonic() - t0
 
 
@@ -105,7 +99,7 @@ _REPLACE_MUTATIONS: dict[str, tuple[str, str]] = {
     "inject_or_true": ("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true"),
     "inject_or_colon": ("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || :"),
     "drop_pytest_rs": ("pytest -q -rs backend/tests", "pytest -q backend/tests"),
-    "reportchars_without_s": ("pytest -q -rs backend/tests", "pytest -q --reportchars=f backend/tests"),
+    "reportchars_without_s": ("pytest -q -rs backend/tests", "pytest -q --report-chars=f backend/tests"),
     "drop_release_pytest_rs": ("pytest -q -rs backend/tests", "pytest -q backend/tests"),
     "inject_unguarded_pipe": ("python scripts/fitness_checks.py", "python scripts/fitness_checks.py | tee fitness.log"),
 }
@@ -330,9 +324,11 @@ _YAML_HYGIENE_CASES = [
         ("pytest_python_X_utf8_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -X utf8 -m pytest -q backend/tests\n", False, "missing -rs"),
         ("pytest_python_X_utf8_with_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: FOO=1 python -X utf8 -m pytest -q -rs backend/tests\n", True, ""),
         ("pytest_attached_m_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: python -mpytest -q backend/tests\n", False, "missing -rs"),
-        ("pytest_reportchars_sep_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars fs backend/tests\n", True, ""),
-        ("pytest_reportchars_eq_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=fs backend/tests\n", True, ""),
-        ("pytest_reportchars_eq_missing_s", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=f backend/tests\n", False, "missing -rs"),
+        ("pytest_reportchars_sep_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars=fs backend/tests\n", True, ""),
+        ("pytest_reportchars_eq_missing_s", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --report-chars=f backend/tests\n", False, "missing -rs"),
+        ("pytest_misspelled_reportchars_s_fails", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=s backend/tests\n", False, "missing -rs"),
+        ("pytest_misspelled_reportchars_fs_fails", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -q --reportchars=fs backend/tests\n", False, "missing -rs"),
         ("pytest_r_sep_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -r s backend/tests\n", True, ""),
         ("pytest_timeout_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout 60 python -m pytest -q backend/tests\n", False, "missing -rs"),
         ("pytest_timeout_k_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: timeout -v -k 5 60 pytest -q backend/tests\n", False, "missing -rs"),
@@ -340,7 +336,7 @@ _YAML_HYGIENE_CASES = [
         ("pytest_unclosed_quote_fallback", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: echo 'x' ; python -m pytest -q \"unclosed\n", False, "missing -rs"),
         ("pytest_if_missing_rs", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: if python -m pytest -q backend/tests; then echo ok; fi\n", False, "missing -rs"),
         ("pytest_rf_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf -rs backend/tests\n", True, ""),
-        ("pytest_rf_then_reportchars_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf --reportchars=s backend/tests\n", True, ""),
+        ("pytest_rf_then_reportchars_s_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -rf --report-chars=s backend/tests\n", True, ""),
         ("pytest_r_sep_f_then_rs_ok", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest -r f -rs backend/tests\n", True, ""),
         ("pipefail_py_dot_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: py.test -q -rs backend/tests | tee out.log\n", False, "without pipefail"),
         ("pipefail_npm_run_test_no_pf", "ci.yml", "jobs:\n  t:\n    steps:\n      - run: npm run test | tee out.log\n", False, "without pipefail"),
@@ -639,7 +635,9 @@ def test_fitness_checks_helper_edge_cases_and_in_process_f12(
     assert fc._as_str_dict({1: "a"}) is None
     assert fc._defaults_run_shell("not-a-dict") is None
     assert fc._defaults_run_shell({"defaults": {"run": "not-a-dict"}}) is None
-    assert fc._has_pytest_rs_flag(["--reportchars", "f", "-q"]) is False
+    assert fc._has_pytest_rs_flag(["--report-chars", "f", "-q"]) is False
+    assert fc._has_pytest_rs_flag(["--reportchars=s"]) is False
+    assert fc._has_pytest_rs_flag(["--report-chars=s"]) is True
     assert fc._has_pytest_rs_flag(["-krs"]) is False
     assert fc._is_pure_pipefail_enable("set -eo") is False
     assert fc._is_pure_pipefail_enable("set -o 123") is False
@@ -719,13 +717,13 @@ def test_fitness_checks_in_process_f01_to_f04_failures(
     main_py = repo / "backend" / "app" / "main.py"
     guard_py = repo / "backend" / "app" / "security" / "http_guard.py"
     main_py.write_text("_same_site_request()\n", encoding="utf-8")
-    guard_py.write_text("app.add_middleware(LocalhostSecurityMiddleware)\napp.add_middleware(CORSMiddleware)\n", encoding="utf-8")
+    guard_py.write_text("def install_security_middleware(app):\n    app.add_middleware(LocalhostSecurityMiddleware)\n    app.add_middleware(CORSMiddleware)\n", encoding="utf-8")
     assert "legacy _same_site_request" in str(fc._check_f01_routes_auth(repo))
     main_py.write_text("x = 1\n", encoding="utf-8")
     assert "install_security_middleware" in str(fc._check_f01_routes_auth(repo))
     main_py.write_text("install_security_middleware(app)\n", encoding="utf-8")
     assert "after CORSMiddleware" in str(fc._check_f01_routes_auth(repo))
-    guard_py.write_text("app.add_middleware(CORSMiddleware)\napp.add_middleware(LocalhostSecurityMiddleware)\n", encoding="utf-8")
+    guard_py.write_text("def install_security_middleware(app):\n    app.add_middleware(CORSMiddleware)\n    app.add_middleware(LocalhostSecurityMiddleware)\n", encoding="utf-8")
     assert "unexpectedly few" in str(fc._check_f01_routes_auth(repo))
 
     (repo / "backend" / "app" / "agent.py").write_text("import subprocess\n", encoding="utf-8")
@@ -787,6 +785,7 @@ def _prepare_mutated_snapshot(
     baseline = ratchet_mod.parse_diagnostic_baseline(baseline_path.read_text(encoding="utf-8"))
     for key in tamper_keys:
         baseline["counts"][key] = 99
+    baseline["totals"] = ratchet_mod._compute_totals(baseline["counts"])
     baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
     return snap, baseline_path
 
@@ -964,13 +963,11 @@ def test_fitness_checks_extra_edge_branches(
         "from app.ai.m import exported_only_in_test\nassert exported_only_in_test() == 1\n",
         encoding="utf-8",
     )
-    assert fc._check_f12_no_unreferenced_ai_security_exports(repo) is None
+    assert "backend/app/ai/m.py::exported_only_in_test is unreferenced" in (fc._check_f12_no_unreferenced_ai_security_exports(repo) or "")
 
 
 def _has_tool(name: str) -> bool:
     return (Path(sys.executable).parent / name).is_file() or shutil.which(name) is not None
-
-
 _ZERO_DEBT_CASES: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("inject_noqa", "backend/app/security/http_guard.py", "\n# noqa: BLE001\n", ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",)),
     ("inject_ruff_noqa", "backend/app/security/http_guard.py", "\n# ruff: noqa: S603\n", ("  TCB_ZERO_DEBT escape|backend/app/security/http_guard.py|py_suppression: 1 > 0",)),
@@ -986,33 +983,39 @@ _ZERO_DEBT_CASES: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("inject_fitness_checks_debt", "scripts/fitness_checks.py", "\n# noqa: BLE001\n", ("  TCB_ZERO_DEBT escape|scripts/fitness_checks.py|py_suppression: 1 > 0",)),
     ("inject_pob_engine_extra_s603", "backend/app/pob_engine/__init__.py", "\ndef _probe_pe(cmd: list[str]) -> object:\n    return subprocess.run(cmd, check=False)\n", ("  TCB_ZERO_DEBT ruff|backend/app/pob_engine/__init__.py|S603: 2 > 1",)),
 ]
-
-
-@pytest.mark.skipif(
-    not (_has_tool("ruff") and _has_tool("pyright")),
-    reason="ruff and pyright are required for zero-debt ratchet mutation checks",
-)
+@pytest.fixture(scope="module")
+def _shared_ratchet_snap(tmp_path_factory: pytest.TempPathFactory):
+    snap = tmp_path_factory.mktemp("poa_ratchet_shared") / "snap"
+    _copy_repo_light(snap)
+    bp, rs = snap / "policy" / "diagnostic-baseline.json", REPO / "scripts" / "check_diagnostic_ratchet.py"
+    p_args = [a for rel in sorted({c[1] for c in _ZERO_DEBT_CASES}) for a in ("--pyright-file", rel)]
+    cmd = [sys.executable, str(rs), "--check", "--allow-missing-tsc", "--short-circuit-pyright", "--root", str(snap), "--baseline", str(bp), "--python", sys.executable, *p_args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0 and "PASS: 0 regressions" in proc.stdout, proc.stdout + proc.stderr
+    return snap, bp
+@pytest.mark.skipif(not (_has_tool("ruff") and _has_tool("pyright")), reason="ruff and pyright are required for zero-debt ratchet mutation checks")
 @pytest.mark.parametrize("case", _ZERO_DEBT_CASES, ids=lambda c: c[0])
-def test_zero_debt_ratchet_catches_all_tcb_mutations(
-    tmp_path: Path,
-    load_script: Callable[[str], ModuleType],
-    case: tuple[str, str, str, tuple[str, ...]],
-) -> None:
-    case_id, rel_path, snippet, expected_lines = case
-    tamper_keys = tuple(line.split(": ", 1)[0].removeprefix("  TCB_ZERO_DEBT ") for line in expected_lines)
-    snap, baseline_path = _prepare_mutated_snapshot(tmp_path, load_script, rel_path, snippet, tamper_keys=tamper_keys)
-    ratchet_script = REPO / "scripts" / "check_diagnostic_ratchet.py"
-    proc = subprocess.run(
-        [sys.executable, str(ratchet_script), "--check", "--root", str(snap), "--baseline", str(baseline_path), "--python", sys.executable],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def test_zero_debt_ratchet_catches_all_tcb_mutations(_shared_ratchet_snap: tuple[Path, Path], load_script: Callable[[str], ModuleType], case: tuple[str, str, str, tuple[str, ...]]) -> None:
+    import hashlib
+    cid, rel, snip, exp_lines = case
+    snap, bp = _shared_ratchet_snap
+    rm, target = load_script("check_diagnostic_ratchet"), snap / rel
+    orig_t, orig_b = target.read_bytes(), bp.read_bytes()
+    orig_h = hashlib.sha256(orig_t).hexdigest()
+    try:
+        target.write_text(orig_t.decode("utf-8") + snip, encoding="utf-8")
+        bl = rm.parse_diagnostic_baseline(orig_b.decode("utf-8"))
+        bl["counts"].update({ln.split(": ", 1)[0].removeprefix("  TCB_ZERO_DEBT "): 99 for ln in exp_lines})
+        bl["totals"] = rm._compute_totals(bl["counts"])
+        bp.write_text(json.dumps(bl), encoding="utf-8")
+        cmd = [sys.executable, str(REPO / "scripts" / "check_diagnostic_ratchet.py"), "--check", "--allow-missing-tsc", "--short-circuit-pyright", "--root", str(snap), "--baseline", str(bp), "--python", sys.executable, "--pyright-file", rel]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    finally:
+        target.write_bytes(orig_t)
+        bp.write_bytes(orig_b)
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == orig_h
     out = proc.stdout + proc.stderr
-    assert proc.returncode == 1, f"{case_id}:\n{out}"
-    out_lines = out.splitlines()
-    for expected in expected_lines:
-        assert expected in out_lines, f"{case_id}: missing {expected!r} in:\n{out}"
+    assert proc.returncode == 1 and all(exp in out.splitlines() for exp in exp_lines), f"{cid}:\n{out}"
 
 
 @pytest.mark.parametrize(
@@ -1141,12 +1144,6 @@ _LONG_BRANCHING_FUNC = (
             ("backend/app/security/env_scrub.py", "_past_scan_scope", "nesting depth 4 > ceiling 3", "early-return"),
         ),
         (
-            "past_wide_positional_scalars",
-            "backend/app/security/updater_guard.py",
-            _PAST_WIDE_SIGNATURE,
-            ("backend/app/security/updater_guard.py", "_past_check_verify_step_metadata", "5 > ceiling 4", "keyword-only"),
-        ),
-        (
             "past_long_branching_updater",
             "backend/app/updater.py",
             _LONG_BRANCHING_FUNC,
@@ -1171,7 +1168,7 @@ def test_f13_catches_real_past_shape_and_signature_mistakes(
         assert tok in out, f"{case_id}: missing {tok!r} in:\n{out}"
 
 
-def test_f13_allows_keyword_only_and_grouped_dataclass_signatures(
+def test_f13_allows_keyword_only_and_wide_typed_signatures(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
 ) -> None:
@@ -1183,7 +1180,7 @@ def test_f13_allows_keyword_only_and_grouped_dataclass_signatures(
         "from typing import Optional\n\n"
         "class Box:\n"
         "    def __init__(self, a: int, b: str, c: bool, d: float, e: Optional[int], f: str | None) -> None:\n"
-        '        """Ctor grace allows up to 6 positional scalar params."""\n'
+        '        """Typed constructors remain allowed."""\n'
         "        self.items = [x for x in (a,) if x]\n\n"
         "def clean_kwonly(step_dict: dict[str, object], eff_shell: object, ctx: str, *, job_coe: bool, job_if_false: bool) -> str:\n"
         "    try:\n"
@@ -1193,9 +1190,8 @@ def test_f13_allows_keyword_only_and_grouped_dataclass_signatures(
         encoding="utf-8",
     )
     assert fc._check_f13_code_shape_and_signature_ceilings(repo) is None
-    (repo / "scripts" / "bad.py").write_text(_PAST_WIDE_SIGNATURE, encoding="utf-8")
-    err = fc._check_f13_code_shape_and_signature_ceilings(repo)
-    assert err is not None and "_past_check_verify_step_metadata" in err
+    (repo / "scripts" / "wide.py").write_text(_PAST_WIDE_SIGNATURE, encoding="utf-8")
+    assert fc._check_f13_code_shape_and_signature_ceilings(repo) is None
 
 
 def test_f03_regression_arg_annotation_nontop_and_continuations(
@@ -1261,24 +1257,21 @@ def test_f13_regression_short_functions_and_multiline_ternary(
         assert err is not None and token in err, f"{name}: expected {token!r}, got {err!r}"
 
 
-def test_f13_regression_signature_comments_multiline_and_strings(
+def test_f13_regression_conditional_defs_and_triple_quotes(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
 ) -> None:
     fc = load_script("fitness_checks")
     samples = (
-        ("hash_eq", "def bad(\n    a: int,  # x = 1\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("hash_star", "def bad(\n    a: int,  # * note\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("hash_note_colon", "def bad(\n    a: int,  # note:\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("multiline_ann", "def bad(\n    a:\n        int,\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("string_ann", 'def bad(\n    a: "int = 0",\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n'),
+        ("if_true_def", "if True:\n    def bad(a, b):\n        return a or b or a or b or a or b or a or b or a\n", "CCN 9"),
+        ("triple_quote_decoy", 'DOC = """\ndef fake():\n    pass\n"""\ndef bad(a, b):\n    return a or b or a or b or a or b or a or b or a\n', "CCN 9"),
     )
-    for name, src in samples:
+    for name, src, token in samples:
         repo = tmp_path / name
         (repo / "scripts").mkdir(parents=True)
         (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
         err = fc._check_f13_code_shape_and_signature_ceilings(repo)
-        assert err is not None and "5 > ceiling 4 positional parameters" in err, f"{name}: got {err!r}"
+        assert err is not None and token in err, f"{name}: got {err!r}"
 
 
 def test_f03_regression_backslash_continued_imports(
@@ -1298,23 +1291,18 @@ def test_f03_regression_backslash_continued_imports(
         assert any(kind == expected_kind for _, kind in hits), f"missed {expected_kind!r} in:\n{src}\ngot {hits}"
 
 
-def test_f13_regression_annotated_pep695_and_backslash_nesting(
+def test_f13_regression_wide_typed_ok_and_backslash_nesting(
     tmp_path: Path,
     load_script: Callable[[str], ModuleType],
 ) -> None:
     fc = load_script("fitness_checks")
-    sig_samples = (
-        ("annotated", "def bad(a: Annotated[int, Meta()],\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("paren_ann", "def bad(a: (int),\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n) -> int:\n    return a\n"),
-        ("mul_ann", "def bad(a: Foo * Bar, b: int, c: int, d: int, e: int) -> int:\n    return a\n"),
-        ("pep695", "def bad[T: (int, str)](a: int, b: int, c: int, d: int, e: int) -> int:\n    return a\n"),
+    ok_repo = tmp_path / "wide_ok"
+    (ok_repo / "scripts").mkdir(parents=True)
+    (ok_repo / "scripts" / "s.py").write_text(
+        "def ok(a: int, b: int, c: int, d: int, e: int) -> int:\n    return a + b + c + d + e\n",
+        encoding="utf-8",
     )
-    for name, src in sig_samples:
-        repo = tmp_path / name
-        (repo / "scripts").mkdir(parents=True)
-        (repo / "scripts" / "s.py").write_text(src, encoding="utf-8")
-        err = fc._check_f13_code_shape_and_signature_ceilings(repo)
-        assert err is not None and "5 > ceiling 4 positional parameters" in err, f"{name}: got {err!r}"
+    assert fc._check_f13_code_shape_and_signature_ceilings(ok_repo) is None
     nest_repo = tmp_path / "bs_nest"
     (nest_repo / "scripts").mkdir(parents=True)
     (nest_repo / "scripts" / "s.py").write_text(

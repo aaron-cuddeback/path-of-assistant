@@ -5,8 +5,6 @@ from pathlib import Path
 from app import agent
 from app.agent import (
     _build_fresh_prompt,
-    _build_resumed_prompt,
-    _compute_context_hash,
     _extract_attached_pasted_items,
     _format_compact_build,
 )
@@ -95,14 +93,6 @@ def test_over_budget_build_shortens_gear_and_notes_but_never_skills_or_passives(
     assert "to Maximum Life" not in tiny
 
 
-def test_a_resumed_chat_learns_the_source_rule_of_the_window_it_goes_on_in():
-    # Started in the overlay ("no Mobalytics"), continued in the main app, and the other way round
-    full = _build_resumed_prompt("guide?", context_changed=True, sources_mode="full")
-    wiki = _build_resumed_prompt("guide?", context_changed=True, sources_mode="wiki_only")
-    assert "also search `site:mobalytics.gg" in full and "Do NOT search mobalytics.gg" not in full
-    assert "Do NOT search mobalytics.gg" in wiki
-
-
 def test_prompt_names_the_day_and_the_league_from_the_trade_data(monkeypatch, tmp_path):
     from app.tools import trade
 
@@ -114,54 +104,6 @@ def test_prompt_names_the_day_and_the_league_from_the_trade_data(monkeypatch, tm
     monkeypatch.setattr(trade, "_data_cache", {})
     monkeypatch.setattr(trade, "DATA_CACHE_PATH", tmp_path / "none.json")
     assert "trade league is" not in agent._today_line()
-
-
-def test_resumed_prompt_is_lightweight_unless_context_changed():
-    build = _make_huge_build()
-    mem = {"class_name": "Ranger", "ascendancy": "Deadeye"}
-
-    unchanged = _build_resumed_prompt(
-        "Peki quiver ne alayım?",
-        context_changed=False,
-        sources_mode="full",
-        character_memory=mem,
-        loaded_build=build,
-    )
-    # Lightweight: only the message plus the one-line reply-language reminder, no build context
-    assert unchanged.startswith("Peki quiver ne alayım?")
-    assert "UPDATED BUILD" not in unchanged and "Lightning Arrow Deadeye Endgame" not in unchanged
-    assert unchanged.endswith("league names in English.")
-
-    # PoB2's numbers always go along: a CLI that summarized the chat may have lost some of them
-    build["pob_stats"] = {"defence": {"life": 719}, "resistances": {"fire": 13, "lightning": 29}}
-    with_stats = _build_resumed_prompt("Direnç mi can mı?", context_changed=False, sources_mode="full", loaded_build=build)
-    assert "Fire: 13% | Lightning: 29%" in with_stats and "Life: 719" in with_stats
-    assert "Mirror Tier Item" not in with_stats
-
-    changed = _build_resumed_prompt(
-        "PoB2 güncelledim, şimdi bak.",
-        context_changed=True,
-        sources_mode="full",
-        character_memory=mem,
-        loaded_build=build,
-    )
-    assert "UPDATED BUILD / CHARACTER CONTEXT" in changed
-    assert "Lightning Arrow Deadeye Endgame" in changed
-    assert "PoB2 güncelledim, şimdi bak." in changed
-
-
-def test_context_hash_changes_when_build_or_memory_updates():
-    build1 = _make_huge_build()
-    build2 = _make_huge_build()
-    build2["title"] = "Updated Build Title"
-    mem = {"class_name": "Ranger"}
-
-    h1 = _compute_context_hash(mem, build1, "wiki_only")
-    h2 = _compute_context_hash(mem, build2, "wiki_only")
-    h3 = _compute_context_hash(mem, build1, "wiki_only")
-
-    assert h1 == h3
-    assert h1 != h2
 
 
 def test_session_store_persists_agy_conversation_state(tmp_path: Path):
@@ -232,30 +174,9 @@ def test_memory_notes_survive_a_full_endgame_character():
     assert "[notes trimmed]" in agent._format_character_memory({"notes": "n" * 2001})
 
 
-def test_guide_reaches_new_and_resumed_prompts():
+def test_guide_reaches_fresh_prompt():
     history = [{"role": "user", "content": "hi"}]
     assert "GUIDE BLOCK" in agent._build_fresh_prompt(history, "wiki_only", guide_block="GUIDE BLOCK")
-    changed = agent._build_resumed_prompt("hi", context_changed=True, sources_mode="wiki_only", guide_block="GUIDE BLOCK")
-    assert "GUIDE BLOCK" in changed
-    removed = agent._build_resumed_prompt("hi", context_changed=True, sources_mode="wiki_only")
-    assert "No build guide is attached now" in removed
-    same = agent._build_resumed_prompt("hi", context_changed=False, sources_mode="wiki_only", guide_block="GUIDE BLOCK")
-    assert "GUIDE BLOCK" not in same
-    hashes = {_compute_context_hash({}, None, "wiki_only", guide_block=g) for g in ("", "Act 1", "Act 2")}
-    assert len(hashes) == 3
-
-
-def test_an_open_chat_gets_the_instructions_of_a_new_app_version_once(monkeypatch):
-    before = agent._instructions_hash()
-    assert "UPDATED INSTRUCTIONS" not in _build_resumed_prompt("hi", context_changed=False, sources_mode="full")
-    system = agent._build_system_prompt("full", "claude")
-    told = _build_resumed_prompt("hi", context_changed=False, sources_mode="full", new_instructions=system)
-    assert told.startswith("## UPDATED INSTRUCTIONS") and system in told and "UPDATED BUILD" not in told
-    # A new day or league is no new version
-    monkeypatch.setattr(agent, "_today_line", lambda: "Today is another day.")
-    assert agent._instructions_hash() == before
-    monkeypatch.setattr(agent, "BASE_SYSTEM_PROMPT", agent.BASE_SYSTEM_PROMPT + "new rule")
-    assert agent._instructions_hash() != before
 
 
 def test_a_chat_is_told_the_new_instructions_on_its_next_message_only(monkeypatch, tmp_path):
