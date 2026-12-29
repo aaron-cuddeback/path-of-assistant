@@ -19,10 +19,9 @@ else:
     _FC = importlib.util.module_from_spec(_FC_SPEC)
     _FC_SPEC.loader.exec_module(_FC)
 _is_obj_dict = _FC.is_obj_dict
+_push_ast_children = _FC.push_ast_children
 
 _IMP = _FC.load_sib(__file__, "_fitness_f12_imports.py", "_poa_fitness_f12_imports")
-_F03A = _FC.load_sib(__file__, "_fitness_f03_aliases.py", "_poa_fitness_f03_aliases")
-_walk_ast_fast = _F03A._walk_ast_fast
 _module_from_rel = _IMP._module_from_rel
 _collect_f12_candidates = _IMP._collect_f12_candidates
 _collect_py_files_and_mods = _IMP._collect_py_files_and_mods
@@ -91,30 +90,29 @@ def _is_f12_bool_const(expr: ast.expr, value: bool) -> bool:
     return isinstance(expr, ast.Constant) and expr.value is value
 
 
-def _scan_scope_if(stmt: ast.If, scope: tuple[str, tuple[str, str] | None], context: _F12Ctx, graph: _F12Graph) -> None:
+_F12_AST_FIELDS: dict[type[ast.AST], tuple[str, ...]] = {}
+
+
+def _push_if_live_children(stmt: ast.If, stack: list[ast.AST]) -> None:
+    stack.append(stmt.test)
     if not _is_f12_bool_const(stmt.test, False):
-        for child in stmt.body:
-            _scan_scope(child, scope, context, graph)
+        stack.extend(stmt.body)
     if not _is_f12_bool_const(stmt.test, True):
-        for child in stmt.orelse:
-            _scan_scope(child, scope, context, graph)
-
-
-_F12_SCOPE_NODES = (ast.If, ast.Name, ast.Attribute)
+        stack.extend(stmt.orelse)
 
 
 def _scan_scope(node: ast.AST, scope: tuple[str, tuple[str, str] | None], context: _F12Ctx, graph: _F12Graph) -> None:
-    if isinstance(node, ast.If):
-        _scan_scope_if(node, scope, context, graph)
-        return
     mod, owner = scope
     roots, edges = graph
-    for cur in _walk_ast_fast(node, _F12_SCOPE_NODES):
-        if isinstance(cur, ast.If) and (_is_f12_bool_const(cur.test, False) or _is_f12_bool_const(cur.test, True)):
-            _scan_scope_if(cur, scope, context, graph)
-            return
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.If):
+            _push_if_live_children(cur, stack)
+            continue
         if isinstance(cur, (ast.Name, ast.Attribute)) and isinstance(cur.ctx, ast.Load):
             _record_candidate_edge(_resolve_load_candidate(cur, mod, context), owner, roots, edges)
+        _push_ast_children(cur, stack, _F12_AST_FIELDS)
 
 
 def _file_may_reference_candidates(
