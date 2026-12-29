@@ -24,12 +24,19 @@ def strip_html_linear(body: str) -> str:
     return " ".join(" ".join(parser.parts).split())[:800]
 
 
+def _skip_ws(html: str, idx: int) -> int:
+    n = len(html)
+    while idx < n and html[idx].isspace():
+        idx += 1
+    return idx
+
+
 def _brace_after_marker(html: str, after: int) -> int | None:
-    eq = html.find("=", after)
-    brace = html.find("{", eq + 1)
-    if brace == -1:
+    eq = _skip_ws(html, after)
+    if eq >= len(html) or html[eq] != "=":
         return None
-    return brace if not html[eq + 1 : brace].strip() else None
+    brace = _skip_ws(html, eq + 1)
+    return brace if brace < len(html) and html[brace] == "{" else None
 
 
 def _find_preloaded_brace(html: str) -> int | None:

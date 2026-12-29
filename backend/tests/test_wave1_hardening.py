@@ -132,6 +132,10 @@ def test_extract_preloaded_state_branches() -> None:
         extract_preloaded_state('window.__PRELOADED_STATE__ = junk {"ok": 1};')
     two = 'window.__PRELOADED_STATE__ = junk; window.__PRELOADED_STATE__ = {"ok": 2};'
     assert extract_preloaded_state(two) == {"ok": 2}
+    bare_then_real = 'window.__PRELOADED_STATE__; const other = {"wrong": 1}; window.__PRELOADED_STATE__ = {"ok": 3};'
+    assert extract_preloaded_state(bare_then_real) == {"ok": 3}
+    with pytest.raises(ValueError):
+        extract_preloaded_state('window.__PRELOADED_STATE__; const other = {"wrong": 1};')
     with pytest.raises(json.JSONDecodeError):
         extract_preloaded_state("window.__PRELOADED_STATE__ = {bad json};")
 

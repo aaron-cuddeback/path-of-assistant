@@ -205,3 +205,37 @@ def test_type_alias_protocol_starred_and_stdlib_have_zero_false_positives(
     )
     count, violations = _check_fn(load_script)(tmp_path)
     assert count == 3 and violations == []
+
+
+def test_conditional_class_methods_are_indexed(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "backend/app/cache.py": (
+                "import sys\n"
+                "class Store:\n"
+                "    if sys.platform == 'win32':\n"
+                "        def save(self, key: str) -> None:\n"
+                "            pass\n"
+                "    else:\n"
+                "        def save(self, key: str) -> None:\n"
+                "            pass\n"
+                "    try:\n"
+                "        def flush(self) -> None:\n"
+                "            pass\n"
+                "    except RuntimeError:\n"
+                "        pass\n"
+            ),
+            "backend/app/wiki.py": (
+                "from app.cache import Store\n"
+                "def run() -> None:\n"
+                "    s = Store()\n"
+                "    s.save('a', 'extra')\n"
+                "    s.flush('extra')\n"
+            ),
+        },
+    )
+    _count, violations = _check_fn(load_script)(tmp_path)
+    assert len(violations) == 2
+    assert any("save" in v for v in violations)
+    assert any("flush" in v for v in violations)
