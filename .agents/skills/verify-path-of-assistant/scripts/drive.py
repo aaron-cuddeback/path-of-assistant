@@ -219,10 +219,8 @@ def _doctor_token_mode_ok(state: dict[str, object]) -> bool:
     if os.name == "nt":
         return True
     raw_tf = state.get("token_file")
-    if not isinstance(raw_tf, str) or not raw_tf.strip():
-        return False
     try:
-        return (Path(raw_tf).stat().st_mode & 0o777) == 0o600
+        return all((isinstance(raw_tf, str), bool(str(raw_tf).strip()), (Path(str(raw_tf)).stat().st_mode & 0o777) == 0o600))
     except OSError:
         return False
 
@@ -293,8 +291,10 @@ def _drive_passive_tree(state: dict[str, object], token: str) -> tuple[bool, dic
     nodes = len(raw_nodes) if _is_obj_list(raw_nodes) else 0
     edges = len(raw_edges) if _is_obj_list(raw_edges) else 0
     version = data.get("version")
-    ok = code == 200 and version == "1_0" and nodes == 4500 and edges > 0
-    return ok, {"feature": "passive-tree", "ok": ok, "status": code, "version": version, "node_count": nodes, "edge_count": edges}
+    ok = all((code == 200, version == "1_0", nodes == 4500, edges > 0))
+    return ok, {
+        "feature": "passive-tree", "ok": ok, "status": code, "version": version, "node_count": nodes, "edge_count": edges,
+    }
 
 
 def _extract_physical_dps(data: dict[str, object]) -> float | None:
@@ -329,7 +329,7 @@ def _drive_overlay_sse(state: dict[str, object], token: str) -> tuple[bool, dict
     except urllib.error.HTTPError as exc:
         return False, {"feature": "overlay-sse", "ok": False, "status": int(exc.code), "first_event": {}}
     parsed = _as_str_dict(json.loads(first_data)) if first_data else {}
-    ok = status == 200 and parsed.get("type") == "connected"
+    ok = all((status == 200, parsed.get("type") == "connected"))
     return ok, {"feature": "overlay-sse", "ok": ok, "status": status, "first_event": parsed}
 
 
