@@ -248,29 +248,48 @@ def test_conditional_class_method_branch_merge(tmp_path: Path, load_script: Call
             "backend/app/cache.py": (
                 "import sys\n"
                 "class Store:\n"
+                "    def opt(self, a: str, *args: str) -> None:\n"
+                "        pass\n"
                 "    if sys.platform == 'win32':\n"
-                "        def flex(self, a: str) -> None:\n"
+                "        def opt(self, a: str) -> None:\n"
+                "            pass\n"
+                "    def opt_closed(self, a: str, *args: str) -> None:\n"
+                "        pass\n"
+                "    if sys.platform == 'win32':\n"
+                "        def opt_closed(self, a: str) -> None:\n"
+                "            pass\n"
+                "    def opt_closed(self, a: str) -> None:\n"
+                "        pass\n"
+                "    if sys.platform == 'win32':\n"
+                "        def flex_branch(self, a: str) -> None:\n"
+                "            pass\n"
+                "        def flex_over(self, a: str) -> None:\n"
                 "            pass\n"
                 "        def widen(self, a: str) -> None:\n"
                 "            pass\n"
                 "    else:\n"
-                "        def flex(self, a: str, *args: str) -> None:\n"
+                "        def flex_branch(self, a: str, *args: str) -> None:\n"
+                "            pass\n"
+                "        def flex_over(self, a: str, *args: str) -> None:\n"
                 "            pass\n"
                 "        def widen(self, a: str, b: str) -> None:\n"
                 "            pass\n"
-                "    def flex(self, a: str) -> None:\n"
+                "    def flex_over(self, a: str) -> None:\n"
                 "        pass\n"
             ),
             "backend/app/wiki.py": (
                 "from app.cache import Store\n"
                 "def run() -> None:\n"
                 "    s = Store()\n"
-                "    s.flex('a', 'b', 'c')\n"
+                "    s.opt('a', 'b', 'c')\n"
+                "    s.opt_closed('a', 'extra')\n"
+                "    s.flex_branch('a', 'b', 'c')\n"
+                "    s.flex_over('a', 'extra')\n"
                 "    s.widen('a', 'b')\n"
                 "    s.widen('a', 'b', 'extra')\n"
             ),
         },
     )
     _count, violations = _check_fn(load_script)(tmp_path)
-    assert len(violations) == 1
-    assert "widen" in violations[0]
+    flagged = {name for name in ("opt_closed", "flex_over", "widen") if any(name in v for v in violations)}
+    assert len(violations) == 3 and flagged == {"opt_closed", "flex_over", "widen"}
