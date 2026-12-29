@@ -963,7 +963,7 @@ def test_fitness_checks_extra_edge_branches(
         "from app.ai.m import exported_only_in_test\nassert exported_only_in_test() == 1\n",
         encoding="utf-8",
     )
-    assert fc._check_f12_no_unreferenced_ai_security_exports(repo) is None
+    assert "backend/app/ai/m.py::exported_only_in_test is unreferenced" in (fc._check_f12_no_unreferenced_ai_security_exports(repo) or "")
 
 
 def _has_tool(name: str) -> bool:

@@ -294,3 +294,47 @@ def test_f12_f13_f14_evasions(tmp_path: Path) -> None:
     assert fs.check_f13(_FakeSnap({}, ("scripts/link.py",)), tmp_path, {}) is not None
     assert ff.check_f14(_FakeSnap({}, ("scripts/link.py",)), tmp_path) is not None
     assert ff._count_lines(b"a\rb\rc\r") == 3
+
+
+def test_f12_if_test_and_nested_const_if_siblings(tmp_path: Path) -> None:
+    fc = _load("fitness_checks")
+    repo = tmp_path / "f12_if"
+    _write(
+        repo,
+        "backend/app/security/mod.py",
+        (
+            "def used_in_if(): return 1\n"
+            "def used_in_elif(): return 2\n"
+            "def used_after_const_if(): return 3\n"
+            "def used_in_for_iter(): return [1]\n"
+            "def used_in_ctx(): return None\n"
+            "def dead_in_false(): return 4\n"
+            "def dead_in_true_else(): return 5\n"
+            "def top_if(): return 6\n"
+            "def top_elif(): return 7\n"
+            "def run(flag):\n"
+            "    if used_in_if():\n"
+            "        pass\n"
+            "    elif used_in_elif():\n"
+            "        pass\n"
+            "    if True:\n"
+            "        pass\n"
+            "    else:\n"
+            "        dead_in_true_else()\n"
+            "    for _ in used_in_for_iter():\n"
+            "        if False:\n"
+            "            dead_in_false()\n"
+            "        used_after_const_if()\n"
+            "    with used_in_ctx():\n"
+            "        if False:\n"
+            "            dead_in_false()\n"
+            "if top_if():\n"
+            "    run(True)\n"
+            "elif top_elif():\n"
+            "    run(False)\n"
+        ),
+    )
+    err = fc._check_f12_no_unreferenced_ai_security_exports(repo) or ""
+    assert "dead_in_false" in err and "dead_in_true_else" in err
+    for live in ("used_in_if", "used_in_elif", "used_after_const_if", "used_in_for_iter", "used_in_ctx", "top_if", "top_elif"):
+        assert live not in err, f"F12 falsely flagged live export {live}: {err}"
