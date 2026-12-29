@@ -96,7 +96,10 @@ def test_without_pob2_the_weapon_dps_verdict_is_unchanged():
     assert res["verdict"] == "upgrade"
 
 
-def test_build_xml_is_cached_and_read_back(tmp_path: Path):
+def test_build_xml_is_cached_and_read_back(monkeypatch, tmp_path: Path):
+    import app.pob_parser as pob_parser
+
+    monkeypatch.setattr(pob_parser, "BUILD_XML_CACHE_DIR", tmp_path)
     xml = "<PathOfBuilding2><Build level=\"1\"/></PathOfBuilding2>"
     path = cache_build_xml(xml, cache_dir=tmp_path)
     assert path and Path(path).read_text(encoding="utf-8") == xml
@@ -110,6 +113,7 @@ def test_build_xml_is_cached_and_read_back(tmp_path: Path):
         "</Build></PathOfBuilding2>"
     )
     local.write_text(saved, encoding="utf-8")
+    monkeypatch.setattr(pob_parser, "find_local_pob2_builds", lambda: [{"name": "okcu", "path": str(local)}])
     same = {"local_file": str(local), "pob_stats": {"offence": {"dps": 182.07}, "defence": {"life": 403}}}
     assert read_build_xml(same) == saved
     resaved = {"local_file": str(local), "pob_stats": {"offence": {"dps": 70.6}, "defence": {"life": 378}}}
@@ -119,6 +123,9 @@ def test_build_xml_is_cached_and_read_back(tmp_path: Path):
 
 
 def test_compare_endpoint_uses_pob2_engine_result(monkeypatch, tmp_path: Path):
+    from app import pob_parser as _pp
+
+    monkeypatch.setattr(_pp, "BUILD_XML_CACHE_DIR", tmp_path)
     build = _mock_loaded_build()
     xml_file = tmp_path / "build.xml"
     xml_file.write_text("<PathOfBuilding2/>", encoding="utf-8")
@@ -376,6 +383,9 @@ TURKISH_BOW = "Eşya Sınıfı: Yaylar\nNadirlik: Nadir\nTest Yay\n--------\nEş
 
 
 def test_non_english_item_is_answered_now_and_translated_in_background(monkeypatch, tmp_path: Path):
+    from app import pob_parser as _pp
+
+    monkeypatch.setattr(_pp, "BUILD_XML_CACHE_DIR", tmp_path)
     build = _mock_loaded_build()
     xml_file = tmp_path / "build.xml"
     xml_file.write_text("<PathOfBuilding2/>", encoding="utf-8")
@@ -457,6 +467,9 @@ def test_background_translation_failure_adds_a_note_and_skips_stale_items(monkey
 
 
 def test_item_the_game_table_knows_gets_character_dps_at_once(monkeypatch, tmp_path: Path):
+    from app import pob_parser as _pp
+
+    monkeypatch.setattr(_pp, "BUILD_XML_CACHE_DIR", tmp_path)
     build = _mock_loaded_build()
     xml_file = tmp_path / "build.xml"
     xml_file.write_text("<PathOfBuilding2/>", encoding="utf-8")

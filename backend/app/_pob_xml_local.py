@@ -159,14 +159,35 @@ def windows_documents_dirs(platform_name: str) -> list[Path]:
     return [*lead, *_winreg_personal_dirs()]
 
 
-def read_existing_file(raw_path: object) -> str | None:
+def _is_allowed_xml_path(
+    resolved: Path,
+    allowed_dirs: Sequence[Path] | None,
+    allowed_files: Sequence[Path] | None,
+) -> bool:
+    if allowed_dirs is None and allowed_files is None:
+        return True
+    in_dir = any(resolved.is_relative_to(d.resolve()) for d in (allowed_dirs or ()))
+    in_file = any(resolved == f.resolve() for f in (allowed_files or ()))
+    return in_dir or in_file
+
+
+def read_existing_file(
+    raw_path: object,
+    *,
+    allowed_dirs: Sequence[Path] | None = None,
+    allowed_files: Sequence[Path] | None = None,
+    max_bytes: int = 20 * 1024 * 1024,
+) -> str | None:
     if not raw_path:
         return None
     path = Path(str(raw_path))
-    if not path.is_file():
+    if path.is_symlink() or path.suffix.lower() != ".xml" or not path.is_file():
+        return None
+    resolved = path.resolve()
+    if not _is_allowed_xml_path(resolved, allowed_dirs, allowed_files):
         return None
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return resolved.read_text(encoding="utf-8", errors="replace") if resolved.stat().st_size <= max_bytes else None
     except OSError:
         return None
 

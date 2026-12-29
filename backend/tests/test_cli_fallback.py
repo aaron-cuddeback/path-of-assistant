@@ -60,8 +60,7 @@ def test_the_model_judges_the_answer_language_and_the_message_does_not_change_th
     directive = agent._language_directive("any words")
     for text in ("Kannst du mir gute neue Dagger für ca. 30 ex rausuchen?", "bu yay iyi mi", "このヘルメットは強いですか？"):
         fresh = agent._build_fresh_prompt([{"role": "user", "content": text}], "wiki_only", provider="gemini")
-        resumed = agent._build_resumed_prompt(text, context_changed=False, sources_mode="full")
-        assert fresh.endswith(directive) and resumed.endswith(directive)
+        assert fresh.endswith(directive)
         assert "Turkish" not in fresh.split("## LATEST USER MESSAGE")[-1]
 
 

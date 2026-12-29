@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
@@ -25,6 +26,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EXEMPT_API_PATHS = frozenset({"/api/health"})
 
 _cached_token: str | None = None
+_TOKEN_LOCK = threading.Lock()
 
 
 def token_file_path() -> Path:
@@ -34,45 +36,52 @@ def token_file_path() -> Path:
 
 def get_server_token() -> str:
     global _cached_token
-    env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
-    if env_tok:
-        _cached_token = env_tok
-        return env_tok
-    if _cached_token:
-        return _cached_token
-    tf = token_file_path()
-    if tf.is_file():
-        existing = tf.read_text(encoding="utf-8").strip()
-        if existing:
-            _cached_token = existing
-            return existing
-    tok = secrets.token_hex(32)
-    _cached_token = tok
-    return tok
+    with _TOKEN_LOCK:
+        env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
+        if env_tok:
+            _cached_token = env_tok
+            return env_tok
+        if _cached_token:
+            return _cached_token
+        tf = token_file_path()
+        if tf.is_file():
+            existing = tf.read_text(encoding="utf-8").strip()
+            if existing:
+                _cached_token = existing
+                return existing
+        tok = secrets.token_hex(32)
+        _cached_token = tok
+        return tok
 
 
 def write_server_token() -> str:
     """Generate (unless overridden by env) and persist the launch token atomically with owner-only permissions."""
     global _cached_token
-    env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
-    tok = env_tok or secrets.token_hex(32)
-    _cached_token = tok
-    write_owner_only_bytes(token_file_path(), tok.encode("ascii"))
-    return tok
+    with _TOKEN_LOCK:
+        env_tok = os.environ.get("POA_SERVER_TOKEN", "").strip()
+        tok = env_tok or secrets.token_hex(32)
+        write_owner_only_bytes(token_file_path(), tok.encode("ascii"))
+        _cached_token = tok
+        return tok
+
+
+def _remove_token_file_if_matches(tf: Path, expected_token: str | None) -> None:
+    if not tf.is_file():
+        return
+    try:
+        current = tf.read_text(encoding="utf-8").strip()
+        if expected_token is None or current == expected_token:
+            tf.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Could not remove token file %s during cleanup: %s", tf, exc)
 
 
 def cleanup_server_token(expected_token: str | None = None) -> None:
     global _cached_token
-    tf = token_file_path()
-    if tf.is_file():
-        try:
-            current = tf.read_text(encoding="utf-8").strip()
-            if expected_token is None or current == expected_token:
-                tf.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("Could not remove token file %s during cleanup: %s", tf, exc)
-    if expected_token is None or _cached_token == expected_token:
-        _cached_token = None
+    with _TOKEN_LOCK:
+        _remove_token_file_if_matches(token_file_path(), expected_token)
+        if expected_token is None or _cached_token == expected_token:
+            _cached_token = None
 
 
 def read_server_token() -> str | None:
@@ -102,6 +111,17 @@ def _has_url_extra_parts(parts: SplitResult) -> bool:
     return bool(parts.username or parts.password)
 
 
+def _has_leading_zero_port(netloc: str) -> bool:
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        port_part = netloc[end + 2 :] if end != -1 and netloc[end + 1 : end + 2] == ":" else ""
+    elif ":" in netloc:
+        port_part = netloc.rsplit(":", 1)[1]
+    else:
+        return False
+    return bool(port_part) and (not port_part.isdigit() or port_part.startswith("0"))
+
+
 def _is_testclient_host(hostname: str) -> bool:
     return hostname == "testserver" and os.environ.get("POA_ALLOW_TESTCLIENT") == "1"
 
@@ -114,7 +134,7 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
         return None
     try:
         parts = urlsplit(f"http://{val}")
-        if _has_url_extra_parts(parts):
+        if _has_url_extra_parts(parts) or _has_leading_zero_port(parts.netloc):
             return None
         return (parts.hostname or "").lower(), parts.port
     except ValueError:
@@ -130,7 +150,13 @@ def _is_allowed_host(raw_host: str, server_port: int | None) -> bool:
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    return server_port is None or server_port == 80 or port == server_port
+    if server_port is None:
+        return True
+    return port in (None, 80) if server_port == 80 else port == server_port
+
+
+def _validate_http_origin_parts(parts: SplitResult) -> bool:
+    return parts.scheme == "http" and not _has_url_extra_parts(parts) and not _has_leading_zero_port(parts.netloc)
 
 
 def _parse_origin_url(raw_origin: str) -> tuple[str, int | None] | None:
@@ -144,9 +170,7 @@ def _parse_origin_url(raw_origin: str) -> tuple[str, int | None] | None:
         port = parts.port
     except ValueError:
         return None
-    if parts.scheme != "http" or _has_url_extra_parts(parts):
-        return None
-    return (parts.hostname or "").lower(), port
+    return ((parts.hostname or "").lower(), port) if _validate_http_origin_parts(parts) else None
 
 
 def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
@@ -158,7 +182,9 @@ def _is_allowed_origin(raw_origin: str, server_port: int | None) -> bool:
         return True
     if hostname not in _LOOPBACK_HOSTS:
         return False
-    return server_port is None or port == server_port
+    if server_port is None:
+        return True
+    return port in (None, 80) if server_port == 80 else port == server_port
 
 
 def _get_header_values(headers: list[tuple[bytes, bytes]], target: bytes) -> list[str]:
@@ -175,6 +201,7 @@ async def _send_json_error(send: Send, status: int, detail: str) -> None:
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode("ascii")),
                 (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
             ],
         }
     )

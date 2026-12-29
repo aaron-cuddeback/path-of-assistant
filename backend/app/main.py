@@ -980,8 +980,7 @@ _translations_in_flight: dict[str, asyncio.Future[JsonDict]] = {}
 # A failed translation is remembered briefly so the same item does not start the CLI over and over.
 TRANSLATION_FAILURE_TTL_S = 120.0
 _translation_failures: dict[str, tuple[float, str]] = {}
-# Longest the card waits for a background translation: the CLI limit for the configured CLI
-# and once more for the fallback CLI, plus a little slack.
+# Longest the card waits for a background item translation before timing out.
 TRANSLATION_PENDING_TIMEOUT_S = TRANSLATE_TIMEOUT_S * 2 + 15
 
 

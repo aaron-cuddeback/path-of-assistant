@@ -193,15 +193,16 @@ def macos_keychain_write(secret: str) -> bool:
         _free_macos_resources(sec, cf, ctypes.c_void_p(), item)
 
 
-def macos_keychain_delete() -> None:
+def macos_keychain_delete() -> bool:
     apis = _bind_macos_keychain_apis()
     if apis is None:
-        return
+        return False
     sec, cf = apis
     status, item = _macos_find_item(sec)
     try:
         if status == 0 and item.value:
-            sec.SecKeychainItemDelete(item)
+            return int(sec.SecKeychainItemDelete(item)) == 0
+        return status == -25300
     finally:
         _free_macos_resources(sec, cf, ctypes.c_void_p(), item)
 
@@ -282,13 +283,14 @@ def libsecret_write(secret: str) -> bool:
         _cleanup_libsecret(lib, attrs, err)
 
 
-def libsecret_delete() -> None:
+def libsecret_delete() -> bool:
     ctx = _open_libsecret_ctx()
     if ctx is None:
-        return
+        return False
     lib, schema, attrs, _keep = ctx
     err = ctypes.c_void_p()
     try:
         lib.secret_password_clearv_sync(schema, attrs, None, ctypes.byref(err))
+        return not err.value
     finally:
         _cleanup_libsecret(lib, attrs, err)

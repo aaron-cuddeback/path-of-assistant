@@ -5,8 +5,8 @@ import re
 
 import pytest
 
-from app import agent
 from app import pob_parser as pp
+from app._agent_build_format import format_pob_calculated_stats
 from app.item_compare import character_impact_from_pob
 from app.pob_engine import PobEngine, find_pob2_install, pob_engine
 
@@ -34,7 +34,7 @@ def _import(monkeypatch, answer, dps=15176.6):
 def test_an_import_carries_both_numbers_and_the_model_reads_them(monkeypatch):
     stats = _import(monkeypatch, {"dps_stat": "CombinedDPS", "dps": 7588.3})
     assert stats["offence"]["dps"] == 15176.6 and stats["offence"]["dps_without_barrage"] == 7588.3
-    text = "\n".join(agent._format_pob_calculated_stats(stats, None))
+    text = "\n".join(format_pob_calculated_stats(stats, None))
     assert "15,176.6" in text and "DPS without Barrage: 7,588.3" in text
 
 

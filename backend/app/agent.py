@@ -3,8 +3,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import functools
-import hashlib
-import json
 import logging
 import re
 import shutil
@@ -22,14 +20,12 @@ from app._agent_build_format import (
     format_character_memory,
     format_compact_build,
     format_passive_tree,
-    format_pob_calculated_stats,
     main_skill_note,
     main_tree_node_ids,
 )
 from app._agent_prompt import (
     PromptContextSections,
     build_fresh_prompt,
-    build_resumed_prompt,
     detect_class_and_nodes,
     is_equip_statement,
     passive_plan_block,
@@ -81,13 +77,6 @@ _IMAGE_EXT_BY_MIME = {
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
-
-# asyncio.StreamReader defaults to a 64KB line-buffer limit; a single
-# stream-json event line (e.g. a big tool result or long assistant turn)
-# can exceed that and raise "Separator is not found, and chunk exceed the
-# limit" (asyncio.LimitOverrunError), killing the whole CLI turn.
-CLI_STREAM_READ_LIMIT = 16 * 1024 * 1024
-
 
 _NO_WORKING_NOTES = (
     "Write only the answer for the player. Say nothing before or between tool calls, and never mention "
@@ -177,44 +166,11 @@ def _detect_class_and_nodes(
 # turn, so a wrong entry is worse than a missing one: an item pasted to be inspected, or a passive
 # or class named in a question, is not the user's. Only a plain first-person statement counts, and
 # anything that reads as a question, a negation or a candidate being weighed records nothing.
-_CLAUSE_RE = re.compile(r"[^,;.!?\n]+[,;.!?]*")
-_NEGATION_RE = re.compile(r"\b(?:not|never|no longer)\b|n['’]t\b", re.IGNORECASE)
 _QUESTION_RE = re.compile(
     r"\b(?:what|which|how|why|whether|if|do i|did i|have i|am i|can|could|would|"
     r"want|wanna|need|plan|planning|going to|gonna|thinking|path|"
     r"m[ıiuü](?:y[ıiuü]m|y[ıiuü]z|s[ıiuü]n)?|ne|neyi|hangi\w*|nas[ıi]l|neden|niye|ka[cç]|"
     r"istiyorum|laz[ıi]m|d[uü][sş][uü]n[uü]yorum)\b",
-    re.IGNORECASE,
-)
-# The item / passive is being weighed against something, so it is not (yet) the user's.
-_CANDIDATE_RE = re.compile(
-    r"\b(?:should|shall|worth|instead|replace\w*|upgrade\w*|swap\w*|better|compare\w*|buy\w*|vs|versus|"
-    r"yerine|de[gğ]i[sş]\w*|alsam|alay[ıi]m|takay[ıi]m|taksam|takmal[ıi]\w*|almal[ıi]\w*|"
-    r"kar[sş][ıi]la[sş]t[ıi]r\w*|daha iyi)\b",
-    re.IGNORECASE,
-)
-_OWNS_ITEM_RE = re.compile(
-    r"\bi(?:['’]m|\s+am)\s+(?:currently\s+|now\s+)?(?:wearing|using|wielding)\b"
-    r"|\bi\s+(?:currently\s+|now\s+|just\s+|already\s+)?(?:wear|use|wield|own|equipp?ed)\b"
-    r"|\bi(?:['’]ve|\s+have)\s+(?:just\s+|already\s+)?equipp?ed\b"
-    r"|\bi\s+have\s+(?:this|it|that|these)\s+equipped\b"
-    r"|\b(?:this|here)\s+is\s+my\b|\bhere['’]s\s+my\b|\bthese\s+are\s+my\b"
-    r"|\b(?:tak[ıi]yorum|kullan[ıi]yorum|giyiyorum|ku[sş]an[ıi]yorum|takt[ıi]m|giydim|ku[sş]and[ıi]m|"
-    r"[uü]zerimde(?:ki)?|elimde(?:ki)?|bende\s+var|tak[ıi]l[ıi])\b",
-    re.IGNORECASE,
-)
-_OWNS_PASSIVE_RE = re.compile(
-    r"\bi(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
-    r"(?:took|taken|picked|allocated|specced|grabbed|got|have(?!\s+to\b))\b"
-    r"|\bi(?:['’]m|\s+am)\s+(?:using|running)\b|\bi\s+(?:use|run)\b"
-    r"|\bmy\s+(?:build|tree|character)\s+(?:has|uses|includes)\b"
-    r"|\b(?:ald[ıi]m|a[cç]t[ıi]m|se[cç]tim|kullan[ıi]yorum|bende\s+var|var\s+bende)\b",
-    re.IGNORECASE,
-)
-_OWNS_CLASS_RE = re.compile(
-    r"\bi(?:['’]m|\s+am)\s+(?:an?|playing|levell?ing)\b|\bi\s+play\b"
-    r"|\bmy\s+(?:character|class|ascendancy|build)\s+is\b"
-    r"|\b(?:oynuyorum|oynuyom|karakterim|s[ıi]n[ıi]f[ıi]m|class[ıi]m)\b",
     re.IGNORECASE,
 )
 
@@ -248,13 +204,6 @@ def _format_character_memory(mem: dict[str, Any] | None, max_chars: int = 5200) 
 
 
 _main_skill_note = main_skill_note
-
-
-def _format_pob_calculated_stats(
-    pob_stats: dict[str, Any] | None,
-    pob_config: dict[str, Any] | None,
-) -> list[str]:
-    return format_pob_calculated_stats(pob_stats, pob_config)
 
 
 def _flatten_loaded_build(loaded_build: dict[str, Any]) -> dict[str, Any]:
@@ -363,33 +312,6 @@ def _format_compact_build(loaded_build: dict[str, Any] | None, max_chars: int = 
     )
 
 
-def _instructions_hash() -> str:
-    """Changes when an update of the app changes what the AI is told, not with the day or the league."""
-    return hashlib.sha256((BASE_SYSTEM_PROMPT + _NO_WORKING_NOTES).encode("utf-8")).hexdigest()[:8]
-
-
-def _compute_context_hash(
-    character_memory: dict[str, Any] | None,
-    loaded_build: dict[str, Any] | None,
-    sources_mode: str,
-    squire_gear: dict[str, Any] | None = None,
-    squire_skills: list[dict[str, Any]] | None = None,
-    guide_block: str = "",
-) -> str:
-    payload = {
-        "sources_mode": sources_mode,
-        "memory": _format_character_memory(character_memory),
-        "build": _format_compact_build(loaded_build),
-    }
-    squire_block = format_squire_context(squire_gear, loaded_build, squire_skills)
-    if squire_block:
-        payload["squire"] = squire_block
-    if guide_block:
-        payload["guide"] = guide_block
-    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
 def _format_recent_history(
     history: list[dict[str, str]],
     max_prior_turns: int = 6,
@@ -404,10 +326,6 @@ def _format_recent_history(
         max_total_chars=max_total_chars,
     )
 
-
-
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\)\]>\"']+")
-_TRADE_PATH_RE = re.compile(r"^/trade2(?:/|$)")
 
 
 _trade_url_is_tool_shaped = trade_url_is_tool_shaped
@@ -522,52 +440,6 @@ def _build_fresh_prompt(
     )
 
 
-def _build_resumed_prompt(
-    latest_user_text: str,
-    *,
-    context_changed: bool,
-    sources_mode: str,
-    new_instructions: str = "",
-    character_memory: dict[str, Any] | None = None,
-    loaded_build: dict[str, Any] | None = None,
-    precomputed_blocks: list[str] | None = None,
-    squire_gear: dict[str, Any] | None = None,
-    squire_skills: list[dict[str, Any]] | None = None,
-    guide_block: str = "",
-) -> str:
-    """Build a lightweight follow-up prompt for a resumed CLI conversation.
-
-    The full build goes along only when it changed, but PoB2's few stat lines go with every message:
-    a CLI that summarizes a long conversation can lose single numbers. ``new_instructions`` is the
-    system prompt when the conversation started with that of an older app version.
-    """
-    sections = (
-        PromptContextSections(
-            memory=_format_character_memory(character_memory),
-            build=_format_compact_build(loaded_build),
-            squire=format_squire_context(squire_gear, loaded_build, squire_skills),
-            guide=guide_block,
-        )
-        if context_changed
-        else PromptContextSections()
-    )
-    stats_lines = (
-        _format_pob_calculated_stats(loaded_build.get("pob_stats"), loaded_build.get("pob_config"))
-        if (not context_changed and loaded_build)
-        else []
-    )
-    return build_resumed_prompt(
-        latest_user_text,
-        context_changed=context_changed,
-        sources_rule=_sources_rule(sources_mode),
-        new_instructions=new_instructions,
-        sections=sections,
-        stats_lines=stats_lines,
-        precomputed_blocks=precomputed_blocks,
-        closing_line=f"{_today_line()} {_language_directive(latest_user_text)}",
-    )
-
-
 async def _run_ai_turn(
     model: str,
     prompt: str,
@@ -661,31 +533,6 @@ def _cards_to_store(cards: list[dict[str, Any]]) -> list[dict[str, object]]:
 
 _format_not_calculated_block = format_not_calculated_block
 _format_overlay_compare_block = format_overlay_compare_block
-
-
-# "I equipped it" as a statement. A bare mention of the word is not enough: "what do I have
-# equipped?", "should I have equipped it", "I haven't equipped it" and "taktım mı?" must not match.
-_EQUIP_STATEMENT_RE = re.compile(
-    r"\bi(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+|now\s+)?equipp?ed\b"
-    r"|\bi(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?put\s+(?:it|that|this)\s+on\b"
-    r"|\bi(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?swapped\s+(?:it\s+in|to\s+it)\b"
-    r"|\bi(?:['’]m|\s+am)\s+(?:now\s+)?wearing\s+it\b"
-    r"|\b(?:takt[ıi]m|takm[ıi][sş][ıi]m|giydim|ku[sş]and[ıi]m|de[gğ]i[sş]tirdim)\b",
-    re.IGNORECASE,
-)
-# The whole clause is the statement: "equipped", "equipped it", "put it on". Vaguer wording
-# ("done, it's on") only counts while the overlay shows a comparison (see _equip_tool_wanted).
-_EQUIP_BARE_RE = re.compile(
-    r"(?:and\s+|just\s+|now\s+|already\s+)?"
-    r"(?:equipp?ed(?:\s+(?:it|now|already))*|it(?:['’]s|\s+is)\s+equipped(?:\s+now)?|put\s+it\s+on)",
-    re.IGNORECASE,
-)
-_EQUIP_NOT_A_STATEMENT_BEFORE_RE = re.compile(
-    r"\b(?:what|which|should|shall|can|could|would|do|did|have|if|whether|how|why|when|not|never|"
-    r"ne|neyi|hangi\w*)\b|n['’]t\b",
-    re.IGNORECASE,
-)
-_TURKISH_QUESTION_PARTICLE_RE = re.compile(r"\s*m[ıiuü](?:y[ıiuü]m|y[ıiuü]z|s[ıiuü]n)?\b", re.IGNORECASE)
 
 
 def _is_equip_statement(text: str) -> bool:
@@ -874,11 +721,8 @@ async def _answer_chat_turn(
 
 __all__ = [
     "_build_fresh_prompt",
-    "_build_resumed_prompt",
     "_build_system_prompt",
-    "_compute_context_hash",
     "_detect_class_and_nodes",
-    "_instructions_hash",
     "run_cli_oneshot",
     "select_model",
     "stream_poe2_chat",

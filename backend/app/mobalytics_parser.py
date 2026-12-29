@@ -1,55 +1,36 @@
 from __future__ import annotations
 
-import json
 import logging
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypeGuard
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import httpx
 
+from app._mobalytics_html import extract_preloaded_state, strip_html_linear
+from app._pob_xml_local import read_limited_response
 from app._pob_xml_types import BuildDict, BuildVariantDict
 from app.cache import cache
 from app.passive_tree import get_passive_tree
 
 logger = logging.getLogger(__name__)
+_MAX_MOBALYTICS_BYTES, _MAX_MOBALYTICS_REDIRECTS = 8 * 1024 * 1024, 3
 
 MOBALYTICS_HEADERS: dict[str, str] = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
 SLOT_LABELS: dict[str, str] = {
-    "mainHand": "Main Hand",
-    "offHand": "Off Hand / Quiver",
-    "helmet": "Helmet",
-    "body": "Body Armour",
-    "gloves": "Gloves",
-    "boots": "Boots",
-    "amulet": "Amulet",
-    "belt": "Belt",
-    "leftRing": "Left Ring",
-    "rightRing": "Right Ring",
-    "extraRing": "Extra Ring",
-    "flask1": "Flask 1",
-    "flask2": "Flask 2",
-    "charm1": "Charm 1",
-    "charm2": "Charm 2",
-    "charm3": "Charm 3",
+    "mainHand": "Main Hand", "offHand": "Off Hand / Quiver", "helmet": "Helmet", "body": "Body Armour",
+    "gloves": "Gloves", "boots": "Boots", "amulet": "Amulet", "belt": "Belt",
+    "leftRing": "Left Ring", "rightRing": "Right Ring", "extraRing": "Extra Ring", "flask1": "Flask 1",
+    "flask2": "Flask 2", "charm1": "Charm 1", "charm2": "Charm 2", "charm3": "Charm 3",
 }
 
 SLOT_ORDER: list[str] = list(SLOT_LABELS.keys())
-
-PRELOADED_RE = re.compile(
-    r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});?\s*</script>", re.S
-)
 
 MOBALYTICS_BLOCKED_MESSAGE = (
     "Mobalytics is blocking automated requests right now, so this link cannot be read. Load your character from "
@@ -123,14 +104,18 @@ def _first_str(mapping: Mapping[str, object], *keys: str) -> str:
     return ""
 
 
+def _is_safe_https_origin(parsed: ParseResult) -> bool:
+    return parsed.scheme == "https" and not parsed.username and not parsed.password and parsed.port in (None, 443)
+
+
 def _validate_mobalytics_url(url: str) -> str:
     parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"}:
+    if not _is_safe_https_origin(parsed):
         raise ValueError("Enter a valid https://mobalytics.gg/poe-2/builds/... link.")
-    host = (parsed.hostname or "").lower()
-    if host not in {"mobalytics.gg", "www.mobalytics.gg"}:
+    if (parsed.hostname or "").lower() not in {"mobalytics.gg", "www.mobalytics.gg"}:
         raise ValueError("Only mobalytics.gg links are supported.")
-    if "/poe-2/" not in parsed.path.lower():
+    path_lower = parsed.path.lower()
+    if ".." in path_lower or not path_lower.startswith("/poe-2/builds/"):
         raise ValueError("The link must point to a Path of Exile 2 (poe-2) build page.")
     return parsed.geturl()
 
@@ -341,7 +326,7 @@ def _format_rich_text_block(blk: Mapping[str, object]) -> str:
     body = _get_str(data, "simplifiedContent")
     if not body.strip():
         return ""
-    clean_body = " ".join(re.sub(r"<[^>]+>", " ", body).split())[:800]
+    clean_body = strip_html_linear(body)
     title = _get_str(data, "title")
     return f"**{title}:** {clean_body}" if title else clean_body
 
@@ -448,11 +433,7 @@ def _extract_build_title(doc: Mapping[str, object], doc_data: Mapping[str, objec
 
 def parse_mobalytics_html(html: str, url: str) -> BuildDict:
     """Parse structured PoE 2 build, equipment artwork, skill gems, and passives from Mobalytics HTML."""
-    match = PRELOADED_RE.search(html)
-    if not match:
-        raise ValueError("Could not find build data (__PRELOADED_STATE__) on this Mobalytics page.")
-
-    raw_state: object = json.loads(match.group(1))
+    raw_state: object = extract_preloaded_state(html)
     doc = _find_build_doc(_as_str_dict(raw_state) or {})
     doc_data = _get_dict(doc, "data")
     raw_content = doc.get("content")
@@ -503,6 +484,34 @@ def _is_bot_challenge(resp: httpx.Response) -> bool:
     return resp.status_code == 403 and "cloudflare" in str(server or "").lower()
 
 
+async def _read_mobalytics_stream(resp: httpx.Response) -> str:
+    if resp.status_code in (403, 429, 503):
+        await resp.aread()
+        if _is_bot_challenge(resp):
+            raise MobalyticsBlockedError(MOBALYTICS_BLOCKED_MESSAGE)
+    return await read_limited_response(resp, _MAX_MOBALYTICS_BYTES)
+
+
+async def _fetch_one_hop(client: httpx.AsyncClient, current: str, hop: int) -> tuple[str | None, str]:
+    async with client.stream("GET", current) as resp:
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return await _read_mobalytics_stream(resp), current
+        location = resp.headers.get("location")
+        if not location or hop >= _MAX_MOBALYTICS_REDIRECTS:
+            raise ValueError("The Mobalytics link returned an invalid redirect.")
+        return None, _validate_mobalytics_url(urljoin(current, location))
+
+
+async def _fetch_mobalytics_html(validated_url: str) -> str:
+    current = validated_url
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False, headers=MOBALYTICS_HEADERS) as client:
+        for hop in range(_MAX_MOBALYTICS_REDIRECTS + 1):
+            html, current = await _fetch_one_hop(client, current, hop)
+            if html is not None:
+                return html
+    raise ValueError("The Mobalytics link returned an invalid redirect.")
+
+
 async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
     """Fetch a Mobalytics PoE 2 build URL directly over HTTP (with 12h TTL cache) and parse structured items/skills/passives."""
     validated_url = _validate_mobalytics_url(url)
@@ -512,21 +521,9 @@ async def fetch_and_parse_mobalytics_build(url: str) -> BuildDict:
     if cached is not None:
         cached_build: dict[str, object] = {**cached, "cached": True}
         return BuildDict(cached_build)
-
-    async with httpx.AsyncClient(
-        timeout=30.0,
-        follow_redirects=True,
-        headers=MOBALYTICS_HEADERS,
-    ) as client:
-        resp = await client.get(validated_url)
-        if _is_bot_challenge(resp):
-            raise MobalyticsBlockedError(MOBALYTICS_BLOCKED_MESSAGE)
-        resp.raise_for_status()
-        html = resp.text or ""
-
+    html = await _fetch_mobalytics_html(validated_url)
     if not html:
         raise ValueError("Could not fetch HTML from the Mobalytics page.")
-
     parsed = parse_mobalytics_html(html, validated_url)
     await cache.set(cache_key, parsed)
     fresh_build: dict[str, object] = dict(parsed)

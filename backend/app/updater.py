@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 from pathlib import Path
 
 from app.security.updater_guard import DISABLED_MESSAGE, disabled_update_response
@@ -53,25 +54,31 @@ PROTECTED_DATA_PREFIXES = (
 )
 
 
+def _is_protected_env_name(name: str) -> bool:
+    return (name == ".env" or name.startswith(".env.")) and name != ".env.example"
+
+
+def _is_protected_data_file(lower: str) -> bool:
+    if not lower.startswith("backend/data/"):
+        return False
+    name = lower[len("backend/data/") :]
+    return name.endswith(".log") or any(name.startswith(p) for p in PROTECTED_DATA_PREFIXES)
+
+
 def is_protected_path(rel_posix: str) -> bool:
     """Return True for personal configs, DBs, bearer tokens, agent files, venvs, and build caches."""
-    norm = rel_posix.replace("\\", "/").lstrip("/")
+    norm = posixpath.normpath(rel_posix.replace("\\", "/")).lstrip("/")
     lower = norm.lower()
-    if lower in PROTECTED_EXACT:
+    if lower == ".." or lower.startswith("../") or lower in PROTECTED_EXACT:
         return True
-    if any(lower.startswith(prefix) for prefix in PROTECTED_PREFIXES):
+    if any(lower.startswith(prefix) for prefix in (*PROTECTED_PREFIXES, ".github/")):
         return True
-    if lower.startswith("backend/data/"):
-        name = lower[len("backend/data/") :]
-        if name.endswith(".log") or any(name.startswith(p) for p in PROTECTED_DATA_PREFIXES):
-            return True
-    return False
+    return _is_protected_env_name(posixpath.basename(lower)) or _is_protected_data_file(lower)
 
 
 def clear_restart_flag(root: Path = PROJECT_ROOT) -> None:
     flag = root / RESTART_FLAG
-    if flag.exists():
-        flag.unlink()
+    flag.unlink(missing_ok=True)
 
 
 def cancel_update_on_close() -> bool:

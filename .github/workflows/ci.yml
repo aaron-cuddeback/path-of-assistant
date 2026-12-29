@@ -110,6 +110,11 @@ jobs:
           java -version
           TLA2TOOLS="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar" JAVA="$(command -v java)" python scripts/verify_pob_tla_traces.py
 
+      - name: Verify TokenSecretStore TLA+ model and negative mutants with TLC
+        run: |
+          set -euo pipefail
+          TLA2TOOLS="$HOME/.cache/tlaplus/tla2tools-v1.7.4.jar" JAVA="$(command -v java)" python scripts/verify_token_tla.py
+
       - name: Run security, characterization, differential, and CI mutation suites
         run: python -m pytest -v -rs tests/security tests/characterization tests/differential tests/ci
 
@@ -180,9 +185,9 @@ jobs:
         shell: pwsh
         run: python -m pytest -q -rs backend/tests
 
-      - name: Run security and CI suites on Windows
+      - name: Run security, characterization, differential, and CI suites on Windows
         shell: pwsh
-        run: python -m pytest -v -rs tests/security tests/ci
+        run: python -m pytest -v -rs tests/security tests/characterization tests/differential tests/ci
 
       - name: Smoke-test Windows zip bundle exclusions and allowlist
         shell: pwsh

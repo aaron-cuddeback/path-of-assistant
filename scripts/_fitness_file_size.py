@@ -8,7 +8,7 @@ import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Protocol, TypeGuard
+from typing import TYPE_CHECKING, Protocol
 
 F14_MAX_FILE_LINES = 400
 F14_BASELINE_REL = "policy/file-size-baseline.json"
@@ -16,17 +16,20 @@ _SKIP_DIRS = frozenset(
     {".git", "node_modules", ".next", "out", ".venv", "__pycache__", ".quarantine", "dist", ".pytest_cache", ".ruff_cache", ".hypothesis"}
 )
 
+if TYPE_CHECKING:
+    from scripts import _fitness_common as _FC
+else:
+    _FC_SPEC = importlib.util.spec_from_file_location("_poa_fc", Path(__file__).resolve().with_name("_fitness_common.py"))
+    if _FC_SPEC is None or _FC_SPEC.loader is None:
+        raise RuntimeError("Missing _fitness_common.py")
+    _FC = importlib.util.module_from_spec(_FC_SPEC)
+    _FC_SPEC.loader.exec_module(_FC)
+_is_obj_tuple = _FC.is_obj_tuple
+_is_obj_dict = _FC.is_obj_dict
+
 
 class _SnapshotLike(Protocol):
     raw_files: Mapping[str, bytes]
-
-
-def _is_obj_tuple(val: object) -> TypeGuard[tuple[object, ...]]:
-    return isinstance(val, tuple)
-
-
-def _is_obj_dict(val: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(val, dict)
 
 
 def _load_enforced_prefixes() -> tuple[str, ...]:
@@ -48,13 +51,14 @@ def _load_enforced_prefixes() -> tuple[str, ...]:
     return tuple(x for x in prefixes if isinstance(x, str))
 
 
-ENFORCED_PREFIXES = _load_enforced_prefixes()
+ENFORCED_PREFIXES = (*_load_enforced_prefixes(), "backend/tests/")
 
 
 def _count_lines(raw: bytes) -> int:
     if not raw:
         return 0
-    return raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
+    normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return normalized.count(b"\n") + (0 if normalized.endswith(b"\n") else 1)
 
 
 def _parse_baseline_map(parsed: object) -> tuple[dict[str, int], str | None]:
@@ -102,11 +106,18 @@ def generate_file_size_baseline(root: Path) -> dict[str, int]:
     return dict(sorted(baseline.items()))
 
 
+def _check_f14_symlinks(snap: _SnapshotLike) -> str | None:
+    return _FC.check_py_symlinks(snap, ENFORCED_PREFIXES, "F14")
+
+
 def check_f14(snap: _SnapshotLike, root: Path) -> str | None:
     """Enforce monotonic file-line ratchet against F14_BASELINE_REL (default 400 lines)."""
     baseline, err = _load_baseline(root)
     if err is not None:
         return err
+    sym_err = _check_f14_symlinks(snap)
+    if sym_err is not None:
+        return sym_err
     for rel in sorted(snap.raw_files):
         if not rel.endswith(".py") or not rel.startswith(ENFORCED_PREFIXES):
             continue

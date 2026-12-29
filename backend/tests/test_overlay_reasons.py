@@ -16,10 +16,13 @@ TURKISH_RAW = SAMPLE_BOW_NEW.replace("Item Class:", "Eşya Sınıfı:", 1)
 
 
 @pytest.fixture(autouse=True)
-def _fresh_translation_state(monkeypatch):
+def _fresh_translation_state(monkeypatch, tmp_path):
     main_mod._translations_in_flight.clear()
     main_mod._translation_failures.clear()
     monkeypatch.setattr(main_mod.overlay_hub, "record_comparison", lambda *a, **k: None)
+    from app import pob_parser as _pp
+
+    monkeypatch.setattr(_pp, "BUILD_XML_CACHE_DIR", tmp_path)
     yield
     main_mod._translations_in_flight.clear()
     main_mod._translation_failures.clear()

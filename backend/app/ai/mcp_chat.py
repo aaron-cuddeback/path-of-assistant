@@ -1,4 +1,4 @@
-"""Shell-free Google Gemini REST chat loop backed strictly by the 17 PoE 2 MCP tools."""
+"""Shell-free Google Gemini REST chat loop backed strictly by the 18 PoE 2 MCP tools."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ logger = logging.getLogger(__name__)
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 MCP_SERVER_PATH = BACKEND_DIR / "mcp_server.py"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_API_KEY_SETTING = "gemini_api_key"
 _DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 _LIST_ADAPTER: TypeAdapter[list[object]] = TypeAdapter(list[object])
 
@@ -42,7 +41,9 @@ ALLOWED_GEMINI_MODELS: tuple[dict[str, str], ...] = (
 ALLOWED_GEMINI_MODEL_IDS: frozenset[str] = frozenset(m["id"] for m in ALLOWED_GEMINI_MODELS)
 
 MAX_TOOL_ROUNDS = 8
+MAX_TOOL_CALLS_PER_ROUND = 12
 MAX_TOOL_RESULT_CHARS = 32_000
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _TURN_ERRORS = (httpx.HTTPError, RuntimeError, OSError, ValueError, KeyError, LookupError, asyncio.TimeoutError)
 
 
@@ -65,11 +66,7 @@ def _as_obj_list(val: object) -> list[object]:
 
 
 def _as_int(val: object) -> int:
-    if isinstance(val, bool):
-        return int(val)
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float):
+    if isinstance(val, (bool, int, float)):
         return int(val)
     if isinstance(val, str):
         try:
@@ -208,10 +205,14 @@ def mcp_tools_to_gemini_declarations(tools: Sequence[mcp_types.Tool]) -> list[di
     ]
 
 
+def _is_readable_image(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_IMAGE_BYTES
+
+
 def _encode_one_image_part(raw_path: str) -> dict[str, object] | None:
     path = Path(raw_path)
     mime = _IMAGE_MIME_BY_EXT.get(path.suffix.lower())
-    if not mime or not path.is_file():
+    if not mime or not _is_readable_image(path):
         return None
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return {"inline_data": {"mime_type": mime, "data": encoded}}
@@ -259,10 +260,11 @@ async def _post_gemini(
         detail = ""
         try:
             err_body = _as_str_dict(resp.json())
-            err_obj = _as_str_dict(err_body.get("error"))
-            detail = str(err_obj.get("message") or "")
+            detail = str(_as_str_dict(err_body.get("error")).get("message") or "")
         except ValueError:
             detail = resp.text[:300]
+        if api_key:
+            detail = detail.replace(api_key, "[REDACTED]")
         raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {detail or 'request failed'}")
     return _as_str_dict(resp.json())
 
@@ -312,9 +314,10 @@ async def _call_allowed_mcp_tool(
     session: ClientSession,
     tool_name: str,
     tool_args: dict[str, object],
+    timeout_seconds: float = 60.0,
 ) -> dict[str, object]:
     try:
-        result = await session.call_tool(tool_name, tool_args)
+        result = await asyncio.wait_for(session.call_tool(tool_name, tool_args), timeout=timeout_seconds)
         return _parse_tool_output_json(_extract_tool_text(result))
     except _TURN_ERRORS as exc:
         return {"error": str(exc)[:300]}
@@ -324,6 +327,7 @@ async def _execute_tool_calls(
     session: ClientSession,
     func_calls: Sequence[dict[str, object]],
     allowed_names: set[str],
+    timeout_seconds: float = 60.0,
 ) -> AsyncGenerator[tuple[dict[str, object] | None, dict[str, object] | None], None]:
     for fc in func_calls:
         t_name = str(fc.get("name") or "")
@@ -333,18 +337,26 @@ async def _execute_tool_calls(
             yield None, {"functionResponse": {"name": t_name, "response": err_resp}}
             continue
         yield {"type": "status", "tool": t_name, "label": f"Calling {t_name}..."}, None
-        payload_out = await _call_allowed_mcp_tool(session, t_name, t_args)
+        payload_out = await _call_allowed_mcp_tool(session, t_name, t_args, timeout_seconds=timeout_seconds)
         yield None, {"functionResponse": {"name": t_name, "response": payload_out}}
 
 
-async def _initialize_mcp_tools(session: ClientSession) -> tuple[set[str], list[dict[str, object]]]:
-    await session.initialize()
-    mcp_tools = list((await session.list_tools()).tools)
+async def _initialize_mcp_tools(session: ClientSession, timeout_seconds: float = 30.0) -> tuple[set[str], list[dict[str, object]]]:
+    await asyncio.wait_for(session.initialize(), timeout=timeout_seconds)
+    mcp_tools = list((await asyncio.wait_for(session.list_tools(), timeout=timeout_seconds)).tools)
     return {t.name for t in mcp_tools}, mcp_tools_to_gemini_declarations(mcp_tools)
 
 
-def _extract_function_calls(parts_dicts: Sequence[dict[str, object]]) -> list[dict[str, object]]:
-    return [_as_str_dict(p.get("functionCall")) for p in parts_dicts if "functionCall" in p]
+def _cap_function_calls(parts_dicts: Sequence[dict[str, object]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    kept: list[dict[str, object]] = []
+    calls: list[dict[str, object]] = []
+    for p in parts_dicts:
+        if "functionCall" not in p:
+            kept.append(p)
+        elif len(calls) < MAX_TOOL_CALLS_PER_ROUND:
+            kept.append(p)
+            calls.append(_as_str_dict(p.get("functionCall")))
+    return kept, calls
 
 
 def _final_text_events(
@@ -357,15 +369,7 @@ def _final_text_events(
     if full_text:
         streamed_any = True
         events.append({"type": "token", "text": full_text})
-    events.append(
-        {
-            "type": "_turn_result",
-            "conversation_id": "",
-            "response": full_text,
-            "usage": usage_total,
-            "streamed_any_delta": streamed_any,
-        }
-    )
+    events.append({"type": "_turn_result", "conversation_id": "", "response": full_text, "usage": usage_total, "streamed_any_delta": streamed_any})
     return events
 
 
@@ -374,8 +378,9 @@ async def _stream_tool_round_statuses(
     func_calls: Sequence[dict[str, object]],
     allowed_names: set[str],
     response_parts: list[dict[str, object]],
+    timeout_seconds: float = 60.0,
 ) -> AsyncGenerator[dict[str, object], None]:
-    async for status_ev, resp_part in _execute_tool_calls(session, func_calls, allowed_names):
+    async for status_ev, resp_part in _execute_tool_calls(session, func_calls, allowed_names, timeout_seconds):
         if status_ev is not None:
             yield status_ev
         if resp_part is not None:
@@ -389,9 +394,10 @@ async def _run_mcp_rounds(
     contents: list[dict[str, object]],
     *,
     system_instruction: str | None = None,
+    timeout_seconds: float = 60.0,
 ) -> AsyncGenerator[dict[str, object], None]:
     safe_model, api_key = model_and_key
-    allowed_names, declarations = await _initialize_mcp_tools(session)
+    allowed_names, declarations = await _initialize_mcp_tools(session, timeout_seconds=timeout_seconds)
     usage_total: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
     streamed_any = False
 
@@ -402,30 +408,22 @@ async def _run_mcp_rounds(
 
         parts_dicts = _parse_first_candidate_parts(data)
         if parts_dicts is None:
-            yield {
-                "type": "_turn_error",
-                "message": "Gemini returned no candidates.",
-                "streamed_any_delta": streamed_any,
-            }
+            yield {"type": "_turn_error", "message": "Gemini returned no candidates.", "streamed_any_delta": streamed_any}
             return
-        contents.append({"role": "model", "parts": parts_dicts})
+        kept_parts, func_calls = _cap_function_calls(parts_dicts)
+        contents.append({"role": "model", "parts": kept_parts})
 
-        func_calls = _extract_function_calls(parts_dicts)
         if not func_calls:
             for ev in _final_text_events(parts_dicts, usage_total, streamed_any):
                 yield ev
             return
 
         response_parts: list[dict[str, object]] = []
-        async for status_ev in _stream_tool_round_statuses(session, func_calls, allowed_names, response_parts):
+        async for status_ev in _stream_tool_round_statuses(session, func_calls, allowed_names, response_parts, timeout_seconds):
             yield status_ev
         contents.append({"role": "user", "parts": response_parts})
 
-    yield {
-        "type": "_turn_error",
-        "message": f"Exceeded maximum MCP tool rounds ({MAX_TOOL_ROUNDS}).",
-        "streamed_any_delta": streamed_any,
-    }
+    yield {"type": "_turn_error", "message": f"Exceeded maximum MCP tool rounds ({MAX_TOOL_ROUNDS}).", "streamed_any_delta": streamed_any}
 
 
 async def _run_mcp_session(
@@ -442,11 +440,8 @@ async def _run_mcp_session(
         httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_seconds), connect=15.0)) as client,
     ):
         async for ev in _run_mcp_rounds(
-            session,
-            client,
-            model_and_key,
-            contents,
-            system_instruction=system_instruction,
+            session, client, model_and_key, contents,
+            system_instruction=system_instruction, timeout_seconds=float(timeout_seconds),
         ):
             yield ev
 

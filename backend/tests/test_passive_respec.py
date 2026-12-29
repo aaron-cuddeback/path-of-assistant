@@ -429,6 +429,9 @@ def test_engine_knows_whether_the_original_build_is_loaded_again(monkeypatch, re
 
 @pytest.fixture
 def session_build(monkeypatch, tmp_path):
+    from app import pob_parser as _pp
+
+    monkeypatch.setattr(_pp, "BUILD_XML_CACHE_DIR", tmp_path)
     xml = tmp_path / "build.xml"
     xml.write_text("<PathOfBuilding2/>", encoding="utf-8")
     build = {"url": "PoB2 Share Code", "pob_xml_path": str(xml)}

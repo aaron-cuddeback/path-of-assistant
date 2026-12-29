@@ -63,7 +63,8 @@ def test_the_import_survives_when_pob2_cannot_choose(monkeypatch, answer):
     assert xml == _xml(1, 0) and build["main_skill"] == "Wind Dancer" and "auto_main_skill" not in build
 
 
-def test_the_skill_used_so_far_is_read_from_older_builds_too(tmp_path):
+def test_the_skill_used_so_far_is_read_from_older_builds_too(monkeypatch, tmp_path):
+    monkeypatch.setattr(pp, "BUILD_XML_CACHE_DIR", tmp_path)
     snapshot = tmp_path / "b.xml"
     snapshot.write_text(_xml(3, 120), encoding="utf-8")
     assert pp.main_skill_of({"pob_xml_path": str(snapshot)}) == "Fireball"

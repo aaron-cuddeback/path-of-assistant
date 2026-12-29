@@ -121,7 +121,7 @@ def active_weapon_set(attrib: Mapping[str, str]) -> int:
 
 def _skill_group_index(main_group: str | None, count: int) -> int:
     raw = main_group or ""
-    number = int(raw) if raw.isdigit() else 1
+    number = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 9 else 1
     return min(max(number, 1), count) - 1
 
 
@@ -781,7 +781,7 @@ def parse_skills_section(root: ET.Element) -> tuple[list[dict[str, object]], lis
 
 def _resolve_active_spec(tree_el: ET.Element) -> ET.Element | None:
     raw_spec = tree_el.attrib.get("activeSpec", "1")
-    active_spec = int(raw_spec) if raw_spec.isdigit() else 1
+    active_spec = int(raw_spec) if raw_spec.isascii() and raw_spec.isdigit() and len(raw_spec) <= 9 else 1
     specs = tree_el.findall("Spec")
     if 0 < active_spec <= len(specs):
         return specs[active_spec - 1]

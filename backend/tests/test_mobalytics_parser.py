@@ -128,15 +128,18 @@ def _patch_mock_transport(
 
 def test_validate_mobalytics_url_accepts_valid_and_rejects_invalid() -> None:
     assert _validate_mobalytics_url(f"  {BUILD_URL}  ") == BUILD_URL
-    http_url = "http://www.mobalytics.gg/poe-2/builds/test"
-    assert _validate_mobalytics_url(http_url) == http_url
-
+    with pytest.raises(ValueError, match="valid https://mobalytics.gg"):
+        _validate_mobalytics_url("http://www.mobalytics.gg/poe-2/builds/test")
+    with pytest.raises(ValueError, match="valid https://mobalytics.gg"):
+        _validate_mobalytics_url("https://user:pass@mobalytics.gg:9999/poe-2/builds/x")
     with pytest.raises(ValueError, match="valid https://mobalytics.gg"):
         _validate_mobalytics_url("ftp://mobalytics.gg/poe-2/builds/x")
     with pytest.raises(ValueError, match="Only mobalytics.gg"):
         _validate_mobalytics_url("https://example.com/poe-2/builds/x")
     with pytest.raises(ValueError, match="poe-2"):
         _validate_mobalytics_url("https://mobalytics.gg/diablo-4/builds/x")
+    with pytest.raises(ValueError, match="poe-2"):
+        _validate_mobalytics_url("https://mobalytics.gg/poe-2/builds/../admin")
 
 
 def test_extract_slug_label_variants() -> None:

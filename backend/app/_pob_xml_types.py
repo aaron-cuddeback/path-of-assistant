@@ -82,7 +82,7 @@ def active_child_set(parent: ET.Element, tag: str, active_id: str | None) -> ET.
 def csv_digit_ids(raw: str | None) -> list[str]:
     if not raw:
         return []
-    return [part.strip() for part in raw.split(",") if part.strip().isdigit()]
+    return [p for raw_p in raw.split(",") if (p := raw_p.strip()).isascii() and p.isdigit() and len(p) <= 12]
 
 
 def _parse_finite_float(text: str) -> float | None:

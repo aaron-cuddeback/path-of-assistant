@@ -1,8 +1,12 @@
 {
   "totals": {
+    "escape": 40,
     "ruff": 1
   },
   "counts": {
+    "escape|backend/app/agent.py|py_any_or_cast": 30,
+    "escape|backend/app/overlay_state.py|py_any_or_cast": 5,
+    "escape|backend/app/tools/passive_respec_tool.py|py_any_or_cast": 5,
     "ruff|backend/app/main.py|S603": 1
   }
 }

@@ -1,0 +1,81 @@
+"""Targeted branch coverage tests for _fitness_common, _fitness_ci_evasions, _fitness_security_rules, _fitness_exec_evasions, and _fitness_f11_ci."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+
+def test_fitness_ci_evasions_pytest_rs_and_heredoc_branches(load_script: Callable[[str], ModuleType]) -> None:
+    ci = load_script("_fitness_ci_evasions")
+    assert ci._check_pytest_args_rs("--reportchars=s") is False
+    assert ci._check_pytest_args_rs("--report-chars s") is True
+    assert ci._check_pytest_args_rs("--report-chars=s") is True
+    assert ci._check_pytest_args_rs("-r s") is True
+    assert ci._check_pytest_args_rs("-rs") is True
+    assert ci._check_pytest_args_rs("-q") is False
+    assert ci._check_var_indirect_pytest("RUN_T=pytest\n$RUN_T -q", "ctx") is not None
+    assert ci._check_var_indirect_pytest("RUN_T=pytest\necho ok", "ctx") is None
+    assert ci._check_wrapped_and_inline_pytest("timeout 10 pytest -q", "ctx") is not None
+    assert ci._check_wrapped_and_inline_pytest("timeout 10 pytest -rs", "ctx") is None
+    assert ci._check_wrapped_and_inline_pytest('python3 -c "pytest.main([])"', "ctx") is not None
+    heredoc = "bash <<EOF\nset +e\npytest -q\nEOF\n"
+    assert ci.check_f11_script_evasions(heredoc, "bash", "job") is not None
+    heredoc_var = "bash <<EOF\nT=pytest\n$T\nEOF\n"
+    assert ci.check_f11_script_evasions(heredoc_var, "bash", "job") is not None
+    assert ci.check_f11_script_evasions("echo ok\n", "bash", "job") is None
+
+
+def test_fitness_security_rules_disk_and_error_branches(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    sec = load_script("_fitness_security_rules")
+    assert sec.check_f02_ast(tmp_path) == "missing backend/"
+    assert sec.check_f05_hardened(tmp_path, ()) == "missing frontend/src"
+    fe = tmp_path / "frontend" / "src"
+    fe.mkdir(parents=True)
+    real_ts = fe / "real.ts"
+    real_ts.write_text("export const x = 1;\n", encoding="utf-8")
+    assert sec.check_f05_hardened(tmp_path, ("frontend/src/link.ts",)) is not None
+    link_ts = fe / "link.ts"
+    try:
+        link_ts.symlink_to(real_ts)
+    except OSError:
+        pytest.skip("symlinks unavailable on this host")
+    assert sec.check_f05_hardened(tmp_path, ()) is not None
+
+    backend_dir = tmp_path / "backend" / "app"
+    backend_dir.mkdir(parents=True)
+    (backend_dir / "bad_cors.py").write_text("CORSMiddleware(allow_credentials=True)\n", encoding="utf-8")
+    assert sec.check_f02_ast(tmp_path) is not None
+    (backend_dir / "bad_cors.py").write_text("from fastapi import APIRouter\n", encoding="utf-8")
+    assert sec.check_f02_ast(tmp_path) is None
+
+
+def test_fitness_common_and_exec_evasions_branches(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("_fitness_common")
+    assert fc.is_obj_dict({}) and not fc.is_obj_dict([])
+    assert fc.is_obj_list([]) and not fc.is_obj_list(())
+    assert fc.is_obj_tuple(()) and not fc.is_obj_tuple([])
+    assert fc.is_obj_seq(()) and fc.is_obj_seq([]) and not fc.is_obj_seq({})
+    assert fc.as_str_dict({"a": 1}) == {"a": 1}
+    assert fc.as_str_dict({1: "a"}) is None
+    assert fc.check_py_symlinks(SimpleNamespace(symlinks="bad"), ("scripts/",), "F13") is None
+    assert fc.check_py_symlinks(SimpleNamespace(symlinks=("scripts/x.py",)), ("scripts/",), "F13") is not None
+
+    ex = load_script("_fitness_exec_evasions")
+    assert ex.check_f03_extra_trees(tmp_path, frozenset()) is None
+    scripts_dir = tmp_path / "backend" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    assert ex.check_f03_extra_trees(tmp_path, frozenset()) is None
+    (scripts_dir / "bad.py").write_text('eval("1")\n', encoding="utf-8")
+    assert ex.check_f03_extra_trees(tmp_path, frozenset()) is not None
+

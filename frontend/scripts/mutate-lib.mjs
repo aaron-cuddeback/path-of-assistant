@@ -19,9 +19,9 @@ const frontendDir = path.resolve(scriptDir, "..");
 const testRunnerEnv = buildNodePathEnv(frontendDir);
 
 const TEST_TARGETS = {
-  "src/lib/auth.ts": ["tests/auth.test.js", "tests/sse.test.js", "tests/api.test.js"],
-  "src/lib/sse.ts": ["tests/sse.test.js"],
-  "src/lib/api.ts": ["tests/api.test.js"],
+  "src/lib/auth.ts": ["tests/auth.test.js", "tests/sse.test.js", "tests/sseHardening.test.js", "tests/api.test.js"],
+  "src/lib/sse.ts": ["tests/sse.test.js", "tests/sseHardening.test.js"],
+  "src/lib/api.ts": ["tests/api.test.js", "tests/sseHardening.test.js"],
   "src/lib/settings.ts": ["tests/settings.test.js"],
   "src/lib/passiveTreeLookup.ts": ["tests/passiveTreeLookup.test.js"],
   "src/lib/hotkey.ts": ["tests/hotkey.test.js"],

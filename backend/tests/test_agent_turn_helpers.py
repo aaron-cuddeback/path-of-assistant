@@ -11,7 +11,6 @@ from app._agent_prompt import (
     PassiveTreePort,
     PromptContextSections,
     build_fresh_prompt,
-    build_resumed_prompt,
     detect_class_and_nodes,
     is_equip_statement,
     passive_plan_block,
@@ -349,32 +348,6 @@ def test_prompt_builders_fresh_and_resumed() -> None:
     )
     for token in ("SYS", "MEM", "BUILD", "SQUIRE", "GUIDE", "HIST", "PRE1\n\nPRE2", "Help me", "LANG"):
         assert token in fresh
-
-    changed = build_resumed_prompt(
-        "next",
-        context_changed=True,
-        sources_rule="RULE",
-        new_instructions="NEW",
-        sections=PromptContextSections(memory="MEM"),
-        closing_line="CLOSE",
-    )
-    assert "NEW" in changed
-    assert "RULE" in changed
-    assert "No build guide is attached now" in changed
-    assert "CLOSE" in changed
-
-    unchanged = build_resumed_prompt(
-        "next",
-        context_changed=False,
-        sources_rule="RULE",
-        sections=PromptContextSections(guide="IGNORED"),
-        stats_lines=["DPS: 100", "EHP: 500"],
-        precomputed_blocks=["CALC"],
-        closing_line="END",
-    )
-    assert "DPS: 100\nEHP: 500" in unchanged
-    assert "IGNORED" not in unchanged
-    assert "CALC" in unchanged
 
 
 def test_turn_pure_helpers() -> None:

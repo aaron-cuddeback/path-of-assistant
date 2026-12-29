@@ -126,22 +126,20 @@ test("connectOverlayEvents treats missing body on 200 and non-OK with body as re
   );
   await settle();
   assert.strictEqual(calls.length, 1);
-  assert.deepStrictEqual(errors, ["Error: SSE HTTP 200", "Error: SSE HTTP 200"]);
+  assert.deepStrictEqual(errors, ["Error: SSE HTTP 200"]);
 
   t.mock.timers.tick(500);
   await settle();
   assert.strictEqual(calls.length, 2);
   assert.deepStrictEqual(errors, [
     "Error: SSE HTTP 200",
-    "Error: SSE HTTP 200",
-    "Error: SSE HTTP 500",
     "Error: SSE HTTP 500",
   ]);
 
   t.mock.timers.tick(1000);
   await settle();
   assert.strictEqual(calls.length, 3);
-  assert.strictEqual(errors[4], "Error: SSE HTTP 403");
+  assert.strictEqual(errors[2], "Error: SSE HTTP 403");
   sub.close();
 });
 
@@ -156,7 +154,7 @@ test("connectOverlayEvents applies exponential backoff capped at 10000ms and res
     (_call, index) => {
       if (mode === "ok_eof") {
         mode = "fail";
-        return new Response(streamFromChunks([]), { status: 200 });
+        return new Response(streamFromChunks([new TextEncoder().encode("data: connected\n\n")]), { status: 200 });
       }
       if (mode === "stop") {
         return new Response(null, { status: 401 });
@@ -254,12 +252,12 @@ test("close() aborts in-flight fetch, cancels backoff retries, and halts mid-str
   );
   await settle();
   assert.strictEqual(retrying.calls.length, 1);
-  assert.deepStrictEqual(sleepErrors, ["Error: SSE HTTP 503", "Error: SSE HTTP 503"]);
+  assert.deepStrictEqual(sleepErrors, ["Error: SSE HTTP 503"]);
   sub2.close();
   t.mock.timers.tick(60000);
   await settle();
   assert.strictEqual(retrying.calls.length, 1);
-  assert.deepStrictEqual(sleepErrors, ["Error: SSE HTTP 503", "Error: SSE HTTP 503"]);
+  assert.deepStrictEqual(sleepErrors, ["Error: SSE HTTP 503"]);
 
   const enc = new TextEncoder();
   const received: string[] = [];

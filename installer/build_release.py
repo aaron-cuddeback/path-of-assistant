@@ -53,44 +53,18 @@ _VERSION_RE = re.compile(r'^\s*version="([^"]+)"', re.MULTILINE)
 
 # Repo paths not needed at runtime (website, CI, drafts, promotional media).
 EXCLUDED_PREFIXES = (
-    "docs/",
-    "drafts/",
-    "promo/",
-    ".github/",
-    ".claude/",
-    ".agents/",
-    ".quarantine/",
-    ".playwright-mcp/",
-    ".hypothesis/",
-    ".ruff_cache/",
-    "dist/",
-    "formal/",
-    "tests/",
-    "backend/tests/",
-    "frontend/tests/",
-    "frontend/scripts/",
-    "scripts/",
-    "policy/",
+    "docs/", "drafts/", "promo/", ".github/", ".claude/", ".agents/", ".quarantine/",
+    ".playwright-mcp/", ".hypothesis/", ".pytest_cache/", ".ruff_cache/", "dist/", "formal/",
+    "tests/", "backend/tests/", "frontend/tests/", "frontend/scripts/", "scripts/", "policy/",
 )
 EXCLUDED_EXACT = frozenset(
     {
-        ".gitignore",
-        ".gitattributes",
-        ".agystack-cloud-policy.json",
-        "AGENTS.md",
-        "CLAUDE.md",
-        "Dockerfile",
-        "docker-compose.yml",
-        "glama.json",
-        "backend/pyproject.toml",
-        "backend/data/server_token",
-        "frontend/tsconfig.test.json",
-        "assets/demo-thumbnail.jpg",
-        "assets/overlay-demo-thumbnail.jpg",
-        "assets/install-thumbnail.jpg",
-        "assets/screenshot.jpg",
-        "assets/path-of-assistant-demo.mp4",
-        "assets/screen-overlay-raw.png",
+        ".env", ".gitignore", ".gitattributes", ".agystack-cloud-policy.json",
+        "AGENTS.md", "CLAUDE.md", "Dockerfile", "docker-compose.yml", "glama.json",
+        "backend/pyproject.toml", "backend/data/server_token", "frontend/tsconfig.test.json",
+        "assets/demo-thumbnail.jpg", "assets/overlay-demo-thumbnail.jpg",
+        "assets/install-thumbnail.jpg", "assets/screenshot.jpg",
+        "assets/path-of-assistant-demo.mp4", "assets/screen-overlay-raw.png",
     }
 )
 _EXCLUDED_PREFIXES_CF: tuple[str, ...] = tuple(p.casefold() for p in EXCLUDED_PREFIXES)
@@ -198,6 +172,9 @@ def read_app_version() -> str:
     return match.group(1)
 
 
+_NESTED_EXCLUDED_SEGMENTS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".hypothesis"})
+
+
 def _should_include_tracked(rel_posix: str) -> bool:
     if _is_protected_path(rel_posix):
         return False
@@ -206,7 +183,9 @@ def _should_include_tracked(rel_posix: str) -> bool:
         return False
     if any(rel_cf.startswith(prefix) for prefix in _EXCLUDED_PREFIXES_CF):
         return False
-    return "/__pycache__/" not in f"/{rel_cf}" and not rel_cf.endswith((".pyc", ".pyo"))
+    if any(seg in _NESTED_EXCLUDED_SEGMENTS for seg in rel_cf.split("/")[:-1]):
+        return False
+    return not rel_cf.endswith((".pyc", ".pyo"))
 
 
 def _collect_untracked_installer_files(merged: set[str]) -> None:

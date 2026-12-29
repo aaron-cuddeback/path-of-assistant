@@ -6,6 +6,16 @@
 const TOKEN_STORAGE_KEY = "poa_server_token";
 export const TOKEN_HEADER_NAME = "X-POA-Token";
 
+function stripTokenFromHash(params: URLSearchParams): void {
+  params.delete("token");
+  const remaining = params.toString();
+  const nextUrl =
+    window.location.pathname +
+    window.location.search +
+    (remaining ? `#${remaining}` : "");
+  window.history.replaceState(null, "", nextUrl);
+}
+
 export function consumeLaunchTokenFromHash(): string | null {
   if (typeof window === "undefined") return null;
   const hash = window.location.hash || "";
@@ -18,15 +28,9 @@ export function consumeLaunchTokenFromHash(): string | null {
       } catch {
         // Ignore storage errors in restricted private browsing modes.
       }
-      params.delete("token");
-      const remaining = params.toString();
-      const nextUrl =
-        window.location.pathname +
-        window.location.search +
-        (remaining ? `#${remaining}` : "");
-      window.history.replaceState(null, "", nextUrl);
-      return tok;
     }
+    stripTokenFromHash(params);
+    if (tok) return tok;
   }
   return getServerToken();
 }

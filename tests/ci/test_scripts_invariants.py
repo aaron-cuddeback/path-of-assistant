@@ -302,7 +302,7 @@ def test_write_baseline_omits_tcb_governed_keys(
         "ruff|backend/app/main.py|S603": 1,
         "pyright|backend/app/main.py|reportUnknownMemberType": 2,
     }
-    monkeypatch.setattr(ratchet, "collect_all", lambda _root, _py, _fe: fake_current)
+    monkeypatch.setattr(ratchet, "collect_all", lambda _root, _py, _fe, **_kw: fake_current)
     monkeypatch.setattr(
         "sys.argv",
         ["check_diagnostic_ratchet.py", "--write-baseline", "--baseline", str(out_path)],
@@ -360,11 +360,11 @@ def test_check_diagnostic_ratchet_edge_parsers_and_main_check_paths(
         json.dumps({"totals": {"ruff": 2}, "counts": {"ruff|backend/app/main.py|F401": 2}}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f: {"ruff|backend/app/main.py|F401": 1})
+    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f, **_kw: {"ruff|backend/app/main.py|F401": 1})
     monkeypatch.setattr(sys, "argv", ["check_diagnostic_ratchet.py", "--check", "--baseline", str(baseline_path)])
     assert ratchet.main() == 0
 
-    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f: {"ruff|backend/app/main.py|F401": 3})
+    monkeypatch.setattr(ratchet, "collect_all", lambda _r, _p, _f, **_kw: {"ruff|backend/app/main.py|F401": 3})
     assert ratchet.main() == 1
 
 

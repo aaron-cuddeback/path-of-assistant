@@ -11,6 +11,7 @@ ignore = ["E501"]
 
 [tool.pyright]
 include = ["app"]
+extraPaths = [".."]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = "none"

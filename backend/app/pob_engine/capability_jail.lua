@@ -9,28 +9,36 @@ local raw_require = require
 local raw_loadstring = loadstring
 local raw_load = load
 
+local RESERVED_WIN_DEVICES = {
+	CON = true, PRN = true, AUX = true, NUL = true,
+	COM1 = true, COM2 = true, COM3 = true, COM4 = true, COM5 = true, COM6 = true, COM7 = true, COM8 = true, COM9 = true,
+	LPT1 = true, LPT2 = true, LPT3 = true, LPT4 = true, LPT5 = true, LPT6 = true, LPT7 = true, LPT8 = true, LPT9 = true,
+}
+
 local function _safe_rel_path(path)
 	if type(path) ~= "string" or #path == 0 then
-		return false
+		return nil
 	end
-	if path:find("\0", 1, true) then
-		return false
+	if path:find("\0", 1, true) or path:find(":", 1, true) then
+		return nil
 	end
 	local norm = path:gsub("\\", "/")
 	if norm:sub(1, 1) == "/" then
-		return false
+		return nil
 	end
-	if norm:match("^[A-Za-z]:") then
-		return false
-	end
-	-- Plain-text literal substring check for parent traversal ("..").
 	if norm:find("..", 1, true) then
-		return false
+		return nil
 	end
-	if type(raw_check_path) == "function" then
-		return raw_check_path(norm) and true or false
+	for seg in norm:gmatch("[^/]+") do
+		local base = seg:match("^([^.]*)") or seg
+		if RESERVED_WIN_DEVICES[base:upper()] then
+			return nil
+		end
 	end
-	return false
+	if type(raw_check_path) == "function" and raw_check_path(norm) then
+		return norm
+	end
+	return nil
 end
 
 local function _reject_bytecode(chunk)
@@ -41,17 +49,19 @@ io.open = function(path, mode)
 	if mode ~= nil and mode ~= "r" and mode ~= "rb" then
 		return nil, "sandbox: write access denied"
 	end
-	if not _safe_rel_path(path) then
+	local norm = _safe_rel_path(path)
+	if not norm then
 		return nil, "sandbox: path denied"
 	end
-	return raw_io_open(path, mode or "r")
+	return raw_io_open(norm, mode or "r")
 end
 
 loadfile = function(path)
-	if not _safe_rel_path(path) then
+	local norm = _safe_rel_path(path)
+	if not norm then
 		return nil, "sandbox: loadfile path denied"
 	end
-	local fh, err = raw_io_open(path, "rb")
+	local fh, err = raw_io_open(norm, "rb")
 	if not fh then
 		return nil, err
 	end
@@ -66,11 +76,11 @@ loadfile = function(path)
 	if text:sub(1, 1) == "#" then
 		text = text:gsub("^[^\n]*", "", 1)
 	end
-	return raw_loadstring(text, "@" .. path)
+	return raw_loadstring(text, "@" .. norm)
 end
 
 loadstring = function(chunk, chunkname)
-	if _reject_bytecode(chunk) then
+	if type(chunk) ~= "string" or _reject_bytecode(chunk) then
 		return nil, "sandbox: bytecode denied"
 	end
 	return raw_loadstring(chunk, chunkname)
@@ -78,6 +88,12 @@ end
 
 if type(raw_load) == "function" then
 	load = function(chunk, chunkname, mode, env)
+		if type(chunk) ~= "string" then
+			return nil, "sandbox: reader function denied"
+		end
+		if mode ~= nil and mode ~= "t" then
+			return nil, "sandbox: bytecode mode denied"
+		end
 		if _reject_bytecode(chunk) then
 			return nil, "sandbox: bytecode denied"
 		end
@@ -116,9 +132,16 @@ local BLOCKED_MODULES = {
 	["debug"] = true,
 	["lcurl"] = true,
 	["lcurl.safe"] = true,
+	["jit"] = true,
+	["jit.util"] = true,
+	["jit.bc"] = true,
+	["jit.bcsave"] = true,
+	["jit.opt"] = true,
+	["jit.profile"] = true,
 	["jit.p"] = true,
 	["jit.v"] = true,
 	["jit.dump"] = true,
+	["string.buffer"] = true,
 }
 
 require = function(name)
@@ -132,12 +155,11 @@ require = function(name)
 end
 
 debug = nil
-package.loaded.debug = nil
-package.preload.debug = nil
-
 ffi = nil
-package.loaded.ffi = nil
-package.preload.ffi = nil
+for mod_name, _ in pairs(BLOCKED_MODULES) do
+	package.loaded[mod_name] = nil
+	package.preload[mod_name] = nil
+end
 
 package.path = ""
 package.cpath = ""
