@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import re
 from pathlib import Path
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
+
+if TYPE_CHECKING:
+    from scripts import _fitness_common as _FC
+    from scripts import _fitness_f11_shell as _F11S
+else:
+    _FC_SPEC = importlib.util.spec_from_file_location("_poa_fc", Path(__file__).resolve().with_name("_fitness_common.py"))
+    if _FC_SPEC is None or _FC_SPEC.loader is None:
+        raise RuntimeError("Missing _fitness_common.py")
+    _FC = importlib.util.module_from_spec(_FC_SPEC)
+    _FC_SPEC.loader.exec_module(_FC)
+    _F11S = _FC.load_sib(__file__, "_fitness_f11_shell.py", "_poa_fitness_f11_shell")
+_has_pytest_rs_flag = _F11S._has_pytest_rs_flag
 
 _VERIFY_CMD_RE = re.compile(r"\b(?:pytest|fitness_checks|check_call_contracts|check_diagnostic_ratchet|npm\s+test|check:shape)\b")
 _SET_PLUS_E_RE = re.compile(r"(?m)(?:^|[;&|]\s*)set\s+[+-]*\+e\b")
@@ -23,30 +36,8 @@ _HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
 _SHELL_HEREDOC_RE = re.compile(r"\b(?:bash|sh|zsh|dash|python3?)\b[^\n]*<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
 
 
-def _short_rs_verdict(tok: str, tokens: list[str], idx: int) -> bool:
-    val = tok[2:] if len(tok) > 2 else (tokens[idx + 1] if idx + 1 < len(tokens) else "")
-    return "s" in val
-
-
-def _pytest_rs_verdict(tok: str, tokens: list[str], idx: int) -> bool | None:
-    if tok == "--reportchars" or tok.startswith("--reportchars="):
-        return False
-    if tok == "--report-chars":
-        return idx + 1 < len(tokens) and "s" in tokens[idx + 1]
-    if tok.startswith("--report-chars="):
-        return "s" in tok.split("=", 1)[1]
-    if tok.startswith("-r") and not tok.startswith("--"):
-        return _short_rs_verdict(tok, tokens, idx)
-    return None
-
-
 def _check_pytest_tokens_rs(tokens: list[str]) -> bool:
-    has_rs = False
-    for i, tok in enumerate(tokens):
-        verdict = _pytest_rs_verdict(tok, tokens, i)
-        if verdict is not None:
-            has_rs = verdict
-    return has_rs
+    return _has_pytest_rs_flag(tokens)
 
 
 def _check_pytest_args_rs(raw_args: str) -> bool:
