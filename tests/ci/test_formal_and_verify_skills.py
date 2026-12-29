@@ -308,21 +308,20 @@ def test_drive_py_auth_boundaries_and_web_ui_oracles(tmp_path: Path) -> None:
     responses = [(401, "{}"), (401, "{}"), (401, "{}"), (403, "{}"), (403, "{}"), (403, "{}"), (410, "{}"), (410, "{}"), (410, "{}")]
     with mock.patch.object(drive, "_raw_http_probe", side_effect=responses):
         ok, payload = drive._drive_auth_boundaries(state, "tok")
-    assert ok is True and payload["ok"] is True and len(payload["checks"]) == 9
+    assert ok is True
+    assert payload["ok"] is True
+    assert len(payload["checks"]) == 9
 
     regressed = [(200, "{}"), *responses[1:]]
     with mock.patch.object(drive, "_raw_http_probe", side_effect=regressed):
         ok_bad, payload_bad = drive._drive_auth_boundaries(state, "tok")
-    assert ok_bad is False and payload_bad["checks"]["missing_token_api"]["ok"] is False
-
-    sse_401 = urllib.error.HTTPError("http://127.0.0.1:8765/api/overlay/events", 401, "Unauthorized", Message(), io.BytesIO(b""))
-    with mock.patch.object(drive.urllib.request, "urlopen", side_effect=sse_401):
-        sse_ok, sse_payload = drive._drive_overlay_sse(state, "bad")
-    assert sse_ok is False and sse_payload == {"feature": "overlay-sse", "ok": False, "status": 401, "first_event": {}}
+    assert ok_bad is False
+    assert payload_bad["checks"]["missing_token_api"]["ok"] is False
 
     missing_out = tmp_path / "no_out"
     ui_ok_missing, ui_payload_missing = drive._drive_web_ui(state, "tok", frontend_out=missing_out)
-    assert ui_ok_missing is False and "npm run build" in ui_payload_missing["error"]
+    assert ui_ok_missing is False
+    assert "npm run build" in ui_payload_missing["error"]
 
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -332,6 +331,16 @@ def test_drive_py_auth_boundaries_and_web_ui_oracles(tmp_path: Path) -> None:
         assert drive._drive_web_ui(state, "tok", frontend_out=out_dir)[0] is True
     with mock.patch.object(drive, "_http_request", return_value=(200, b"<html><script>new EventSource('/x')</script></html>")):
         assert drive._drive_web_ui(state, "tok", frontend_out=out_dir)[0] is False
+
+
+def test_drive_py_overlay_sse_http_error() -> None:
+    drive = _load_drive_module()
+    state: dict[str, object] = {"port": 8765, "url": "http://127.0.0.1:8765"}
+    sse_401 = urllib.error.HTTPError("http://127.0.0.1:8765/api/overlay/events", 401, "Unauthorized", Message(), io.BytesIO(b""))
+    with mock.patch.object(drive.urllib.request, "urlopen", side_effect=sse_401):
+        sse_ok, sse_payload = drive._drive_overlay_sse(state, "bad")
+    assert sse_ok is False
+    assert sse_payload == {"feature": "overlay-sse", "ok": False, "status": 401, "first_event": {}}
 
 
 def test_drive_py_cleanup_preserves_evidence_dir(tmp_path: Path) -> None:
