@@ -180,7 +180,9 @@ jobs:
         run: |
           $ljRoot = Join-Path $env:RUNNER_TEMP "luajit-src"
           git clone https://github.com/LuaJIT/LuaJIT.git $ljRoot
+          if ($LASTEXITCODE -ne 0) { throw "LuaJIT git clone failed with exit $LASTEXITCODE" }
           git -C $ljRoot checkout b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+          if ($LASTEXITCODE -ne 0) { throw "LuaJIT pinned checkout failed with exit $LASTEXITCODE" }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
@@ -273,14 +275,19 @@ jobs:
           python -m pip install --require-hashes -r backend/requirements.lock.txt
           python -m pip install hypothesis==6.177.1 ruff==0.17.8 pyright==1.1.414
 
-      - name: Install LuaJIT via Homebrew and verify version
+      - name: Build LuaJIT 2.1 from pinned commit on macOS and verify version
         run: |
           set -euo pipefail
-          brew install luajit
-          luajit -v
-          LJ_DYLIB="$(find "$(brew --prefix luajit)/lib" -maxdepth 1 -name 'libluajit-5.1*.dylib' | head -n 1)"
-          test -n "$LJ_DYLIB"
-          echo "POA_LUAJIT_LIB=$LJ_DYLIB" >> "$GITHUB_ENV"
+          LJ_ROOT="${RUNNER_TEMP}/luajit-src"
+          git clone https://github.com/LuaJIT/LuaJIT.git "$LJ_ROOT"
+          git -C "$LJ_ROOT" checkout b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+          MACOSX_DEPLOYMENT_TARGET=13.0 make -C "$LJ_ROOT" -j"$(sysctl -n hw.ncpu)"
+          LJ_SRC="${LJ_ROOT}/src"
+          echo "$LJ_SRC" >> "$GITHUB_PATH"
+          "${LJ_SRC}/luajit" -v
+          LJ_LIB="${LJ_SRC}/libluajit.so"
+          test -f "$LJ_LIB"
+          echo "POA_LUAJIT_LIB=$LJ_LIB" >> "$GITHUB_ENV"
 
       - name: Check macOS shell script syntax
         run: bash -n launch_app.sh stop_app.sh installer/setup.sh installer/install-macos.sh

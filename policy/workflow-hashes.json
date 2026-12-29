@@ -1,6 +1,6 @@
 {
   "workflows": {
-    ".github/workflows/ci.yml": "959ab224872a940eea2c7cddc98b213a7a5df3be7e7eb68cde0962e3a1f54796",
+    ".github/workflows/ci.yml": "07e44eec3c106cc91334b37c5ba7bcdcbe3b331420d339279ebf3beafe08ff08",
     ".github/workflows/release.yml": "d565b400f3bf1d4bc1c179b63d2c896faca8fc4b5768961179aec3d63e044747",
     ".github/workflows/repowise-coverage.yml": "c4b84efec0c3d272697a4d8f663fbfef5bedb2fcd8a1c631bc5cf5b157b8cdde",
     ".github/workflows/repowise-evidence.yml": "c8efebe77bb57bd177f8154c1fcee87febeb51dde12b88d64824a6add2dae203",

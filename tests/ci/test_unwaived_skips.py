@@ -134,11 +134,15 @@ def test_pob2_gap_warns_by_default_and_requires_signed_waiver_in_strict(
     gate = _load_gate()
     pob_xml = _write_junit(
         tmp_path / "pob.xml",
-        [("backend/tests/test_pob_engine.py", "t", "test_real", "Path of Building 2 is not installed")],
+        [
+            ("backend/tests/test_pob_engine.py", "t", "test_real", "Path of Building 2 is not installed"),
+            ("backend/tests/test_pob_sandbox.py", "t", "test_jail", "POA_POB2_DIR and POA_LUAJIT_LIB required"),
+            ("tests/characterization/test_golden_baseline.py", "t", "test_gold", "POA_POB2_DIR and POA_LUAJIT_LIB not set"),
+        ],
     )
     assert gate.main(["--os", "linux", "--junitxml", str(pob_xml)]) == 0
     out = capsys.readouterr().out
-    assert "POB2_BINARY_GAP count=1" in out
+    assert "POB2_BINARY_GAP count=3" in out
     assert gate.main(["--os", "linux", "--strict-waivers", "--junitxml", str(pob_xml)]) == 1
 
     unexpected = _write_junit(tmp_path / "unexp.xml", [("backend/tests/test_x.py", "t", "test_x", "mystery skip")])
@@ -227,5 +231,21 @@ def test_ephemeral_ssh_signed_waivers_commit_tag_and_rejections(tmp_path: Path) 
     assert gate.main([
         "--os", "linux", "--root", str(repo), "--waivers", str(waivers_file),
         "--allowed-signers", str(bad_signers), "--strict-waivers",
+        "--now", "2026-12-29T12:00:00Z", "--junitxml", str(pob_xml),
+    ]) == 1
+
+    # Symlinked waivers or allowed_signers must be rejected (before resolve())
+    sym_waivers = tmp_path / "sym_exceptions.json"
+    sym_waivers.symlink_to(waivers_file)
+    assert gate.main([
+        "--os", "linux", "--root", str(repo), "--waivers", str(sym_waivers),
+        "--allowed-signers", str(signers), "--strict-waivers",
+        "--now", "2026-12-29T12:00:00Z", "--junitxml", str(pob_xml),
+    ]) == 1
+    sym_signers = tmp_path / "sym_allowed_signers"
+    sym_signers.symlink_to(signers)
+    assert gate.main([
+        "--os", "linux", "--root", str(repo), "--waivers", str(waivers_file),
+        "--allowed-signers", str(sym_signers), "--strict-waivers",
         "--now", "2026-12-29T12:00:00Z", "--junitxml", str(pob_xml),
     ]) == 1

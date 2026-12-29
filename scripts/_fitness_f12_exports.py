@@ -233,6 +233,13 @@ def _scan_assign_like_stmt(stmt: ast.Assign | ast.AnnAssign, mod: str, context: 
     return False
 
 
+def _scan_try_stmt(stmt: ast.Try | ast.TryStar, mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
+    for handler in stmt.handlers:
+        if handler.type is not None:
+            _scan_scope(handler.type, (mod, None), context, graph)
+    _scan_stmt_list(_iter_branch_stmts(stmt), mod, context, graph)
+
+
 def _scan_single_top_stmt(stmt: ast.stmt, mod: str, context: _F12Ctx, graph: _F12Graph) -> None:
     if isinstance(stmt, (ast.Import, ast.ImportFrom)):
         return
@@ -240,7 +247,7 @@ def _scan_single_top_stmt(stmt: ast.stmt, mod: str, context: _F12Ctx, graph: _F1
         _scan_scope(stmt.test, (mod, None), context, graph)
         _scan_stmt_list(_iter_branch_stmts(stmt), mod, context, graph)
     elif isinstance(stmt, (ast.Try, ast.TryStar)):
-        _scan_stmt_list(_iter_branch_stmts(stmt), mod, context, graph)
+        _scan_try_stmt(stmt, mod, context, graph)
     elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and (mod, stmt.name) in context[0]:
         _scan_cand_def_stmt(stmt, mod, context, graph)
     elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and _scan_assign_like_stmt(stmt, mod, context, graph):
