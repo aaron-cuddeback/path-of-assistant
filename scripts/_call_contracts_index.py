@@ -168,26 +168,72 @@ def _index_class_method(item: ast.FunctionDef | ast.AsyncFunctionDef, info: Modu
     env[item.name] = _pos_sig(item, info.rel, strip_self=not is_static)
 
 
-def _index_class_try(item: ast.Try | ast.TryStar, info: ModuleInfo, before: dict[str, FuncSig]) -> dict[str, FuncSig]:
-    try_env = _index_class_stmts(item.body, info, dict(before))
-    ok_env = _index_class_stmts(item.orelse, info, dict(try_env))
-    handler_base = _merge_method_maps([before, try_env])
-    handler_envs = [_index_class_stmts(h.body, info, dict(handler_base)) for h in item.handlers]
+def _merge_into(target: dict[str, FuncSig] | None, src: dict[str, FuncSig]) -> None:
+    if target is None:
+        return
+    for name, sig in src.items():
+        prev = target.get(name)
+        target[name] = sig if prev is None else _join_sigs(prev, sig)
+
+
+def _index_try_with_handlers(
+    item: ast.Try | ast.TryStar,
+    info: ModuleInfo,
+    try_state: tuple[dict[str, FuncSig], dict[str, FuncSig]],
+    exc_out: dict[str, FuncSig] | None,
+) -> dict[str, FuncSig]:
+    try_env, try_exc = try_state
+    ok_env = _index_class_stmts(item.orelse, info, dict(try_env), exc_out=exc_out)
+    handler_envs = [_index_class_stmts(h.body, info, dict(try_exc), exc_out=exc_out) for h in item.handlers]
     after = _merge_method_maps([ok_env, *handler_envs])
-    return _index_class_stmts(item.finalbody, info, after)
+    if not item.finalbody:
+        _merge_into(exc_out, try_exc)
+        return after
+    if exc_out is not None:
+        fin_exc = _index_class_stmts(item.finalbody, info, dict(try_exc), exc_out=exc_out)
+        _merge_into(exc_out, fin_exc)
+    return _index_class_stmts(item.finalbody, info, after, exc_out=exc_out)
 
 
-def _index_class_stmts(stmts: list[ast.stmt], info: ModuleInfo, before: dict[str, FuncSig]) -> dict[str, FuncSig]:
+def _index_class_try(
+    item: ast.Try | ast.TryStar,
+    info: ModuleInfo,
+    before: dict[str, FuncSig],
+    exc_out: dict[str, FuncSig] | None = None,
+) -> dict[str, FuncSig]:
+    try_exc = dict(before)
+    try_env = _index_class_stmts(item.body, info, dict(before), exc_out=try_exc)
+    if item.handlers:
+        return _index_try_with_handlers(item, info, (try_env, try_exc), exc_out)
+    ok_env = _index_class_stmts(item.orelse, info, try_env, exc_out=try_exc)
+    if not item.finalbody:
+        _merge_into(exc_out, try_exc)
+        return ok_env
+    res = _index_class_stmts(item.finalbody, info, ok_env, exc_out=exc_out)
+    if exc_out is not None:
+        fin_exc = _index_class_stmts(item.finalbody, info, try_exc, exc_out=exc_out)
+        _merge_into(exc_out, fin_exc)
+    return res
+
+
+def _index_class_stmts(
+    stmts: list[ast.stmt],
+    info: ModuleInfo,
+    before: dict[str, FuncSig],
+    exc_out: dict[str, FuncSig] | None = None,
+) -> dict[str, FuncSig]:
     env = dict(before)
     for item in stmts:
+        _merge_into(exc_out, env)
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _index_class_method(item, info, env)
         elif isinstance(item, ast.If):
-            yes_env = _index_class_stmts(item.body, info, dict(env))
-            no_env = _index_class_stmts(item.orelse, info, dict(env))
+            yes_env = _index_class_stmts(item.body, info, dict(env), exc_out=exc_out)
+            no_env = _index_class_stmts(item.orelse, info, dict(env), exc_out=exc_out)
             env = _merge_method_maps([yes_env, no_env])
         elif isinstance(item, (ast.Try, ast.TryStar)):
-            env = _index_class_try(item, info, env)
+            env = _index_class_try(item, info, env, exc_out=exc_out)
+    _merge_into(exc_out, env)
     return env
 
 

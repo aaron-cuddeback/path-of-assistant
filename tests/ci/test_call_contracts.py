@@ -293,3 +293,46 @@ def test_conditional_class_method_branch_merge(tmp_path: Path, load_script: Call
     _count, violations = _check_fn(load_script)(tmp_path)
     flagged = {name for name in ("opt_closed", "flex_over", "widen") if any(name in v for v in violations)}
     assert len(violations) == 3 and flagged == {"opt_closed", "flex_over", "widen"}
+
+
+def test_try_intermediate_escape_and_nested_finally(tmp_path: Path, load_script: Callable[[str], ModuleType]) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "backend/app/cache.py": (
+                "def maybe_raise() -> None:\n    pass\n"
+                "class Store:\n"
+                "    try:\n"
+                "        def mid(self, a: str, b: str) -> None:\n            pass\n"
+                "        maybe_raise()\n"
+                "        def mid(self, a: str) -> None:\n            pass\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    try:\n"
+                "        try:\n"
+                "            def nest(self, a: str, b: str) -> None:\n                pass\n"
+                "            maybe_raise()\n"
+                "            def nest(self, a: str) -> None:\n                pass\n"
+                "        finally:\n"
+                "            pass\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    try:\n"
+                "        def closed(self, a: str, b: str) -> None:\n            pass\n"
+                "        maybe_raise()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    def closed(self, a: str) -> None:\n        pass\n"
+            ),
+            "backend/app/wiki.py": (
+                "from app.cache import Store\n"
+                "def run() -> None:\n"
+                "    s = Store()\n"
+                "    s.mid('a', 'b')\n"
+                "    s.nest('a', 'b')\n"
+                "    s.closed('a', 'b')\n"
+            ),
+        },
+    )
+    _count, violations = _check_fn(load_script)(tmp_path)
+    assert len(violations) == 1 and "closed" in violations[0]
