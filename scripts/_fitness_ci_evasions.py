@@ -121,6 +121,20 @@ def _is_indirect_name_or_attr(
     return False
 
 
+_SAFE_PYTEST_ATTRS = frozenset({"__version__", "version_tuple", "__file__"})
+
+
+def _safe_pytest_attr_recvs(tree: ast.AST, pytest_names: set[str]) -> set[ast.expr]:
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in pytest_names
+        and node.attr in _SAFE_PYTEST_ATTRS
+    }
+
+
 def _find_indirect_pytest_ref(
     tree: ast.AST,
     calls: list[ast.Call],
@@ -128,6 +142,7 @@ def _find_indirect_pytest_ref(
 ) -> bool:
     allowed_funcs = {call.func for call in calls}
     allowed_recvs = {call.func.value for call in calls if isinstance(call.func, ast.Attribute)}
+    allowed_recvs.update(_safe_pytest_attr_recvs(tree, names[0]))
     protected_names = names[0] | names[1]
     return any(
         _is_dynamic_dispatch_node(node) or _is_indirect_name_or_attr(node, allowed_funcs, allowed_recvs, protected_names)

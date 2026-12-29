@@ -53,6 +53,7 @@ TCB_PYTHON_FILES: tuple[str, ...] = (
     "scripts/_fitness_f11_yaml.py",
     "scripts/_fitness_f12_exports.py",
     "scripts/_fitness_f12_imports.py",
+    "scripts/_fitness_f12_waves.py",
     "scripts/_fitness_file_size.py",
     "scripts/_fitness_security_rules.py",
     "scripts/_fitness_shape.py",

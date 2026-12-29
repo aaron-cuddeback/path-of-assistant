@@ -236,9 +236,9 @@ def _matching_waiver(case: SkipCase, waivers: list[Waiver], *, is_pob2: bool) ->
 def classify_skip(runner_os: str, case: SkipCase, waivers: list[Waiver], *, strict_waivers: bool) -> tuple[str, str]:
     if _matches_cross_os(runner_os, case):
         return "CROSS_OS", "non-applicable on this runner OS (covered by target OS job)"
-    if _is_missing_tool_skip(case):
-        return "MISSING_TOOL", f"required tool missing: {case.reason}"
     pob2 = _is_pob2_gap(case)
+    if not pob2 and _is_missing_tool_skip(case):
+        return "MISSING_TOOL", f"required tool missing: {case.reason}"
     waiver = _matching_waiver(case, waivers, is_pob2=pob2)
     if waiver is not None:
         return "WAIVED", f"signed waiver {waiver.waiver_id} (expires {waiver.expires_at.isoformat()})"
@@ -280,8 +280,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     root = args.root.resolve()
-    waivers_path = (args.waivers or (root / "policy" / "exceptions.json")).resolve()
-    signers_path = (args.allowed_signers or (root / "policy" / "allowed_signers")).resolve()
+    waivers_path = args.waivers if args.waivers is not None else (root / "policy" / "exceptions.json")
+    signers_path = args.allowed_signers if args.allowed_signers is not None else (root / "policy" / "allowed_signers")
     now = _parse_utc(args.now, "--now") if args.now else datetime.now(tz=UTC)
     try:
         waivers = load_verified_waivers(root, waivers_path, signers_path, now)

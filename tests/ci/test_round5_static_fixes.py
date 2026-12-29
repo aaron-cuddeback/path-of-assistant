@@ -39,6 +39,7 @@ def test_ci_evasion_rejects_indirect_pytest_even_after_compliant_call() -> None:
         'python3 -c "from pytest import *; pytest.main([\'-rs\'])"\n',
         'python3 -c "from pytest import main as m; m([\'-rs\']); fn = m; fn([])"\n',
         'python3 -c "import pytest; pytest.main([\'-rs\']); pytest.__dict__[\'main\']([])"\n',
+        'python3 -c "import pytest; pytest.main([\'-rs\']); pytest.cmdline.main([])"\n',
     )
     for snippet in evasions:
         assert ci.check_f11_script_evasions(snippet, "bash", "ci.yml") is not None, snippet
@@ -47,6 +48,7 @@ def test_ci_evasion_rejects_indirect_pytest_even_after_compliant_call() -> None:
         'python3 -c "import pytest; pytest.main([\'-q\', \'-rs\'])"\n',
         'python3 -c "from pytest import main as m; m([\'-rs\'])"\n',
         'python3 -c "import pytest; print(pytest.__version__)"\n',
+        'python3 -c "import pytest; print(pytest.__version__); pytest.main([\'-rs\'])"\n',
     )
     for snippet in compliant:
         assert ci.check_f11_script_evasions(snippet, "bash", "ci.yml") is None, snippet
@@ -95,6 +97,7 @@ def test_f12_unused_private_aliases_annassign_chained_and_nested(tmp_path: Path)
             "def live_if(): return 9\n"
             "def live_pub_chain(): return 10\n"
             "def dead_if_false(): return 11\n"
+            "def exc_type_helper(): return RuntimeError\n"
             "_DEAD_ANN: object = dead_ann\n"
             "_CHAIN_A = _CHAIN_B = dead_chained\n"
             "_LIVE_ANN: object = live_ann\n"
@@ -109,7 +112,7 @@ def test_f12_unused_private_aliases_annassign_chained_and_nested(tmp_path: Path)
             "    _SKIP_DEAD = dead_if_false\n"
             "try:\n"
             "    _TRY_DEAD = dead_try\n"
-            "except RuntimeError:\n"
+            "except exc_type_helper():\n"
             "    _EXC_DEAD: object = dead_except\n"
             "def run(): return _LIVE_ANN(), _LIVE_C2(), _IF_LIVE()\n"
             "run()\n"
@@ -118,7 +121,7 @@ def test_f12_unused_private_aliases_annassign_chained_and_nested(tmp_path: Path)
     err = fc._check_f12_no_unreferenced_ai_security_exports(repo) or ""
     for dead in ("dead_ann", "dead_chained", "dead_if", "dead_else", "dead_try", "dead_except", "dead_if_false"):
         assert f"::{dead} " in err, f"F12 missed dead export {dead}: {err}"
-    for live in ("live_ann", "live_chained", "live_if", "live_pub_chain", "run"):
+    for live in ("live_ann", "live_chained", "live_if", "live_pub_chain", "exc_type_helper", "run"):
         assert f"::{live} " not in err, f"F12 falsely flagged live export {live}: {err}"
 
 
