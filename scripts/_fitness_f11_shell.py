@@ -242,53 +242,59 @@ def _short_r_has_s(tail: str, args: list[str], i: int) -> tuple[bool, int]:
     return False, i + 2
 
 
-def _short_flag_has_s(chars: str, args: list[str], i: int) -> tuple[bool, int]:
+def _short_flag_has_s(chars: str, args: list[str], i: int) -> tuple[bool | None, int]:
     for idx, ch in enumerate(chars):
         if ch == "r":
             return _short_r_has_s(chars[idx + 1 :], args, i)
         if ch in _PYTEST_SHORT_VALUE_CHARS:
-            return False, i + 1
-    return False, i + 1
+            return None, i + 2 if idx + 1 == len(chars) else i + 1
+    return None, i + 1
 
 
 def _check_reportchars_tok(tok: str, args: list[str], i: int) -> tuple[bool | None, int]:
     if tok == "--report-chars":
-        return (True, i) if (i + 1 < len(args) and "s" in args[i + 1]) else (None, i + 2)
-    return (True, i) if ("s" in tok.split("=", 1)[1]) else (None, i + 1)
-
-
-def _step_short_pytest_tok(tok: str, args: list[str], i: int) -> tuple[bool | None, int]:
-    has_s, next_i = _short_flag_has_s(tok[1:], args, i)
-    return (True, next_i) if has_s else (None, next_i)
+        return (i + 1 < len(args) and "s" in args[i + 1]), i + 2
+    return ("s" in tok.split("=", 1)[1]), i + 1
 
 
 def _is_short_flag_tok(tok: str) -> bool:
     return tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2
 
 
-def _is_stop_or_bad_reportchars(tok: str) -> bool:
-    return tok in ("--", "--reportchars") or tok.startswith("--reportchars=")
-
-
-def _pytest_tok_step(tok: str, args: list[str], i: int) -> tuple[bool | None, int]:
-    if _is_stop_or_bad_reportchars(tok):
-        return False, i
-    if tok == "--report-chars" or tok.startswith("--report-chars="):
-        return _check_reportchars_tok(tok, args, i)
+def _skip_pytest_value_flag(tok: str, i: int) -> int | None:
     if tok in _PYTEST_VALUE_FLAGS:
-        return None, i + 2
+        return i + 2
     if len(tok) > 2 and tok[:2] in _PYTEST_VALUE_FLAGS:
-        return None, i + 1
-    return _step_short_pytest_tok(tok, args, i) if _is_short_flag_tok(tok) else (None, i + 1)
+        return i + 1
+    return None
+
+
+def _pytest_tok_step(tok: str, args: list[str], i: int) -> tuple[bool | None, bool, int]:
+    if tok == "--":
+        return None, True, i
+    if tok == "--reportchars" or tok.startswith("--reportchars="):
+        return False, True, i
+    if tok == "--report-chars" or tok.startswith("--report-chars="):
+        verdict, next_i = _check_reportchars_tok(tok, args, i)
+        return verdict, False, next_i
+    if (skip_i := _skip_pytest_value_flag(tok, i)) is not None:
+        return None, False, skip_i
+    if _is_short_flag_tok(tok):
+        verdict, next_i = _short_flag_has_s(tok[1:], args, i)
+        return verdict, False, next_i
+    return None, False, i + 1
 
 
 def _has_pytest_rs_flag(args: list[str]) -> bool:
+    has_rs = False
     i = 0
     while i < len(args):
-        verdict, i = _pytest_tok_step(args[i], args, i)
+        verdict, stop, i = _pytest_tok_step(args[i], args, i)
+        if stop:
+            return has_rs if verdict is None else verdict
         if verdict is not None:
-            return verdict
-    return False
+            has_rs = verdict
+    return has_rs
 
 
 def _match_unquoted_sep(line: str, i: int, *, split_pipes: bool) -> str | None:

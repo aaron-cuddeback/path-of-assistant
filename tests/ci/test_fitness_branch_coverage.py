@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -151,3 +152,34 @@ def test_fitness_ci_evasions_inline_pytest_ast_branches(
 ) -> None:
     ci = load_script("_fitness_ci_evasions")
     assert (ci._check_wrapped_and_inline_pytest(snippet, "ctx") is None) is expect_ok
+
+
+@pytest.mark.parametrize(
+    ("args", "expect_ok"),
+    [
+        (["-rN", "--ignore", "-rs"], False),
+        (["-rN", "--deselect", "-rs"], False),
+        (["-rN", "-k", "-rs"], False),
+        (["-rN", "-qk", "-rs"], False),
+        (["-rs", "-rN"], False),
+        (["-rN", "-rs"], True),
+        (["-rs", "--", "tests/"], True),
+        (["--", "-rs"], False),
+    ],
+)
+def test_pytest_rs_option_values_and_last_flag_wins(
+    load_script: Callable[[str], ModuleType],
+    args: list[str],
+    expect_ok: bool,
+) -> None:
+    shell = load_script("_fitness_f11_shell")
+    ci = load_script("_fitness_ci_evasions")
+    joined = " ".join(args)
+    inline = f"python3 -c 'import pytest; pytest.main({json.dumps(args)})'"
+    assert (
+        shell._has_pytest_rs_flag(args) is expect_ok
+        and (ci._check_wrapped_and_inline_pytest(f"timeout 30 pytest {joined}", "ctx") is None) is expect_ok
+        and (ci._check_wrapped_and_inline_pytest(f"nice pytest {joined}", "ctx") is None) is expect_ok
+        and (ci._check_wrapped_and_inline_pytest(f"env X=1 pytest {joined}", "ctx") is None) is expect_ok
+        and (ci._check_wrapped_and_inline_pytest(inline, "ctx") is None) is expect_ok
+    )
