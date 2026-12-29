@@ -201,13 +201,17 @@ def test_capability_jail_lua_blocks_reader_bytecode_jit_and_reserved() -> None:
         pytest.skip("luajit binary not installed on this host")
     script = (
         f'dofile("{LUA_JAIL.as_posix()}")\n'
-        'local ok1 = pcall(load, function() return "return 1" end)\n'
-        'local ok2 = pcall(load, "return 1", "x", "b")\n'
+        'local function denied_ret(fn, ...)\n'
+        '  local ok, val, err = pcall(fn, ...)\n'
+        '  return (not ok and tostring(val):find("sandbox:", 1, true)) or (ok and val == nil and tostring(err):find("sandbox:", 1, true))\n'
+        'end\n'
+        'local ok1 = denied_ret(load, function() return "return 1" end)\n'
+        'local ok2 = denied_ret(load, "return 1", "x", "b")\n'
         'local ok3 = pcall(require, "jit")\n'
         'local ok4 = pcall(require, "string.buffer")\n'
-        'local ok5 = pcall(io.open, "CON", "r")\n'
-        'local ok6 = pcall(io.open, "C:/foo.lua", "r")\n'
-        'assert(not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6)\n'
+        'local ok5 = denied_ret(io.open, "CON", "r")\n'
+        'local ok6 = denied_ret(io.open, "C:/foo.lua", "r")\n'
+        'assert(ok1 and ok2 and not ok3 and not ok4 and ok5 and ok6)\n'
         'print("JAIL_OK")\n'
     )
     proc = subprocess.run([luajit, "-e", script], capture_output=True, text=True, timeout=10, check=False)

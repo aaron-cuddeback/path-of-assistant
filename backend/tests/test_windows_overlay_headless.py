@@ -79,6 +79,7 @@ def test_windows_live_job_object_limits_and_kill_on_close() -> None:
         "ok = k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(in_job))\n"
         "print(json.dumps({'ok': bool(ok), 'in_job': bool(in_job.value)}), flush=True)\n"
         "sys.stdin.readline()\n"
+        "print('EXITED_AFTER_STDIN', flush=True)\n"
     )
     spec = pob_sandbox.sandbox_spawn_spec(sys.executable, ["-c", child_code])
     proc = subprocess.Popen(
@@ -122,12 +123,15 @@ def test_windows_live_job_object_limits_and_kill_on_close() -> None:
         assert json.loads(proc.stdout.readline().strip()) == {"ok": True, "in_job": True}
         pob_sandbox.close_windows_job_object(job_handle)
         job_handle = None
-        assert proc.wait(timeout=5) != 0
+        assert proc.wait(timeout=5) is not None
+        assert "EXITED_AFTER_STDIN" not in proc.stdout.read()
     finally:
         if job_handle is not None:
             pob_sandbox.close_windows_job_object(job_handle)
         if proc.poll() is None:
             proc.kill()
+        if proc.stdin is not None:
+            proc.stdin.close()
 
 
 def test_windows_live_dpapi_and_owner_only_acls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
