@@ -338,3 +338,30 @@ def test_f12_if_test_and_nested_const_if_siblings(tmp_path: Path) -> None:
     assert "dead_in_false" in err and "dead_in_true_else" in err
     for live in ("used_in_if", "used_in_elif", "used_after_const_if", "used_in_for_iter", "used_in_ctx", "top_if", "top_elif"):
         assert live not in err, f"F12 falsely flagged live export {live}: {err}"
+
+
+def test_f12_reexport_priv_alias_and_class_keywords(tmp_path: Path) -> None:
+    fc = _load("fitness_checks")
+    repo = tmp_path / "f12_adv"
+    _write(
+        repo,
+        "backend/app/security/mod.py",
+        (
+            "def via_priv(): return 1\n"
+            "def dead_via_priv(): return 2\n"
+            "def meta_helper(): return type\n"
+            "def reexp_fn(): return 4\n"
+            "_LIVE_ALIAS = via_priv\n"
+            "_DEAD_ALIAS = dead_via_priv\n"
+            "class LiveCls(metaclass=meta_helper()):\n"
+            "    pass\n"
+            "def run(): return _LIVE_ALIAS(), LiveCls\n"
+            "run()\n"
+        ),
+    )
+    _write(repo, "backend/app/other/__init__.py", "from app.security.mod import reexp_fn as exported\n")
+    _write(repo, "backend/app/other/caller.py", "from . import exported\nexported()\n")
+    err = fc._check_f12_no_unreferenced_ai_security_exports(repo) or ""
+    assert "::dead_via_priv " in err
+    for live in ("via_priv", "meta_helper", "reexp_fn", "LiveCls", "run"):
+        assert f"::{live} " not in err, f"F12 falsely flagged live export {live}: {err}"

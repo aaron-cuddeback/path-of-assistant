@@ -72,18 +72,26 @@ def _record_candidate_edge(
         edges.setdefault(owner, set()).add(target_cand)
 
 
-type _F12Ctx = tuple[dict[tuple[str, str], tuple[str, int]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], tuple[str, str]]]
+type _F12Ctx = tuple[
+    dict[tuple[str, str], tuple[str, int]],
+    dict[str, tuple[str, str]],
+    dict[str, str],
+    dict[tuple[str, str], tuple[str, str]],
+    set[tuple[str, str]],
+]
 type _F12Graph = tuple[set[tuple[str, str]], dict[tuple[str, str], set[tuple[str, str]]]]
 
 
 def _resolve_load_candidate(cur: ast.Name | ast.Attribute, mod: str, context: _F12Ctx) -> tuple[str, str] | None:
-    candidates, sym_map, alias_map, resolved_sym = context
+    candidates, sym_map, alias_map, resolved_sym, priv_owners = context
     if isinstance(cur, ast.Attribute):
         return _resolve_attr_candidate(cur, alias_map, resolved_sym)
-    if (mod, cur.id) in candidates:
+    if (mod, cur.id) in candidates or (mod, cur.id) in priv_owners:
         return (mod, cur.id)
     mapped = sym_map.get(cur.id)
-    return resolved_sym.get(mapped) if mapped is not None else None
+    if mapped is None:
+        return None
+    return resolved_sym.get(mapped) or (mapped if mapped in priv_owners else None)
 
 
 def _is_f12_bool_const(expr: ast.expr, value: bool) -> bool:
@@ -115,17 +123,27 @@ def _scan_scope(node: ast.AST, scope: tuple[str, tuple[str, str] | None], contex
         _push_ast_children(cur, stack, _F12_AST_FIELDS)
 
 
+def _priv_assign_name(stmt: ast.stmt) -> str | None:
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    tgt = stmt.targets[0]
+    if not isinstance(tgt, ast.Name) or not tgt.id.startswith("_"):
+        return None
+    return None if isinstance(stmt.value, ast.Call) else tgt.id
+
+
 def _file_may_reference_candidates(
     mod: str,
     mod_sets: tuple[set[str], set[str]],
     maps: tuple[dict[str, tuple[str, str]], dict[str, str]],
     resolved_sym: dict[tuple[str, str], tuple[str, str]],
+    priv_owners: set[tuple[str, str]],
 ) -> bool:
     cand_mods, target_mods = mod_sets
     if mod in cand_mods:
         return True
     sym_map, alias_map = maps
-    if any(tgt in resolved_sym for tgt in sym_map.values()):
+    if any(tgt in resolved_sym or tgt in priv_owners for tgt in sym_map.values()):
         return True
     return any(tm == vm or tm.startswith(vm + ".") for vm in alias_map.values() for tm in target_mods)
 
@@ -141,6 +159,8 @@ def _scan_cand_def_stmt(stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.Class
     else:
         for base in stmt.bases:
             _scan_scope(base, owner_scope, context, graph)
+        for kw in stmt.keywords:
+            _scan_scope(kw.value, owner_scope, context, graph)
     for child in stmt.body:
         _scan_scope(child, owner_scope, context, graph)
 
@@ -149,7 +169,7 @@ def _scan_assign_stmt(stmt: ast.Assign, mod: str, context: _F12Ctx, graph: _F12G
     if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
         return False
     name = stmt.targets[0].id
-    if (mod, name) in context[0] or (name.startswith("_") and not isinstance(stmt.value, ast.Call)):
+    if (mod, name) in context[0] or _priv_assign_name(stmt) is not None:
         _scan_scope(stmt.value, (mod, (mod, name)), context, graph)
         return True
     return False
@@ -239,22 +259,35 @@ def _format_unused_exports(
     )
 
 
+_REL_FROM_RE = re.compile(rb"(?m)^[ \t]*from\s+(?:\.+|(?:backend\.)?app)\s+import\b")
+
+
+def _batch_wants_file(
+    mod: str,
+    raw: bytes,
+    sets: tuple[set[str], set[str]],
+    patterns: tuple[re.Pattern[bytes], re.Pattern[bytes]],
+) -> bool:
+    cand_mods, active_pkgs = sets
+    wave_re, token_re = patterns
+    if mod in cand_mods:
+        return True
+    if wave_re.search(raw) is not None and token_re.search(raw) is not None:
+        return True
+    return any(mod == p or mod.startswith(p + ".") for p in active_pkgs) and _REL_FROM_RE.search(raw) is not None
+
+
 def _select_f12_non_test_batch(
     non_test_files: list[tuple[str, Path, bytes]],
     parsed_rels: set[str],
-    cand_mods: set[str],
+    sets: tuple[set[str], set[str]],
     patterns: tuple[re.Pattern[bytes], re.Pattern[bytes]],
 ) -> list[tuple[str, Path, bytes]]:
-    wave_re, token_re = patterns
-    batch: list[tuple[str, Path, bytes]] = []
-    for item in non_test_files:
-        rel, _, raw = item
-        if rel in parsed_rels:
-            continue
-        if _module_from_rel(rel) in cand_mods or (wave_re.search(raw) is not None and token_re.search(raw) is not None):
-            batch.append(item)
-    return batch
-
+    return [
+        item
+        for item in non_test_files
+        if item[0] not in parsed_rels and _batch_wants_file(_module_from_rel(item[0]), item[2], sets, patterns)
+    ]
 
 
 def _parse_non_test_waves(
@@ -262,13 +295,14 @@ def _parse_non_test_waves(
     cand_mods: set[str], known_mods: set[str], parse_fn: _ParseFn, snap: object = None,
 ) -> tuple[list[tuple[str, str, ast.Module]], dict[str, dict[str, tuple[str, str]]], dict[str, dict[str, str]], dict[tuple[str, str], tuple[str, str]]]:
     active_mods = {"ai", "security"} | {m.rsplit(".", 1)[-1] for m in cand_mods if m}
+    active_pkgs = {m.rsplit(".", 1)[0] for m in cand_mods if "." in m}
     parsed_rels: set[str] = set()
     parsed_trees: list[tuple[str, str, ast.Module]] = []
     file_sym_imports: dict[str, dict[str, tuple[str, str]]] = {}
     file_aliases: dict[str, dict[str, str]] = {}
     resolved_sym: dict[tuple[str, str], tuple[str, str]] = {}
     while True:
-        batch = _select_f12_non_test_batch(non_test_files, parsed_rels, cand_mods, _build_f12_non_test_re(active_mods))
+        batch = _select_f12_non_test_batch(non_test_files, parsed_rels, (cand_mods, active_pkgs), _build_f12_non_test_re(active_mods))
         if not batch:
             break
         parsed_rels.update(it[0] for it in batch)
@@ -278,7 +312,21 @@ def _parse_non_test_waves(
         file_aliases.update(b_alias)
         resolved_sym = _propagate_reexports(candidates, parsed_trees, file_sym_imports)
         active_mods.update(m.rsplit(".", 1)[-1] for m, _ in resolved_sym if m)
+        active_pkgs.update(m for m, _ in resolved_sym if m)
     return parsed_trees, file_sym_imports, file_aliases, resolved_sym
+
+
+def _collect_priv_owners(
+    trees_to_scan: list[tuple[str, str, ast.Module]],
+    candidates: dict[tuple[str, str], tuple[str, int]],
+) -> set[tuple[str, str]]:
+    owners: set[tuple[str, str]] = set()
+    for _rel, mod, tree in trees_to_scan:
+        for stmt in tree.body:
+            name = _priv_assign_name(stmt)
+            if name is not None and (mod, name) not in candidates:
+                owners.add((mod, name))
+    return owners
 
 
 def _scan_f12_trees(
@@ -294,10 +342,11 @@ def _scan_f12_trees(
 ) -> None:
     candidates, file_sym_imports, file_aliases, resolved_sym = state
     target_mods = {m for m, _ in resolved_sym}
+    priv_owners = _collect_priv_owners(trees_to_scan, candidates)
     for rel, mod, tree in trees_to_scan:
         maps = (file_sym_imports.get(rel, {}), file_aliases.get(rel, {}))
-        if _file_may_reference_candidates(mod, (cand_mods, target_mods), maps, resolved_sym):
-            _scan_file_tree(tree, mod, (candidates, maps[0], maps[1], resolved_sym), graph)
+        if _file_may_reference_candidates(mod, (cand_mods, target_mods), maps, resolved_sym, priv_owners):
+            _scan_file_tree(tree, mod, (candidates, maps[0], maps[1], resolved_sym, priv_owners), graph)
 
 
 
