@@ -44,13 +44,30 @@ def _check_pytest_args_rs(raw_args: str) -> bool:
     return _check_pytest_tokens_rs(raw_args.split())
 
 
-def _is_pytest_main_call(node: ast.AST) -> TypeGuard[ast.Call]:
+def _record_pytest_import(node: ast.AST, pytest_names: set[str], main_names: set[str]) -> None:
+    if isinstance(node, ast.Import):
+        pytest_names.update(al.asname or al.name for al in node.names if al.name == "pytest")
+    elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
+        main_names.update(al.asname or al.name for al in node.names if al.name == "main")
+
+
+def _collect_pytest_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+    pytest_names = {"pytest"}
+    main_names: set[str] = set()
+    for node in ast.walk(tree):
+        _record_pytest_import(node, pytest_names, main_names)
+    return pytest_names, main_names
+
+
+def _is_pytest_main_call(node: ast.AST, pytest_names: set[str], main_names: set[str]) -> TypeGuard[ast.Call]:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    if not isinstance(func, ast.Attribute) or func.attr != "main":
-        return False
-    return isinstance(func.value, ast.Name) and func.value.id == "pytest"
+    if isinstance(func, ast.Name):
+        return func.id in main_names
+    if isinstance(func, ast.Attribute) and func.attr == "main":
+        return isinstance(func.value, ast.Name) and func.value.id in pytest_names
+    return False
 
 
 def _extract_str_seq(arg_node: ast.AST) -> list[str] | None:
@@ -73,21 +90,26 @@ def _extract_pytest_main_args(call: ast.Call) -> list[str] | None:
     return _extract_str_seq(call.args[0] if call.args else kw_args[0])
 
 
-def _check_inline_pytest_code(code: str, ctx: str) -> str | None:
-    if "pytest.main" not in code:
-        return None
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return f"unparseable inline python pytest.main snippet in {ctx}"
-    calls = [node for node in ast.walk(tree) if _is_pytest_main_call(node)]
+def _validate_pytest_calls(calls: list[ast.Call], code: str, ctx: str) -> str | None:
     if not calls:
-        return f"indirect inline python pytest.main reference disallowed in {ctx}"
+        return f"indirect inline python pytest.main reference disallowed in {ctx}" if "main" in code else None
     for call in calls:
         tokens = _extract_pytest_main_args(call)
         if tokens is None or not _check_pytest_tokens_rs(tokens):
             return f"inline python pytest.main missing -rs in {ctx}"
     return None
+
+
+def _check_inline_pytest_code(code: str, ctx: str) -> str | None:
+    if "pytest" not in code:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return f"unparseable inline python pytest snippet in {ctx}"
+    pytest_names, main_names = _collect_pytest_aliases(tree)
+    calls = [node for node in ast.walk(tree) if _is_pytest_main_call(node, pytest_names, main_names)]
+    return _validate_pytest_calls(calls, code, ctx)
 
 
 def _extract_shell_heredocs(script: str) -> list[str]:
