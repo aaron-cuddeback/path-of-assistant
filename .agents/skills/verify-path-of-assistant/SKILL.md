@@ -36,7 +36,7 @@ python3 .agents/skills/verify-path-of-assistant/scripts/drive.py doctor \
   --state-file /tmp/poa-verify/state.json
 ```
 
-Verifies the recorded PID is alive, the per-launch token file exists, `/api/health` reports `status == "ok"` with `5443` passive tree nodes, unauthenticated `GET /api/passive-tree/layout` returns HTTP `401`, and static `/` returns HTML when `frontend/out/index.html` exists.
+Verifies the recorded PID is alive, the per-launch token file exists, POSIX permissions equal `0o600` (`token_mode_ok`, always `true` on Windows), `/api/health` reports `status == "ok"` with `5443` passive tree nodes, unauthenticated `GET /api/passive-tree/layout` returns HTTP `401`, and static `/` returns HTML when `frontend/out/index.html` exists. Recipes run cleanly from isolated git worktrees.
 
 ## Drive
 
@@ -50,14 +50,14 @@ python3 .agents/skills/verify-path-of-assistant/scripts/drive.py drive all \
 
 Supported targets are `auth-boundaries`, `passive-tree`, `item-parsing`, `overlay-sse`, `mcp-tools`, `web-ui`, and `all`.
 
-For interactive browser UI verification of `/` and `/overlay`, navigate `browser_subagent` to the `url` field in `state.json` and pass the token from `state.json`'s `token_file` when prompted or via the Settings modal. Stable selectors are listed in [features/web-ui.md](features/web-ui.md).
+For interactive browser UI verification of `/` and `/overlay`, open `${url}/#token=${token}` (and `${url}/overlay#token=${token}`) using the `url` field and the token from `token_file` in `state.json`; `consumeLaunchTokenFromHash()` stores it in `sessionStorage` and strips the URL fragment (there is no UI prompt or Settings input for the launch token). Stable selectors are listed in [features/web-ui.md](features/web-ui.md).
 
 ## Evidence
 
 Every `drive` command saves raw captures into `--evidence-dir/<feature>.json` (and `all.json` when running `all`).
 
 - Exercise the real HTTP, raw socket, SSE, or stdio JSON-RPC entrypoint instead of importing internal helpers.
-- Always run `auth-boundaries` after security, middleware, route, or launcher changes to assert HTTP `401` (missing or invalid `X-POA-Token` on API and SSE), HTTP `403` (evil `Host` and cross-origin `Origin`), and HTTP `410` (disabled `POST /api/update`).
+- Always run `auth-boundaries` after security, middleware, route, or launcher changes to assert all 9 probes: HTTP `401` (missing or invalid `X-POA-Token` on API and SSE), HTTP `403` (evil `Host`, cross-origin `Origin`, and wrong-port loopback `Origin`), and HTTP `410` (disabled `POST /api/update`, `POST /api/update/restart`, and `POST /api/update/on-close`).
 - `drive.py` fails closed if `token_file` is missing or empty, and never silently degrades to unauthenticated requests.
 - Verify side effects (files written, status codes, payload fields, exit codes) alongside response bodies.
 
