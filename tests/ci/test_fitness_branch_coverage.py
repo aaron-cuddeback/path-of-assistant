@@ -113,11 +113,21 @@ def test_fitness_f11_ci_composite_and_missing_lockfile_branches(
     dir_err = f11.check_composite_actions(tmp_path, lambda _r: [link_dir / "action.yml"], fake_yaml, (lambda *_a: None, lambda *_a: None))
     assert dir_err is not None and "symlink" in dir_err
 
+    gh_repo = tmp_path / "gh_symlink_dir"
+    (gh_repo / ".github" / "actions").mkdir(parents=True)
+    (gh_repo / ".github" / "actions" / "linked").symlink_to(real_dir)
+    ci = load_script("_fitness_ci_evasions")
+    found_err = f11.check_composite_actions(gh_repo, ci.collect_composite_actions, fake_yaml, (lambda *_a: None, lambda *_a: None))
+    assert found_err is not None and "symlink" in found_err
+
 
 @pytest.mark.parametrize(
     ("snippet", "expect_ok"),
     [
         ("python3 -c 'import pytest; pytest.main([\"-rs\"])'", True),
+        ('python3 -c "import pytest; pytest.main([\\"-rs\\"])"', True),
+        ('python3 -c "import pytest; pytest.main([\\"-q\\"]) # -rs"', False),
+        ('python3 -c "import pytest; pytest.main([\\"--report-chars\\", \\"f\\"])"', False),
         ("python3 -c 'import pytest; pytest.main(args=[\"--report-chars=s\"])'", True),
         ("python3 -c 'import pytest; pytest.main([\"-rf\", \"-rs\"])'", True),
         ("python3 -c 'import pytest; pytest.main([\"-rs\", \"-rf\"])'", False),

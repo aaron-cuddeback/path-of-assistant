@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from pathlib import Path
 from typing import TypeGuard
@@ -16,7 +17,8 @@ _PWSH_TRY_CATCH_RE = re.compile(r"\btry\s*\{[\s\S]*?(?:pytest|fitness_checks|che
 _IF_FALSE_EXPR_RE = re.compile(r"\bfalse\s*&&|\b&&\s*false\b|^\s*false\s*$", re.IGNORECASE)
 _VAR_ASSIGN_PYTEST_RE = re.compile(r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*['\"]?pytest['\"]?\s*$")
 _WRAPPER_PYTEST_RE = re.compile(r"\b(?:nice|timeout|env|time|nohup)\b[^\n;|&]*\bpytest\b([^\n;|&]*)")
-_PY_C_PYTEST_RE = re.compile(r"\bpython3?\s+-c\s+(['\"])([\s\S]*?)\1")
+_PY_C_PREFIX_RE = re.compile(r"\bpython3?\s+-c\s+")
+_DOUBLE_ESCAPES = frozenset({'"', "\\", "$", "`"})
 _HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
 _SHELL_HEREDOC_RE = re.compile(r"\b(?:bash|sh|zsh|dash|python3?)\b[^\n]*<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
 
@@ -123,12 +125,42 @@ def _check_var_indirect_pytest(script: str, ctx: str) -> str | None:
     return None
 
 
+def _read_double_quoted(script: str, start: int) -> str:
+    out: list[str] = []
+    i = start + 1
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if ch == "\\" and i + 1 < n and script[i + 1] in _DOUBLE_ESCAPES:
+            out.append(script[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(out)
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_py_c_snippet(script: str, start: int) -> str:
+    if start >= len(script):
+        return ""
+    ch = script[start]
+    if ch == "'":
+        end = script.find("'", start + 1)
+        return script[start + 1 :] if end == -1 else script[start + 1 : end]
+    if ch == '"':
+        return _read_double_quoted(script, start)
+    m = re.match(r"[^\s;|&]+", script[start:])
+    return m.group(0) if m else ""
+
+
 def _check_wrapped_and_inline_pytest(script: str, ctx: str) -> str | None:
     for m in _WRAPPER_PYTEST_RE.finditer(script):
         if not _check_pytest_args_rs(m.group(1)):
             return f"wrapped pytest call missing -rs in {ctx}: {m.group(0)}"
-    for m in _PY_C_PYTEST_RE.finditer(script):
-        err = _check_inline_pytest_code(m.group(2), ctx)
+    for m in _PY_C_PREFIX_RE.finditer(script):
+        err = _check_inline_pytest_code(_extract_py_c_snippet(script, m.end()), ctx)
         if err is not None:
             return err
     return None
@@ -178,9 +210,20 @@ def check_f11_step_if_expr(raw_if: object, run_script: str, ctx: str) -> str | N
     return None
 
 
+def _collect_walk_actions(actions_dir: Path) -> list[Path]:
+    found: set[Path] = set()
+    for cur_root, dirnames, filenames in os.walk(actions_dir, followlinks=False):
+        cur = Path(cur_root)
+        for dname in list(dirnames):
+            if (dpath := cur / dname).is_symlink():
+                found.add(dpath / "action.yml")
+                dirnames.remove(dname)
+        found.update(cur / fname for fname in filenames if fname in ("action.yml", "action.yaml"))
+    return sorted(found)
+
+
 def collect_composite_actions(root: Path) -> list[Path]:
     actions_dir = root / ".github" / "actions"
-    if not actions_dir.is_dir():
-        return []
-    found = [*actions_dir.rglob("action.yml"), *actions_dir.rglob("action.yaml")]
-    return sorted(set(found))
+    if (root / ".github").is_symlink() or actions_dir.is_symlink():
+        return [actions_dir / "action.yml"]
+    return _collect_walk_actions(actions_dir) if actions_dir.is_dir() else []
