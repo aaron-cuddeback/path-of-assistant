@@ -207,22 +207,18 @@ def cmd_launch(args: argparse.Namespace) -> int:
     return 0
 
 
-def _doctor_token_present(state: dict[str, object]) -> bool:
+def _doctor_token_status(state: dict[str, object]) -> tuple[bool, bool]:
     try:
         _require_token(state)
     except RuntimeError:
-        return False
-    return True
-
-
-def _doctor_token_mode_ok(state: dict[str, object]) -> bool:
+        return False, False
     if os.name == "nt":
-        return True
-    raw_tf = state.get("token_file")
+        return True, True
+    raw_tf = str(state["token_file"])
     try:
-        return all((isinstance(raw_tf, str), bool(str(raw_tf).strip()), (Path(str(raw_tf)).stat().st_mode & 0o777) == 0o600))
+        return True, (Path(raw_tf).stat().st_mode & 0o777) == 0o600
     except OSError:
-        return False
+        return True, False
 
 
 def _doctor_ui_status(url: str) -> tuple[bool, bool]:
@@ -246,8 +242,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps({"action": "doctor", "ok": False, "reason": "pid_not_alive"}))
         return 1
     url = str(state["url"])
-    token_present = _doctor_token_present(state)
-    token_mode_ok = _doctor_token_mode_ok(state)
+    token_present, token_mode_ok = _doctor_token_status(state)
     code, health = _http_json(f"{url}/api/health")
     tree_ok, nodes = _doctor_tree_status(code, health)
     unauth_code, _ = _http_request(f"{url}/api/passive-tree/layout")
@@ -255,8 +250,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ui_checked, ui_ok = _doctor_ui_status(url)
     ok = all((token_present, token_mode_ok, tree_ok, auth_enforced, ui_ok))
     result = {
-        "action": "doctor", "ok": ok, "pid": pid, "token_present": token_present, "token_mode_ok": token_mode_ok,
-        "nodes": nodes, "auth_enforced": auth_enforced, "unauth_status": unauth_code, "ui_checked": ui_checked, "ui_ok": ui_ok,
+        "action": "doctor",
+        "ok": ok,
+        "pid": pid,
+        "token_present": token_present,
+        "token_mode_ok": token_mode_ok,
+        "nodes": nodes,
+        "auth_enforced": auth_enforced,
+        "unauth_status": unauth_code,
+        "ui_checked": ui_checked,
+        "ui_ok": ui_ok,
     }
     print(json.dumps(result))
     return 0 if ok else 1
@@ -293,7 +296,8 @@ def _drive_passive_tree(state: dict[str, object], token: str) -> tuple[bool, dic
     version = data.get("version")
     ok = all((code == 200, version == "1_0", nodes == 4500, edges > 0))
     return ok, {
-        "feature": "passive-tree", "ok": ok, "status": code, "version": version, "node_count": nodes, "edge_count": edges,
+        "feature": "passive-tree", "ok": ok, "status": code,
+        "version": version, "node_count": nodes, "edge_count": edges,
     }
 
 
@@ -411,19 +415,15 @@ def _check_html_route(url: str) -> dict[str, object]:
     return {"status": status, "has_html": has_html, "has_google_fonts": has_google_fonts, "has_raw_event_source": has_raw_es, "ok": ok}
 
 
-def _has_static_frontend(frontend_out: Path) -> bool:
-    has_index = (frontend_out / "index.html").is_file()
-    has_overlay = (frontend_out / "overlay.html").is_file() or (frontend_out / "overlay" / "index.html").is_file()
-    return has_index and has_overlay
-
-
 def _drive_web_ui(
     state: dict[str, object],
     _token: str,
     frontend_out: Path | None = None,
 ) -> tuple[bool, dict[str, object]]:
     out_dir = frontend_out if frontend_out is not None else (REPO / "frontend" / "out")
-    if not _has_static_frontend(out_dir):
+    has_index = (out_dir / "index.html").is_file()
+    has_overlay = (out_dir / "overlay.html").is_file() or (out_dir / "overlay" / "index.html").is_file()
+    if not (has_index and has_overlay):
         msg = "Static export missing. Run: npm ci --ignore-scripts --no-audit --no-fund && NEXT_PUBLIC_API_URL=\"\" npm run build in frontend/."
         return False, {"feature": "web-ui", "ok": False, "error": msg}
     url = str(state["url"])
