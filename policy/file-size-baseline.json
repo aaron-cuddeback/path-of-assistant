@@ -65,7 +65,7 @@
   "backend/tests/test_trade_price.py": 908,
   "backend/tests/test_weighted_trade.py": 440,
   "installer/build_release.py": 849,
-  "scripts/fitness_checks.py": 2001,
+  "scripts/fitness_checks.py": 953,
   "scripts/sync_game_data.py": 407,
   "scripts/verify_pob_tla_traces.py": 1621,
   "tests/ci/test_fitness_mutation.py": 1314,
