@@ -261,8 +261,12 @@ def _propagate_reexports(
     candidates: dict[tuple[str, str], tuple[str, int]],
     parsed_trees: list[tuple[str, str, ast.Module]],
     file_sym_imports: dict[str, dict[str, tuple[str, str]]],
+    extra_roots: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str], tuple[str, str]]:
     resolved_sym: dict[tuple[str, str], tuple[str, str]] = {k: k for k in candidates}
+    if extra_roots:
+        for key in extra_roots:
+            resolved_sym.setdefault(key, key)
     for _ in range(len(parsed_trees) + 1):
         if not _propagate_reexports_pass(parsed_trees, file_sym_imports, resolved_sym):
             break

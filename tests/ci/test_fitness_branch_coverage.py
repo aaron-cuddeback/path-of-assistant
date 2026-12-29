@@ -208,3 +208,49 @@ def test_inline_pytest_syntax_variants_and_aliases(
 ) -> None:
     ci = load_script("_fitness_ci_evasions")
     assert (ci._check_wrapped_and_inline_pytest(snippet, "ctx") is None) is expect_ok
+
+
+def test_f12_intermediate_pkg_reexported_priv_and_colliding_mod(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    fc = load_script("fitness_checks")
+    repo = tmp_path / "f12_r4"
+
+    def write(rel: str, text: str) -> None:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    # 1. Intermediate package attribute chain: from app import pkg; pkg.bridge.pkg_helper()
+    write("backend/app/security/mod.py", "def pkg_helper(): return 1\ndef reexp_priv(): return 2\ndef dead_fn(): return 3\n")
+    write("backend/app/pkg/__init__.py", "")
+    write("backend/app/pkg/bridge.py", "from app.security.mod import pkg_helper\n")
+    write("backend/app/caller_pkg.py", "from app import pkg\npkg.bridge.pkg_helper()\n")
+    # 2. Re-exported private alias: mod_a._ALIAS -> mod_b.public_alias -> caller_reexp
+    write("backend/app/mod_a.py", "from app.security.mod import reexp_priv\n_ALIAS = reexp_priv\n")
+    write("backend/app/mod_b.py", "from app.mod_a import _ALIAS as public_alias\n")
+    write("backend/app/caller_reexp.py", "from app.mod_b import public_alias\npublic_alias()\n")
+    err = fc._check_f12_no_unreferenced_ai_security_exports(repo) or ""
+    assert "::dead_fn " in err and "::pkg_helper " not in err and "::reexp_priv " not in err
+
+
+def test_f12_colliding_module_name_does_not_shadow_import(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    f12 = load_script("_fitness_f12_exports")
+    import ast
+
+    # Simulate two files with colliding module name "app.dup": file_a defines _ALIAS locally, file_b imports _ALIAS.
+    tree_a = ast.parse("_ALIAS = lambda: 1\n")
+    tree_b = ast.parse("from app.security.mod import real_fn as _ALIAS\n_ALIAS()\n")
+    cand = {("app.security.mod", "real_fn"): ("backend/app/security/mod.py", 1)}
+    trees = [("a/dup.py", "app.dup", tree_a), ("b/dup.py", "app.dup", tree_b)]
+    fsi = {"a/dup.py": {}, "b/dup.py": {"_ALIAS": ("app.security.mod", "real_fn")}}
+    fa = {"a/dup.py": {}, "b/dup.py": {}}
+    rsym = {("app.security.mod", "real_fn"): ("app.security.mod", "real_fn")}
+    roots: set[tuple[str, str]] = set()
+    edges: dict[tuple[str, str], set[tuple[str, str]]] = {("app.security.mod", "real_fn"): set()}
+    f12._scan_f12_trees(trees, {"app.security.mod"}, (cand, fsi, fa, rsym), (roots, edges))
+    assert ("app.security.mod", "real_fn") in f12._reachable_candidates(roots, edges)
