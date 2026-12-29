@@ -219,9 +219,11 @@ def test_f10_and_ratchet_policy_evasions(tmp_path: Path) -> None:
         dr._validate_tcb_no_symlinks(r_sym)
 
 
-def test_f11_evasions() -> None:
+def test_f11_evasions(tmp_path: Path) -> None:
+    fc = _load("fitness_checks")
     ci = _load("_fitness_ci_evasions")
 
+    assert fc._has_pytest_rs_flag(["--reportchars=s"]) is False
     for bad_run in (
         "set +e\npytest -q -rs backend/tests\n",
         "if pytest -q -rs backend/tests; then echo ok; fi\n",
@@ -235,9 +237,29 @@ def test_f11_evasions() -> None:
     assert ci.check_f11_script_evasions("try { pytest -q -rs backend/tests } catch {}\n", "pwsh", "ci.yml") is not None
     assert ci.check_f11_step_if_expr("false && true", "pytest -q -rs backend/tests", "ci.yml") is not None
 
+    # Nested bash -c depth >= 5 fails closed
+    import shlex
+
+    deep = "pytest -q -rs backend/tests"
+    for _ in range(5):
+        deep = f"bash -c {shlex.quote(deep)}"
+    err = fc._check_nested_shell_c([deep], set(), "ci.yml", 0)
+    assert err is not None and "depth limit" in err
+
+    # Composite action exit masking caught
+    r11 = tmp_path / "f11_act"
+    _write(
+        r11,
+        ".github/actions/myact/action.yml",
+        "name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: pytest -q -rs backend/tests || true\n",
+    )
+    assert fc._check_composite_actions(r11) is not None
 
 
 def test_f12_f13_f14_evasions(tmp_path: Path) -> None:
+    fc = _load("fitness_checks")
+
+
     # F13 & F14: symlinks rejected, bare \r normalized
     fs = _load("_fitness_shape")
     ff = _load("_fitness_file_size")

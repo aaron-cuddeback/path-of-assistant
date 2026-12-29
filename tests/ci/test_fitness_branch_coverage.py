@@ -79,3 +79,20 @@ def test_fitness_common_and_exec_evasions_branches(
     (scripts_dir / "bad.py").write_text('eval("1")\n', encoding="utf-8")
     assert ex.check_f03_extra_trees(tmp_path, frozenset()) is not None
 
+
+def test_fitness_f11_ci_composite_and_missing_lockfile_branches(
+    tmp_path: Path,
+    load_script: Callable[[str], ModuleType],
+) -> None:
+    f11 = load_script("_fitness_f11_ci")
+    assert f11.check_composite_actions(tmp_path, lambda _r: "not-a-list", lambda _r: (SimpleNamespace(), RuntimeError), (lambda *_a: None, lambda *_a: None)) is None
+    bad_action = tmp_path / "action.yml"
+    bad_action.write_text("runs:\n  steps:\n    - run: pytest -q\n", encoding="utf-8")
+
+    def fake_yaml(_r: Path) -> tuple[object, type[Exception]]:
+        import yaml
+
+        return yaml, yaml.YAMLError
+
+    err = f11.check_composite_actions(tmp_path, lambda _r: [bad_action], fake_yaml, (lambda *_a: None, lambda *_a: None))
+    assert err is not None
