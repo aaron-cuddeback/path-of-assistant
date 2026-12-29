@@ -22,25 +22,9 @@ from typing import TypeGuard
 REPO = Path(__file__).resolve().parents[4]
 BACKEND = REPO / "backend"
 FEATURE_NAMES: tuple[str, ...] = (
-    "auth-boundaries",
-    "passive-tree",
-    "item-parsing",
-    "overlay-sse",
-    "mcp-tools",
-    "web-ui",
-)
+    "auth-boundaries", "passive-tree", "item-parsing", "overlay-sse", "mcp-tools", "web-ui")
 _ALLOWED_ENV_KEYS: tuple[str, ...] = (
-    "PATH",
-    "HOME",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "WINDIR",
-    "LANG",
-    "LC_ALL",
-    "PYTHONPATH",
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "LOCALAPPDATA", "APPDATA", "WINDIR", "LANG", "LC_ALL", "PYTHONPATH",
 )
 BOW_SAMPLE = (
     "Item Class: Bows\nRarity: Rare\nStorm Song\nDualstring Bow\n--------\n"
@@ -231,6 +215,18 @@ def _doctor_token_present(state: dict[str, object]) -> bool:
     return True
 
 
+def _doctor_token_mode_ok(state: dict[str, object]) -> bool:
+    if os.name == "nt":
+        return True
+    raw_tf = state.get("token_file")
+    if not isinstance(raw_tf, str) or not raw_tf.strip():
+        return False
+    try:
+        return (Path(raw_tf).stat().st_mode & 0o777) == 0o600
+    except OSError:
+        return False
+
+
 def _doctor_ui_status(url: str) -> tuple[bool, bool]:
     has_ui = (REPO / "frontend" / "out" / "index.html").is_file()
     if not has_ui:
@@ -253,22 +249,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 1
     url = str(state["url"])
     token_present = _doctor_token_present(state)
+    token_mode_ok = _doctor_token_mode_ok(state)
     code, health = _http_json(f"{url}/api/health")
     tree_ok, nodes = _doctor_tree_status(code, health)
     unauth_code, _ = _http_request(f"{url}/api/passive-tree/layout")
     auth_enforced = unauth_code == 401
     ui_checked, ui_ok = _doctor_ui_status(url)
-    ok = all((token_present, tree_ok, auth_enforced, ui_ok))
+    ok = all((token_present, token_mode_ok, tree_ok, auth_enforced, ui_ok))
     result = {
-        "action": "doctor",
-        "ok": ok,
-        "pid": pid,
-        "token_present": token_present,
-        "nodes": nodes,
-        "auth_enforced": auth_enforced,
-        "unauth_status": unauth_code,
-        "ui_checked": ui_checked,
-        "ui_ok": ui_ok,
+        "action": "doctor", "ok": ok, "pid": pid, "token_present": token_present, "token_mode_ok": token_mode_ok,
+        "nodes": nodes, "auth_enforced": auth_enforced, "unauth_status": unauth_code, "ui_checked": ui_checked, "ui_ok": ui_ok,
     }
     print(json.dumps(result))
     return 0 if ok else 1
@@ -282,7 +272,10 @@ def _drive_auth_boundaries(state: dict[str, object], token: str) -> tuple[bool, 
         ("missing_token_sse", "GET", "/api/overlay/events", {}, 401),
         ("evil_host_header", "GET", "/api/health", {"Host": f"evil.example.com:{port}"}, 403),
         ("cross_origin_header", "GET", "/api/health", {"Origin": "http://evil.example.com"}, 403),
+        ("wrong_port_origin", "GET", "/api/health", {"Origin": "http://127.0.0.1:1"}, 403),
         ("disabled_updater", "POST", "/api/update", {"X-POA-Token": token}, 410),
+        ("disabled_updater_restart", "POST", "/api/update/restart", {"X-POA-Token": token}, 410),
+        ("disabled_updater_on_close", "POST", "/api/update/on-close", {"X-POA-Token": token}, 410),
     )
     checks: dict[str, dict[str, object]] = {}
     all_ok = True
@@ -296,10 +289,12 @@ def _drive_auth_boundaries(state: dict[str, object], token: str) -> tuple[bool, 
 
 def _drive_passive_tree(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
     code, data = _http_json(f"{state['url']}/api/passive-tree/layout", token=token)
-    raw_nodes = data.get("nodes")
+    raw_nodes, raw_edges = data.get("nodes"), data.get("edges")
     nodes = len(raw_nodes) if _is_obj_list(raw_nodes) else 0
-    ok = code == 200 and nodes == 4500
-    return ok, {"feature": "passive-tree", "ok": ok, "status": code, "version": data.get("version"), "node_count": nodes}
+    edges = len(raw_edges) if _is_obj_list(raw_edges) else 0
+    version = data.get("version")
+    ok = code == 200 and version == "1_0" and nodes == 4500 and edges > 0
+    return ok, {"feature": "passive-tree", "ok": ok, "status": code, "version": version, "node_count": nodes, "edge_count": edges}
 
 
 def _extract_physical_dps(data: dict[str, object]) -> float | None:
@@ -318,16 +313,21 @@ def _drive_item_parsing(state: dict[str, object], token: str) -> tuple[bool, dic
     return ok, {"feature": "item-parsing", "ok": ok, "status": code, "physical_dps": dps, "body": data}
 
 
+def _read_first_sse_data(resp: http.client.HTTPResponse) -> str:
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith("data:"):
+            return line[5:].strip()
+    return ""
+
+
 def _drive_overlay_sse(state: dict[str, object], token: str) -> tuple[bool, dict[str, object]]:
     req = urllib.request.Request(f"{state['url']}/api/overlay/events", headers={"X-POA-Token": token})
-    first_data = ""
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
-        status = int(resp.status)
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if line.startswith("data:"):
-                first_data = line[5:].strip()
-                break
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            status, first_data = int(resp.status), _read_first_sse_data(resp)
+    except urllib.error.HTTPError as exc:
+        return False, {"feature": "overlay-sse", "ok": False, "status": int(exc.code), "first_event": {}}
     parsed = _as_str_dict(json.loads(first_data)) if first_data else {}
     ok = status == 200 and parsed.get("type") == "connected"
     return ok, {"feature": "overlay-sse", "ok": ok, "status": status, "first_event": parsed}
